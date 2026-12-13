@@ -4,7 +4,9 @@
 pub mod addr;
 pub mod bep42_voter;
 pub mod error;
+pub mod peer_store;
 pub mod rate_limit;
+pub mod routing;
 pub mod token;
 
 pub use addr::{
@@ -15,5 +17,10 @@ pub use bep42_voter::{
     MIN_CONSENSUS_PREFIXES, VoteOutcome, VoteRejectReason,
 };
 pub use error::{DhtError, RpcError};
+pub use peer_store::{DEFAULT_MAX_HASHES, DEFAULT_MAX_PEERS_PER_HASH, DEFAULT_PEER_TTL, PeerStore};
 pub use rate_limit::{DEFAULT_MAX_IP_ENTRIES, KeyedIpLimiter, TokenBucket};
+pub use routing::{
+    Bep51Outcome, Bep51Support, InsertOutcome, MAX_SAMPLE_INTERVAL, MIN_SAMPLE_INTERVAL,
+    NodeSnapshot, RejectReason, RoutingTable,
+};
 pub use token::{ANNOUNCE_TOKEN_LEN, DEFAULT_ROTATION_INTERVAL, TokenManager};
