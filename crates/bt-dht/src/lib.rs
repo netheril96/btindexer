@@ -9,6 +9,7 @@ pub mod node;
 pub mod peer_store;
 pub mod rate_limit;
 pub mod routing;
+pub mod service;
 pub mod token;
 pub mod transport;
 
@@ -33,5 +34,6 @@ pub use routing::{
     Bep51Outcome, Bep51Support, InsertOutcome, MAX_SAMPLE_INTERVAL, MIN_SAMPLE_INTERVAL,
     NodeSnapshot, RejectReason, RoutingTable,
 };
+pub use service::{DhtService, RoutedNode};
 pub use token::{ANNOUNCE_TOKEN_LEN, DEFAULT_ROTATION_INTERVAL, TokenManager};
 pub use transport::{TokioUdpTransport, UdpTransport};

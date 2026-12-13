@@ -1,0 +1,1303 @@
+//! Dual-stack, multi-virtual-node [`DhtService`] coordinator and crawler API.
+
+use std::collections::HashMap;
+use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::num::{NonZeroU8, NonZeroUsize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bt_config::{DhtConfigResolved, IpFamilies};
+use bt_protocol::id::{DhtHash, NodeId};
+use bt_protocol::krpc::{AnnouncePort, CompactNodeV4, CompactNodeV6, KrpcResponse, Want};
+use rand::rngs::StdRng;
+use rand::{RngCore, SeedableRng};
+use tokio::sync::{Mutex, mpsc, watch};
+use tokio::task::JoinHandle;
+
+use crate::addr::{CanonicalAddr, IpFamily, VirtualNodeId};
+use crate::error::{DhtError, RpcError};
+use crate::node::{
+    DhtMetrics, DhtMetricsSnapshot, DhtNode, DhtNodeConfig, DhtNodeHandle, LocalCompactTx,
+    PassiveEvent, SiblingSnapshots,
+};
+use crate::routing::{Bep51Outcome, NodeSnapshot};
+use crate::transport::{TokioUdpTransport, UdpTransport};
+
+const DEFAULT_FIND_NODE_COOLDOWN: Duration = Duration::from_secs(15);
+const DEFAULT_STALE_AFTER: Duration = Duration::from_mins(15);
+const DEFAULT_PING_COOLDOWN: Duration = Duration::from_secs(30);
+const DEFAULT_NODE_MAX_FAILURES: NonZeroU8 = NonZeroU8::new(3).unwrap();
+
+/// Candidate routing-table entry tagged with the owning [`VirtualNodeId`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoutedNode {
+    /// Virtual node that owns this routing-table contact and should issue queries to it.
+    pub owner: VirtualNodeId,
+    /// Point-in-time snapshot of the remote node.
+    pub node: NodeSnapshot,
+}
+
+/// Dual-stack, multi-virtual-node `BitTorrent` DHT engine.
+#[derive(Debug)]
+pub struct DhtService {
+    dual_stack: bool,
+    bep51_interval_clamp: Duration,
+    vnodes: Vec<VirtualNodeId>,
+    v4_handles: Vec<DhtNodeHandle>,
+    v6_handles: Vec<DhtNodeHandle>,
+    by_vnode: HashMap<VirtualNodeId, DhtNodeHandle>,
+    rr_v4: AtomicUsize,
+    rr_v6: AtomicUsize,
+    interleave_turn: AtomicUsize,
+    metrics: Arc<DhtMetrics>,
+    shutdown_tx: watch::Sender<bool>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl DhtService {
+    /// Validates port ranges, binds all IPv4/IPv6 UDP sockets before spawning any tasks,
+    /// and starts the dual-stack DHT service.
+    ///
+    /// On any socket bind failure, all previously bound sockets are dropped cleanly via RAII
+    /// before returning [`DhtError::Bind`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DhtError::PortRangeOverflow`] if `base_port + virtual_nodes_per_family - 1 > 65535`,
+    /// [`DhtError::Bind`] if any configured socket fails to bind, or [`DhtError::InvalidTransportSet`]
+    /// on internal transport mismatch.
+    pub fn bind(
+        cfg: &DhtConfigResolved,
+        passive_channel_cap: NonZeroUsize,
+    ) -> Result<(Self, mpsc::Receiver<PassiveEvent>), DhtError> {
+        let (v4_ep, v6_ep) = match cfg.ip_families {
+            IpFamilies::V4Only(v4) => (Some(v4.addr()), None),
+            IpFamilies::V6Only(v6) => (None, Some(v6.addr())),
+            IpFamilies::DualStack { v4, v6 } => (Some(v4.addr()), Some(v6.addr())),
+        };
+
+        let count = cfg.virtual_nodes_per_family.get();
+        if let Some(v4) = v4_ep
+            && v4.port().checked_add(count - 1).is_none()
+        {
+            return Err(DhtError::PortRangeOverflow {
+                base_port: v4.port(),
+                virtual_nodes: count,
+            });
+        }
+        if let Some(v6) = v6_ep
+            && v6.port().checked_add(count - 1).is_none()
+        {
+            return Err(DhtError::PortRangeOverflow {
+                base_port: v6.port(),
+                virtual_nodes: count,
+            });
+        }
+
+        let family_count = usize::from(v4_ep.is_some()) + usize::from(v6_ep.is_some());
+        let mut transports = Vec::with_capacity(usize::from(count) * family_count);
+
+        for idx in 0..count {
+            if let Some(v4) = v4_ep {
+                let addr = SocketAddrV4::new(*v4.ip(), v4.port() + idx);
+                let transport =
+                    TokioUdpTransport::bind_v4(addr).map_err(|source| DhtError::Bind {
+                        addr: SocketAddr::V4(addr),
+                        source,
+                    })?;
+                transports.push(transport);
+            }
+            if let Some(v6) = v6_ep {
+                let addr = SocketAddrV6::new(*v6.ip(), v6.port() + idx, 0, v6.scope_id());
+                let transport =
+                    TokioUdpTransport::bind_v6(addr).map_err(|source| DhtError::Bind {
+                        addr: SocketAddr::V6(addr),
+                        source,
+                    })?;
+                transports.push(transport);
+            }
+        }
+
+        Self::start_with_transports(cfg, transports, passive_channel_cap)
+    }
+
+    /// Starts a [`DhtService`] over pre-bound or fake [`UdpTransport`] instances.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DhtError::InvalidTransportSet`] if `transports` is empty or its per-family
+    /// counts do not match `cfg.ip_families` and `cfg.virtual_nodes_per_family`.
+    pub fn start_with_transports<T: UdpTransport>(
+        cfg: &DhtConfigResolved,
+        transports: Vec<T>,
+        passive_channel_cap: NonZeroUsize,
+    ) -> Result<(Self, mpsc::Receiver<PassiveEvent>), DhtError> {
+        if transports.is_empty() {
+            return Err(DhtError::InvalidTransportSet(
+                "transport set must not be empty".to_owned(),
+            ));
+        }
+
+        let per_family = usize::from(cfg.virtual_nodes_per_family.get());
+        let (expected_v4, expected_v6, dual_stack) = match cfg.ip_families {
+            IpFamilies::V4Only(_) => (per_family, 0, false),
+            IpFamilies::V6Only(_) => (0, per_family, false),
+            IpFamilies::DualStack { .. } => (per_family, per_family, true),
+        };
+
+        let mut v4_transports = Vec::with_capacity(expected_v4);
+        let mut v6_transports = Vec::with_capacity(expected_v6);
+        for transport in transports {
+            match transport.family() {
+                IpFamily::V4 => v4_transports.push(transport),
+                IpFamily::V6 => v6_transports.push(transport),
+            }
+        }
+
+        if v4_transports.len() != expected_v4 || v6_transports.len() != expected_v6 {
+            return Err(DhtError::InvalidTransportSet(format!(
+                "expected {expected_v4} IPv4 and {expected_v6} IPv6 transports, got {} IPv4 and {} IPv6",
+                v4_transports.len(),
+                v6_transports.len()
+            )));
+        }
+
+        let (passive_tx, passive_rx) = mpsc::channel(passive_channel_cap.get());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let metrics = Arc::new(DhtMetrics::default());
+
+        let mut rng = StdRng::from_os_rng();
+        let base_rand = u8::try_from(rng.next_u32() & 0xff).unwrap_or(0);
+
+        let v4_channels: Vec<CompactChannelPair<CompactNodeV4>> = (0..v4_transports.len())
+            .map(|_| watch::channel(Arc::new(Vec::new())))
+            .collect();
+        let v6_channels: Vec<CompactChannelPair<CompactNodeV6>> = (0..v6_transports.len())
+            .map(|_| watch::channel(Arc::new(Vec::new())))
+            .collect();
+
+        let total_nodes = v4_transports.len() + v6_transports.len();
+        let mut vnodes = Vec::with_capacity(total_nodes);
+        let mut by_vnode = HashMap::with_capacity(total_nodes);
+        let mut tasks = Vec::with_capacity(total_nodes);
+
+        let v4_handles = spawn_family_nodes(
+            IpFamily::V4,
+            v4_transports,
+            &v4_channels,
+            &v6_channels,
+            cfg,
+            base_rand,
+            &passive_tx,
+            &shutdown_rx,
+            &metrics,
+            &mut vnodes,
+            &mut by_vnode,
+            &mut tasks,
+        )?;
+        let v6_handles = spawn_family_nodes(
+            IpFamily::V6,
+            v6_transports,
+            &v6_channels,
+            &v4_channels,
+            cfg,
+            base_rand,
+            &passive_tx,
+            &shutdown_rx,
+            &metrics,
+            &mut vnodes,
+            &mut by_vnode,
+            &mut tasks,
+        )?;
+
+        Ok((
+            Self {
+                dual_stack,
+                bep51_interval_clamp: cfg.bep51_interval_clamp,
+                vnodes,
+                v4_handles,
+                v6_handles,
+                by_vnode,
+                rr_v4: AtomicUsize::new(0),
+                rr_v6: AtomicUsize::new(0),
+                interleave_turn: AtomicUsize::new(0),
+                metrics,
+                shutdown_tx,
+                tasks: Mutex::new(tasks),
+            },
+            passive_rx,
+        ))
+    }
+
+    /// Returns `true` when both IPv4 and IPv6 virtual nodes are active.
+    #[must_use]
+    pub const fn is_dual_stack(&self) -> bool {
+        self.dual_stack
+    }
+
+    /// Returns the ordered list of all active [`VirtualNodeId`]s.
+    #[must_use]
+    pub fn vnodes(&self) -> &[VirtualNodeId] {
+        &self.vnodes
+    }
+
+    /// Returns `(vnode, local_addr)` for every active virtual node.
+    #[must_use]
+    pub fn local_addrs(&self) -> Vec<(VirtualNodeId, CanonicalAddr)> {
+        self.vnodes
+            .iter()
+            .filter_map(|&vnode| {
+                self.by_vnode
+                    .get(&vnode)
+                    .map(|handle| (vnode, handle.local_addr()))
+            })
+            .collect()
+    }
+
+    /// Returns a point-in-time snapshot of the shared [`DhtMetrics`] across all virtual nodes.
+    #[must_use]
+    pub fn metrics(&self) -> DhtMetricsSnapshot {
+        self.metrics.snapshot()
+    }
+
+    /// Returns the shared [`DhtMetrics`] handle.
+    #[must_use]
+    pub fn metrics_handle(&self) -> Arc<DhtMetrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    /// Sends a KRPC `ping` query from `vnode` to `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::InvalidVirtualNode`], [`RpcError::AddressFamilyMismatch`],
+    /// [`RpcError::Shutdown`], or transport/timeout/remote errors.
+    pub async fn query_ping_on(
+        &self,
+        vnode: VirtualNodeId,
+        target: CanonicalAddr,
+    ) -> Result<KrpcResponse, RpcError> {
+        let handle = self.handle_for(vnode)?;
+        handle.ping(target).await
+    }
+
+    /// Sends a KRPC `find_node` query from `vnode` to `target` (attaching `Want::Both` when dual-stack).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError`] on unknown virtual node, family mismatch, shutdown, or RPC failure.
+    pub async fn query_find_node_on(
+        &self,
+        vnode: VirtualNodeId,
+        target: CanonicalAddr,
+        sought: NodeId,
+    ) -> Result<KrpcResponse, RpcError> {
+        let handle = self.handle_for(vnode)?;
+        handle.find_node(target, sought, self.outbound_want()).await
+    }
+
+    /// Sends a KRPC `get_peers` query from `vnode` to `target` (attaching `Want::Both` when dual-stack).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError`] on unknown virtual node, family mismatch, shutdown, or RPC failure.
+    pub async fn query_get_peers_on(
+        &self,
+        vnode: VirtualNodeId,
+        target: CanonicalAddr,
+        info_hash: DhtHash,
+    ) -> Result<KrpcResponse, RpcError> {
+        let handle = self.handle_for(vnode)?;
+        handle
+            .get_peers(target, info_hash, self.outbound_want())
+            .await
+    }
+
+    /// Sends a BEP 51 `sample_infohashes` query from `vnode` to `target` (attaching `Want::Both`
+    /// when dual-stack).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError`] on unknown virtual node, family mismatch, shutdown, or RPC failure.
+    pub async fn query_sample_infohashes_on(
+        &self,
+        vnode: VirtualNodeId,
+        target: CanonicalAddr,
+        sought: NodeId,
+    ) -> Result<KrpcResponse, RpcError> {
+        let handle = self.handle_for(vnode)?;
+        handle
+            .sample_infohashes(target, sought, self.outbound_want())
+            .await
+    }
+
+    /// Sends a KRPC `announce_peer` query from `vnode` to `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError`] on unknown virtual node, family mismatch, shutdown, or RPC failure.
+    pub async fn query_announce_peer_on(
+        &self,
+        vnode: VirtualNodeId,
+        target: CanonicalAddr,
+        info_hash: DhtHash,
+        port: AnnouncePort,
+        token: Vec<u8>,
+    ) -> Result<KrpcResponse, RpcError> {
+        let handle = self.handle_for(vnode)?;
+        handle.announce_peer(target, info_hash, port, token).await
+    }
+
+    /// Sends a KRPC `ping` query to `target` using a round-robin virtual node for `target.family()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::AddressFamilyMismatch`] if `target.family()` is disabled, or any
+    /// underlying [`RpcError`].
+    pub async fn query_ping(&self, target: CanonicalAddr) -> Result<KrpcResponse, RpcError> {
+        let vnode = self.select_vnode_for_family(target.family())?;
+        self.query_ping_on(vnode, target).await
+    }
+
+    /// Sends a KRPC `find_node` query to `target` using a round-robin virtual node for `target.family()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::AddressFamilyMismatch`] if `target.family()` is disabled, or any
+    /// underlying [`RpcError`].
+    pub async fn query_find_node(
+        &self,
+        target: CanonicalAddr,
+        sought: NodeId,
+    ) -> Result<KrpcResponse, RpcError> {
+        let vnode = self.select_vnode_for_family(target.family())?;
+        self.query_find_node_on(vnode, target, sought).await
+    }
+
+    /// Sends a KRPC `get_peers` query to `target` using a round-robin virtual node for `target.family()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::AddressFamilyMismatch`] if `target.family()` is disabled, or any
+    /// underlying [`RpcError`].
+    pub async fn query_get_peers(
+        &self,
+        target: CanonicalAddr,
+        info_hash: DhtHash,
+    ) -> Result<KrpcResponse, RpcError> {
+        let vnode = self.select_vnode_for_family(target.family())?;
+        self.query_get_peers_on(vnode, target, info_hash).await
+    }
+
+    /// Sends a BEP 51 `sample_infohashes` query to `target` using a round-robin virtual node for
+    /// `target.family()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::AddressFamilyMismatch`] if `target.family()` is disabled, or any
+    /// underlying [`RpcError`].
+    pub async fn query_sample_infohashes(
+        &self,
+        target: CanonicalAddr,
+        sought: NodeId,
+    ) -> Result<KrpcResponse, RpcError> {
+        let vnode = self.select_vnode_for_family(target.family())?;
+        self.query_sample_infohashes_on(vnode, target, sought).await
+    }
+
+    /// Selects up to `limit` BEP 51 sampling candidates fairly interleaved across IPv4 and IPv6
+    /// virtual nodes.
+    pub async fn sample_candidates(&self, limit: usize) -> Vec<RoutedNode> {
+        let cooldown = self.bep51_interval_clamp.min(Duration::from_secs(10));
+        self.collect_interleaved(limit, |handle, per_limit| async move {
+            handle
+                .sample_candidates(cooldown, per_limit)
+                .await
+                .unwrap_or_default()
+        })
+        .await
+    }
+
+    /// Selects up to `limit` `find_node` exploration candidates fairly interleaved across IPv4
+    /// and IPv6 virtual nodes.
+    pub async fn find_node_candidates(&self, limit: usize) -> Vec<RoutedNode> {
+        self.collect_interleaved(limit, |handle, per_limit| async move {
+            handle
+                .find_node_candidates(DEFAULT_FIND_NODE_COOLDOWN, per_limit)
+                .await
+                .unwrap_or_default()
+        })
+        .await
+    }
+
+    /// Selects up to `limit` stale routing-table nodes for liveness checks, fairly interleaved
+    /// across IPv4 and IPv6 virtual nodes.
+    pub async fn stale_nodes(&self, limit: usize) -> Vec<RoutedNode> {
+        self.collect_interleaved(limit, |handle, per_limit| async move {
+            handle
+                .stale_nodes(DEFAULT_STALE_AFTER, DEFAULT_PING_COOLDOWN, per_limit)
+                .await
+                .unwrap_or_default()
+        })
+        .await
+    }
+
+    /// Records a BEP 51 `sample_infohashes` outcome on `vnode`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::InvalidVirtualNode`] or [`RpcError::Shutdown`].
+    pub async fn record_bep51_outcome(
+        &self,
+        vnode: VirtualNodeId,
+        id: NodeId,
+        outcome: Bep51Outcome,
+    ) -> Result<bool, RpcError> {
+        let handle = self.handle_for(vnode)?;
+        handle.record_bep51_outcome(id, outcome).await
+    }
+
+    /// Records an RPC failure for `id` on `vnode`, evicting after the default failure threshold.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::InvalidVirtualNode`] or [`RpcError::Shutdown`].
+    pub async fn record_failure_by_id(
+        &self,
+        vnode: VirtualNodeId,
+        id: NodeId,
+    ) -> Result<bool, RpcError> {
+        let handle = self.handle_for(vnode)?;
+        handle
+            .record_failure_by_id(id, DEFAULT_NODE_MAX_FAILURES)
+            .await
+    }
+
+    /// Records an RPC failure for `addr` on `vnode`, evicting after the default failure threshold.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::InvalidVirtualNode`] or [`RpcError::Shutdown`].
+    pub async fn record_failure_by_addr(
+        &self,
+        vnode: VirtualNodeId,
+        addr: CanonicalAddr,
+    ) -> Result<Option<NodeId>, RpcError> {
+        let handle = self.handle_for(vnode)?;
+        handle
+            .record_failure_by_addr(addr, DEFAULT_NODE_MAX_FAILURES)
+            .await
+    }
+
+    /// Returns the current origin [`NodeId`] of `vnode`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::InvalidVirtualNode`] or [`RpcError::Shutdown`].
+    pub async fn origin_id(&self, vnode: VirtualNodeId) -> Result<NodeId, RpcError> {
+        let handle = self.handle_for(vnode)?;
+        handle.origin_id().await
+    }
+
+    /// Returns the number of routing-table entries currently stored by `vnode`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::InvalidVirtualNode`] or [`RpcError::Shutdown`].
+    pub async fn routing_table_len(&self, vnode: VirtualNodeId) -> Result<usize, RpcError> {
+        let handle = self.handle_for(vnode)?;
+        handle.routing_table_len().await
+    }
+
+    /// Signals all virtual-node actors to stop and awaits their completion.
+    ///
+    /// Idempotent and callable through `&self` (including `Arc<DhtService>`).
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        let handles = {
+            let mut guard = self.tasks.lock().await;
+            std::mem::take(&mut *guard)
+        };
+        for task in handles {
+            let _ = task.await;
+        }
+    }
+
+    const fn outbound_want(&self) -> Option<Want> {
+        if self.dual_stack {
+            Some(Want::Both)
+        } else {
+            None
+        }
+    }
+
+    fn handle_for(&self, vnode: VirtualNodeId) -> Result<&DhtNodeHandle, RpcError> {
+        if *self.shutdown_tx.borrow() {
+            return Err(RpcError::Shutdown);
+        }
+        self.by_vnode
+            .get(&vnode)
+            .ok_or(RpcError::InvalidVirtualNode(vnode))
+    }
+
+    fn select_vnode_for_family(&self, family: IpFamily) -> Result<VirtualNodeId, RpcError> {
+        if *self.shutdown_tx.borrow() {
+            return Err(RpcError::Shutdown);
+        }
+        match family {
+            IpFamily::V4 if !self.v4_handles.is_empty() => {
+                let idx = self.rr_v4.fetch_add(1, Ordering::Relaxed) % self.v4_handles.len();
+                Ok(self.v4_handles[idx].vnode())
+            }
+            IpFamily::V6 if !self.v6_handles.is_empty() => {
+                let idx = self.rr_v6.fetch_add(1, Ordering::Relaxed) % self.v6_handles.len();
+                Ok(self.v6_handles[idx].vnode())
+            }
+            IpFamily::V4 | IpFamily::V6 => Err(RpcError::AddressFamilyMismatch {
+                expected: None,
+                actual: family,
+            }),
+        }
+    }
+
+    async fn collect_interleaved<F, Fut>(&self, limit: usize, mut fetch: F) -> Vec<RoutedNode>
+    where
+        F: FnMut(DhtNodeHandle, usize) -> Fut,
+        Fut: std::future::Future<Output = Vec<NodeSnapshot>>,
+    {
+        if limit == 0 || *self.shutdown_tx.borrow() {
+            return Vec::new();
+        }
+
+        let has_v4 = !self.v4_handles.is_empty();
+        let has_v6 = !self.v6_handles.is_empty();
+        if !has_v4 && !has_v6 {
+            return Vec::new();
+        }
+
+        let v4_first = self
+            .interleave_turn
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(2);
+
+        let (v4_budget, v6_budget) = match (has_v4, has_v6) {
+            (true, true) => {
+                let first = limit.div_ceil(2);
+                let second = limit - first;
+                if v4_first {
+                    (first, second)
+                } else {
+                    (second, first)
+                }
+            }
+            (true, false) => (limit, 0),
+            (false, true) => (0, limit),
+            (false, false) => (0, 0),
+        };
+
+        let mut v4_nodes =
+            collect_family_candidates(&self.v4_handles, &self.rr_v4, v4_budget, &mut fetch).await;
+        let mut v6_nodes =
+            collect_family_candidates(&self.v6_handles, &self.rr_v6, v6_budget, &mut fetch).await;
+
+        // If dual-stack and one family yielded fewer candidates than budgeted, top up from the other.
+        let collected = v4_nodes.len() + v6_nodes.len();
+        if has_v4 && has_v6 && collected < limit {
+            let remaining = limit - collected;
+            if v4_nodes.len() < v4_budget {
+                let extra =
+                    collect_family_candidates(&self.v6_handles, &self.rr_v6, remaining, &mut fetch)
+                        .await;
+                v6_nodes.extend(extra);
+            } else if v6_nodes.len() < v6_budget {
+                let extra =
+                    collect_family_candidates(&self.v4_handles, &self.rr_v4, remaining, &mut fetch)
+                        .await;
+                v4_nodes.extend(extra);
+            }
+        }
+
+        let mut out = Vec::with_capacity(limit.min(v4_nodes.len() + v6_nodes.len()));
+        let mut iter_v4 = v4_nodes.into_iter();
+        let mut iter_v6 = v6_nodes.into_iter();
+        let mut take_v4 = v4_first;
+        while out.len() < limit {
+            let next = if take_v4 {
+                iter_v4.next().or_else(|| iter_v6.next())
+            } else {
+                iter_v6.next().or_else(|| iter_v4.next())
+            };
+            let Some(item) = next else {
+                break;
+            };
+            out.push(item);
+            take_v4 = !take_v4;
+        }
+        out
+    }
+}
+
+type CompactChannelPair<N> = (watch::Sender<Arc<Vec<N>>>, watch::Receiver<Arc<Vec<N>>>);
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_family_nodes<T: UdpTransport, L, S>(
+    family: IpFamily,
+    transports: Vec<T>,
+    local_channels: &[CompactChannelPair<L>],
+    sibling_channels: &[CompactChannelPair<S>],
+    cfg: &DhtConfigResolved,
+    base_rand: u8,
+    passive_tx: &mpsc::Sender<PassiveEvent>,
+    shutdown_rx: &watch::Receiver<bool>,
+    metrics: &Arc<DhtMetrics>,
+    vnodes: &mut Vec<VirtualNodeId>,
+    by_vnode: &mut HashMap<VirtualNodeId, DhtNodeHandle>,
+    tasks: &mut Vec<JoinHandle<()>>,
+) -> Result<Vec<DhtNodeHandle>, DhtError>
+where
+    LocalCompactTx: From<watch::Sender<Arc<Vec<L>>>>,
+    SiblingSnapshots: From<Option<watch::Receiver<Arc<Vec<S>>>>>,
+{
+    let mut handles = Vec::with_capacity(transports.len());
+    for (idx, transport) in transports.into_iter().enumerate() {
+        let vnode_idx = u16::try_from(idx).map_err(|_| {
+            DhtError::InvalidTransportSet("virtual node index overflows u16".to_owned())
+        })?;
+        let vnode = VirtualNodeId::new(family, vnode_idx);
+        let rand_byte = base_rand.wrapping_add(u8::try_from(idx & 0xff).unwrap_or(0));
+        let node_cfg = DhtNodeConfig::from_resolved(vnode, rand_byte, cfg);
+        let local_tx = LocalCompactTx::from(local_channels[idx].0.clone());
+        let siblings = SiblingSnapshots::from(sibling_channels.get(idx).map(|(_, rx)| rx.clone()));
+        let (handle, task) = DhtNode::spawn(
+            transport,
+            node_cfg,
+            passive_tx.clone(),
+            shutdown_rx.clone(),
+            Arc::clone(metrics),
+            local_tx,
+            siblings,
+        );
+        vnodes.push(vnode);
+        by_vnode.insert(vnode, handle.clone());
+        handles.push(handle);
+        tasks.push(task);
+    }
+    Ok(handles)
+}
+
+impl From<watch::Sender<Arc<Vec<CompactNodeV4>>>> for LocalCompactTx {
+    fn from(tx: watch::Sender<Arc<Vec<CompactNodeV4>>>) -> Self {
+        Self::V4(tx)
+    }
+}
+
+impl From<watch::Sender<Arc<Vec<CompactNodeV6>>>> for LocalCompactTx {
+    fn from(tx: watch::Sender<Arc<Vec<CompactNodeV6>>>) -> Self {
+        Self::V6(tx)
+    }
+}
+
+impl From<Option<watch::Receiver<Arc<Vec<CompactNodeV4>>>>> for SiblingSnapshots {
+    fn from(v4: Option<watch::Receiver<Arc<Vec<CompactNodeV4>>>>) -> Self {
+        Self { v4, v6: None }
+    }
+}
+
+impl From<Option<watch::Receiver<Arc<Vec<CompactNodeV6>>>>> for SiblingSnapshots {
+    fn from(v6: Option<watch::Receiver<Arc<Vec<CompactNodeV6>>>>) -> Self {
+        Self { v4: None, v6 }
+    }
+}
+
+async fn collect_family_candidates<F, Fut>(
+    handles: &[DhtNodeHandle],
+    rr: &AtomicUsize,
+    budget: usize,
+    fetch: &mut F,
+) -> Vec<RoutedNode>
+where
+    F: FnMut(DhtNodeHandle, usize) -> Fut,
+    Fut: std::future::Future<Output = Vec<NodeSnapshot>>,
+{
+    if budget == 0 || handles.is_empty() {
+        return Vec::new();
+    }
+
+    let n = handles.len();
+    let start = rr.fetch_add(1, Ordering::Relaxed) % n;
+    let base = budget / n;
+    let rem = budget % n;
+
+    let mut per_node = Vec::with_capacity(n);
+    for offset in 0..n {
+        let handle = &handles[(start + offset) % n];
+        let want = base + usize::from(offset < rem);
+        if want == 0 {
+            continue;
+        }
+        let batch = fetch(handle.clone(), want).await;
+        if !batch.is_empty() {
+            per_node.push(
+                batch
+                    .into_iter()
+                    .map(|node| RoutedNode {
+                        owner: handle.vnode(),
+                        node,
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            );
+        }
+    }
+
+    let mut out = Vec::with_capacity(budget);
+    while out.len() < budget {
+        let mut progressed = false;
+        for iter in &mut per_node {
+            if out.len() >= budget {
+                break;
+            }
+            if let Some(item) = iter.next() {
+                out.push(item);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::io;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::num::{NonZeroU16, NonZeroU32};
+
+    use bt_config::{Ipv4DhtEndpoint, Ipv6DhtEndpoint, PositiveF64, RateLimit};
+    use bt_protocol::krpc::{KrpcBodyIn, KrpcMessageIn, KrpcQueryIn, KrpcQueryOut, decode_krpc};
+
+    use super::*;
+    use crate::addr::canonicalize_socket_addr;
+
+    fn nz(n: usize) -> NonZeroUsize {
+        NonZeroUsize::new(n).expect("non-zero")
+    }
+
+    fn nz_u16(n: u16) -> NonZeroU16 {
+        NonZeroU16::new(n).expect("non-zero")
+    }
+
+    fn rate_limit(rps: f64, burst: u32) -> RateLimit {
+        RateLimit::new(
+            PositiveF64::new(rps, "test.rps").expect("valid"),
+            NonZeroU32::new(burst).expect("non-zero"),
+        )
+    }
+
+    fn test_dht_config(ip_families: IpFamilies, virtual_nodes: u16) -> DhtConfigResolved {
+        DhtConfigResolved {
+            ip_families,
+            virtual_nodes_per_family: nz_u16(virtual_nodes),
+            enable_bep42: false,
+            bootstrap_nodes: Vec::new(),
+            k_bucket_size: nz(8),
+            max_nodes_per_family: nz(64),
+            query_timeout: Duration::from_secs(2),
+            outbound_per_ip_limit: rate_limit(100.0, 50),
+            inbound_global_limit: rate_limit(100.0, 50),
+            inbound_per_ip_limit: rate_limit(50.0, 20),
+            bep51_interval_clamp: Duration::from_secs(30),
+            bep51_zero_yield_backoff: Duration::from_secs(120),
+            find_node_target_rotate: Duration::from_mins(5),
+            enable_incoming_announce_harvesting: true,
+        }
+    }
+
+    fn loopback_v4_config(port: u16, virtual_nodes: u16) -> DhtConfigResolved {
+        let ep = Ipv4DhtEndpoint::from_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+            .expect("valid v4");
+        test_dht_config(IpFamilies::V4Only(ep), virtual_nodes)
+    }
+
+    fn loopback_dual_config(v4_port: u16, v6_port: u16, virtual_nodes: u16) -> DhtConfigResolved {
+        let v4 = Ipv4DhtEndpoint::from_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, v4_port))
+            .expect("valid v4");
+        let v6 = Ipv6DhtEndpoint::from_addr(SocketAddrV6::new(Ipv6Addr::LOCALHOST, v6_port, 0, 0))
+            .expect("valid v6");
+        test_dht_config(IpFamilies::DualStack { v4, v6 }, virtual_nodes)
+    }
+
+    fn find_free_consecutive_v4_ports(count: u16) -> u16 {
+        for _ in 0..32 {
+            let probe = std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+                .expect("probe ephemeral port");
+            let base = probe.local_addr().expect("local addr").port();
+            drop(probe);
+            let Some(last) = base.checked_add(count - 1) else {
+                continue;
+            };
+            if last == u16::MAX {
+                continue;
+            }
+            let mut held = Vec::with_capacity(usize::from(count));
+            let mut ok = true;
+            for offset in 0..count {
+                if let Ok(sock) =
+                    std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, base + offset))
+                {
+                    held.push(sock);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                drop(held);
+                return base;
+            }
+        }
+        panic!("could not find {count} consecutive free IPv4 loopback ports");
+    }
+
+    struct StubTransport {
+        family: IpFamily,
+        local_addr: CanonicalAddr,
+    }
+
+    impl UdpTransport for StubTransport {
+        fn family(&self) -> IpFamily {
+            self.family
+        }
+
+        fn local_addr(&self) -> CanonicalAddr {
+            self.local_addr
+        }
+
+        fn send_to(
+            &self,
+            buf: &[u8],
+            _target: SocketAddr,
+        ) -> impl Future<Output = io::Result<usize>> + Send {
+            std::future::ready(Ok(buf.len()))
+        }
+
+        fn recv_from(
+            &self,
+            _buf: &mut [u8],
+        ) -> impl Future<Output = io::Result<(usize, SocketAddr)>> + Send {
+            std::future::pending()
+        }
+    }
+
+    #[tokio::test]
+    async fn port_range_overflow_and_partial_bind_raii_cleanup() {
+        // 1. Port range overflow fails fast for both V4 and V6.
+        let overflow_v4 = loopback_v4_config(u16::MAX, 2);
+        let err = DhtService::bind(&overflow_v4, nz(16)).expect_err("port 65535 + 2 overflows");
+        assert!(matches!(
+            err,
+            DhtError::PortRangeOverflow {
+                base_port: 65535,
+                virtual_nodes: 2
+            }
+        ));
+
+        let v6_ep =
+            Ipv6DhtEndpoint::from_addr(SocketAddrV6::new(Ipv6Addr::LOCALHOST, u16::MAX - 1, 0, 0))
+                .expect("valid v6");
+        let overflow_v6 = test_dht_config(IpFamilies::V6Only(v6_ep), 3);
+        assert!(matches!(
+            DhtService::bind(&overflow_v6, nz(16)).expect_err("v6 overflow"),
+            DhtError::PortRangeOverflow {
+                base_port: 65534,
+                virtual_nodes: 3
+            }
+        ));
+
+        // 2. Partial bind failure RAII cleanup: occupy P + 1, attempt bind at P with N = 2.
+        // Port P binds first, P + 1 fails -> RAII drops socket P so P is immediately re-bindable.
+        let base_port = find_free_consecutive_v4_ports(2);
+        let blocker =
+            TokioUdpTransport::bind_v4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, base_port + 1))
+                .expect("occupy port P + 1");
+
+        let cfg = loopback_v4_config(base_port, 2);
+        let bind_err = DhtService::bind(&cfg, nz(16)).expect_err("second port occupied");
+        assert!(matches!(
+            bind_err,
+            DhtError::Bind { addr, .. } if addr == SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, base_port + 1))
+        ));
+
+        // Port `base_port` MUST have been released cleanly by RAII!
+        let rebind = TokioUdpTransport::bind_v4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, base_port))
+            .expect("first port must be immediately re-bindable after partial bind failure");
+        drop(rebind);
+        drop(blocker);
+    }
+
+    #[tokio::test]
+    async fn invalid_transport_set_rejects_empty_wrong_family_and_wrong_count() {
+        let cfg_v4 = loopback_v4_config(6881, 2);
+        assert!(matches!(
+            DhtService::start_with_transports(&cfg_v4, Vec::<StubTransport>::new(), nz(8))
+                .expect_err("empty"),
+            DhtError::InvalidTransportSet(_)
+        ));
+
+        let one_v4 = vec![StubTransport {
+            family: IpFamily::V4,
+            local_addr: canonicalize_socket_addr("127.0.0.1:6881".parse().expect("valid")),
+        }];
+        assert!(matches!(
+            DhtService::start_with_transports(&cfg_v4, one_v4, nz(8)).expect_err("wrong count"),
+            DhtError::InvalidTransportSet(_)
+        ));
+
+        let wrong_family = vec![
+            StubTransport {
+                family: IpFamily::V4,
+                local_addr: canonicalize_socket_addr("127.0.0.1:6881".parse().expect("valid")),
+            },
+            StubTransport {
+                family: IpFamily::V6,
+                local_addr: canonicalize_socket_addr("[::1]:6881".parse().expect("valid")),
+            },
+        ];
+        assert!(matches!(
+            DhtService::start_with_transports(&cfg_v4, wrong_family, nz(8))
+                .expect_err("wrong family"),
+            DhtError::InvalidTransportSet(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn virtual_node_affinity_and_unknown_vnode_error() {
+        let cfg = loopback_v4_config(6881, 2);
+        let transports = vec![
+            TokioUdpTransport::bind_v4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("v4-0"),
+            TokioUdpTransport::bind_v4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("v4-1"),
+        ];
+        let (service, _passive) =
+            DhtService::start_with_transports(&cfg, transports, nz(16)).expect("start");
+
+        assert_eq!(
+            service.vnodes(),
+            &[
+                VirtualNodeId::new(IpFamily::V4, 0),
+                VirtualNodeId::new(IpFamily::V4, 1)
+            ]
+        );
+        let addrs = service.local_addrs();
+        assert_eq!(addrs.len(), 2);
+        assert_ne!(addrs[0].1, addrs[1].1);
+
+        // Unknown virtual node fails fast with InvalidVirtualNode.
+        let unknown = VirtualNodeId::new(IpFamily::V4, 9);
+        assert!(matches!(
+            service.query_ping_on(unknown, addrs[0].1).await,
+            Err(RpcError::InvalidVirtualNode(v)) if v == unknown
+        ));
+
+        // Disabled IPv6 family fails fast with AddressFamilyMismatch.
+        let v6_target = canonicalize_socket_addr("[::1]:6881".parse().expect("valid"));
+        assert!(matches!(
+            service.query_ping(v6_target).await,
+            Err(RpcError::AddressFamilyMismatch {
+                expected: None,
+                actual: IpFamily::V6
+            })
+        ));
+
+        // Querying node 1 from node 0 populates ONLY node 0's routing table (and vice versa
+        // when node 1 queries an independent target), proving VirtualNodeId affinity.
+        let remote =
+            TokioUdpTransport::bind_v4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("remote");
+        let remote_addr = remote.local_addr();
+        let remote_cfg = loopback_v4_config(6881, 1);
+        let (remote_svc, _) =
+            DhtService::start_with_transports(&remote_cfg, vec![remote], nz(8)).expect("remote");
+
+        let v0 = VirtualNodeId::new(IpFamily::V4, 0);
+        let v1 = VirtualNodeId::new(IpFamily::V4, 1);
+        service
+            .query_ping_on(v0, remote_addr)
+            .await
+            .expect("ping from v0");
+
+        assert_eq!(service.routing_table_len(v0).await.expect("len"), 1);
+        assert_eq!(service.routing_table_len(v1).await.expect("len"), 0);
+
+        // Candidate returned by v0 carries owner == v0.
+        let cands = service.find_node_candidates(4).await;
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].owner, v0);
+
+        remote_svc.shutdown().await;
+        service.shutdown().await;
+    }
+
+    fn spawn_ephemeral_dual_stack(
+        cfg: &DhtConfigResolved,
+    ) -> (
+        DhtService,
+        mpsc::Receiver<PassiveEvent>,
+        CanonicalAddr,
+        CanonicalAddr,
+    ) {
+        let v4 = TokioUdpTransport::bind_v4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("v4");
+        let v6 = TokioUdpTransport::bind_v6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0))
+            .expect("v6");
+        let v4_addr = v4.local_addr();
+        let v6_addr = v6.local_addr();
+        let (svc, passive) =
+            DhtService::start_with_transports(cfg, vec![v4, v6], nz(16)).expect("start dual");
+        (svc, passive, v4_addr, v6_addr)
+    }
+
+    #[tokio::test]
+    async fn dual_stack_want_both_cross_family_watch_snapshot_and_fair_interleaving() {
+        let cfg_a = loopback_dual_config(6881, 6881, 1);
+        let (svc_a, _passive_a, a_v4_addr, a_v6_addr) = spawn_ephemeral_dual_stack(&cfg_a);
+        assert!(svc_a.is_dual_stack());
+        assert_eq!(a_v6_addr.family(), IpFamily::V6);
+
+        let cfg_b = loopback_dual_config(6882, 6882, 1);
+        let (svc_b, _passive_b, b_v4_addr, b_v6_addr) = spawn_ephemeral_dual_stack(&cfg_b);
+
+        let a_v4_id = VirtualNodeId::new(IpFamily::V4, 0);
+        let a_v6_id = VirtualNodeId::new(IpFamily::V6, 0);
+        svc_a
+            .query_ping_on(a_v4_id, b_v4_addr)
+            .await
+            .expect("v4 ping");
+        svc_a
+            .query_ping_on(a_v6_id, b_v6_addr)
+            .await
+            .expect("v6 ping");
+
+        // Verify fair v4/v6 interleaving in find_node_candidates and sample_candidates.
+        let fn_cands = svc_a.find_node_candidates(2).await;
+        assert_eq!(fn_cands.len(), 2);
+        assert_ne!(fn_cands[0].owner.family, fn_cands[1].owner.family);
+
+        let sample_cands = svc_a.sample_candidates(2).await;
+        assert_eq!(sample_cands.len(), 2);
+        assert_ne!(sample_cands[0].owner.family, sample_cands[1].owner.family);
+
+        // Verify cross-family BEP 32 watch snapshot: raw IPv4 peer queries svc_a's IPv4 socket
+        // with `want: ["n6"]` and receives `b_v6` in `nodes6`.
+        let probe =
+            TokioUdpTransport::bind_v4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("probe");
+        let probe_query = bt_protocol::krpc::KrpcMessageOut {
+            tx_id: bt_protocol::krpc::TxId::new(b"x6").expect("tx"),
+            external_ip: None,
+            body: bt_protocol::krpc::KrpcBodyOut::Query(KrpcQueryOut::FindNode {
+                id: NodeId::new([0x12; 20]),
+                target: NodeId::ZERO,
+                want: Some(Want::N6),
+            }),
+        };
+        probe
+            .send_to(
+                &bt_protocol::krpc::encode_krpc(&probe_query),
+                a_v4_addr.to_socket_addr(),
+            )
+            .await
+            .expect("send want=n6");
+
+        let mut buf = [0u8; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(2), probe.recv_from(&mut buf))
+            .await
+            .expect("reply timeout")
+            .expect("recv");
+        let KrpcMessageIn {
+            body: KrpcBodyIn::Response(resp),
+            ..
+        } = decode_krpc(&buf[..len]).expect("decode reply")
+        else {
+            panic!("expected KRPC response");
+        };
+        assert_eq!(resp.nodes, []);
+        assert_eq!(resp.nodes6.len(), 1);
+        assert_eq!(
+            canonicalize_socket_addr(SocketAddr::V6(resp.nodes6[0].addr())),
+            b_v6_addr
+        );
+
+        let svc_a_arc = Arc::new(svc_a);
+        svc_a_arc.shutdown().await;
+        svc_a_arc.shutdown().await;
+        svc_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dual_stack_outbound_queries_attach_want_both() {
+        let cfg = loopback_dual_config(6881, 6881, 1);
+        let (svc, _passive, a_v4_addr, _a_v6_addr) = spawn_ephemeral_dual_stack(&cfg);
+
+        let raw_v4 =
+            TokioUdpTransport::bind_v4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("raw_v4");
+        let raw_v4_addr = raw_v4.local_addr();
+        let svc_arc = Arc::new(svc);
+        let svc_clone = Arc::clone(&svc_arc);
+        let fn_fut = tokio::spawn(async move {
+            svc_clone
+                .query_find_node(raw_v4_addr, NodeId::new([0x99; 20]))
+                .await
+        });
+
+        let mut buf = [0u8; 4096];
+        let (q_len, from_a) =
+            tokio::time::timeout(Duration::from_secs(2), raw_v4.recv_from(&mut buf))
+                .await
+                .expect("recv query")
+                .expect("recv");
+        let decoded_q = decode_krpc(&buf[..q_len]).expect("decode query");
+        assert_eq!(canonicalize_socket_addr(from_a), a_v4_addr);
+        assert!(matches!(
+            decoded_q.body,
+            KrpcBodyIn::Query(KrpcQueryIn::Known(KrpcQueryOut::FindNode {
+                want: Some(Want::Both),
+                ..
+            }))
+        ));
+        let reply = bt_protocol::krpc::KrpcMessageOut {
+            tx_id: decoded_q.tx_id,
+            external_ip: None,
+            body: bt_protocol::krpc::KrpcBodyOut::Response(KrpcResponse {
+                id: NodeId::new([0x77; 20]),
+                token: None,
+                nodes: Vec::new(),
+                nodes6: Vec::new(),
+                values: Vec::new(),
+                samples: None,
+                interval: None,
+                num: None,
+            }),
+        };
+        raw_v4
+            .send_to(&bt_protocol::krpc::encode_krpc(&reply), from_a)
+            .await
+            .expect("send reply");
+        assert!(fn_fut.await.expect("join").is_ok());
+
+        // Idempotent shutdown through Arc<DhtService>.
+        svc_arc.shutdown().await;
+        svc_arc.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn real_dual_stack_loopback_ping_find_node_announce_and_sample_infohashes() {
+        let cfg = loopback_dual_config(6881, 6881, 1);
+        let (svc_a, mut passive_a, a_v4_addr, a_v6_addr) = spawn_ephemeral_dual_stack(&cfg);
+        let (svc_b, _passive_b, b_v4_addr, b_v6_addr) = spawn_ephemeral_dual_stack(&cfg);
+        let metrics_handle = svc_a.metrics_handle();
+
+        // IPv4 ping -> get_peers -> announce_peer -> passive event + sample_infohashes.
+        let ping_v4 = svc_b.query_ping(a_v4_addr).await.expect("v4 ping");
+        assert_eq!(
+            ping_v4.id,
+            svc_a
+                .origin_id(VirtualNodeId::new(IpFamily::V4, 0))
+                .await
+                .expect("id")
+        );
+
+        let hash_v4 = DhtHash::new([0x11; 20]);
+        let gp_v4 = svc_b
+            .query_get_peers(a_v4_addr, hash_v4)
+            .await
+            .expect("v4 get_peers");
+        svc_b
+            .query_announce_peer_on(
+                VirtualNodeId::new(IpFamily::V4, 0),
+                a_v4_addr,
+                hash_v4,
+                AnnouncePort::Implied,
+                gp_v4.token.expect("v4 token"),
+            )
+            .await
+            .expect("v4 announce_peer");
+
+        let ev_v4 = tokio::time::timeout(Duration::from_secs(2), passive_a.recv())
+            .await
+            .expect("passive v4 timeout")
+            .expect("passive v4 event");
+        assert_eq!(
+            ev_v4,
+            PassiveEvent::AnnouncePeer {
+                info_hash: hash_v4,
+                peer: b_v4_addr,
+                vnode: VirtualNodeId::new(IpFamily::V4, 0),
+            }
+        );
+        let si_v4 = svc_b
+            .query_sample_infohashes(a_v4_addr, NodeId::ZERO)
+            .await
+            .expect("v4 sample_infohashes");
+        assert_eq!(si_v4.samples, Some(vec![hash_v4]));
+        assert_eq!(si_v4.num, Some(1));
+
+        // IPv6 ping -> find_node -> get_peers -> announce_peer -> passive event + sample_infohashes.
+        let ping_v6 = svc_b.query_ping(a_v6_addr).await.expect("v6 ping");
+        let fn_v6 = svc_b
+            .query_find_node(a_v6_addr, NodeId::ZERO)
+            .await
+            .expect("v6 find_node");
+        assert_eq!(fn_v6.id, ping_v6.id);
+
+        let hash_v6 = DhtHash::new([0x22; 20]);
+        let gp_v6 = svc_b
+            .query_get_peers(a_v6_addr, hash_v6)
+            .await
+            .expect("v6 get_peers");
+        let explicit_port = nz_u16(51413);
+        svc_b
+            .query_announce_peer_on(
+                VirtualNodeId::new(IpFamily::V6, 0),
+                a_v6_addr,
+                hash_v6,
+                AnnouncePort::Explicit(explicit_port),
+                gp_v6.token.expect("v6 token"),
+            )
+            .await
+            .expect("v6 announce_peer");
+
+        let ev_v6 = tokio::time::timeout(Duration::from_secs(2), passive_a.recv())
+            .await
+            .expect("passive v6 timeout")
+            .expect("passive v6 event");
+        let expected_v6_peer = canonicalize_socket_addr(SocketAddr::V6(SocketAddrV6::new(
+            b_v6_addr.as_v6().expect("v6").ip().to_owned(),
+            explicit_port.get(),
+            0,
+            b_v6_addr.as_v6().expect("v6").scope_id(),
+        )));
+        assert_eq!(
+            ev_v6,
+            PassiveEvent::AnnouncePeer {
+                info_hash: hash_v6,
+                peer: expected_v6_peer,
+                vnode: VirtualNodeId::new(IpFamily::V6, 0),
+            }
+        );
+        let si_v6 = svc_b
+            .query_sample_infohashes(a_v6_addr, NodeId::ZERO)
+            .await
+            .expect("v6 sample_infohashes");
+        assert_eq!(si_v6.samples, Some(vec![hash_v6]));
+        assert_eq!(si_v6.num, Some(1));
+
+        let snap = svc_a.metrics();
+        assert_eq!(snap, metrics_handle.snapshot());
+        assert_eq!(snap.passive_announces_emitted, 2);
+        assert!(snap.packets_sent > 0 && snap.packets_received > 0);
+
+        svc_a.shutdown().await;
+        svc_b.shutdown().await;
+    }
+}
