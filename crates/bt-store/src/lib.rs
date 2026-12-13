@@ -1,10 +1,16 @@
 #![forbid(unsafe_code)]
 //! Crash-safe SQLite permanent metadata store, Fjall derived LSM, and S3-FIFO triage cache.
 
+pub mod derived;
 pub mod error;
 pub mod sqlite;
 pub mod types;
 
+pub use derived::{
+    CommittedTorrentIndex, DERIVED_SCHEMA_VERSION, DerivedStore, KEYSPACE_DHT_HASH_TO_ID,
+    KEYSPACE_META, KEYSPACE_SWARM_STATS, KEYSPACE_TRIAGE_STATE, META_KEY_LAST_INDEXED_ID,
+    META_KEY_SCHEMA_VERSION,
+};
 pub use error::StoreError;
 pub use sqlite::{
     CURRENT_SCHEMA_VERSION, MetadataDbStats, PreparedAppend, SqliteMetadataReader,

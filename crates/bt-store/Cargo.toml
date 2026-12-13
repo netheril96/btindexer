@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 bt-config = { path = "../bt-config" }
 bt-protocol = { path = "../bt-protocol" }
+fjall.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
 zstd.workspace = true

@@ -52,6 +52,10 @@ pub enum StoreError {
     #[error("SQLite storage error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
+    /// Underlying Fjall derived-index storage error.
+    #[error("Fjall derived storage error: {0}")]
+    Fjall(#[from] fjall::Error),
+
     /// Persisted SQLite schema version (`PRAGMA user_version`) is incompatible.
     #[error("unsupported metadata schema version {found} (supported: {supported})")]
     UnsupportedSchemaVersion {
