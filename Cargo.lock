@@ -66,7 +66,10 @@ version = "0.1.0"
 dependencies = [
  "bt-config",
  "bt-protocol",
+ "sha1",
+ "sha2",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -693,6 +696,7 @@ version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
+ "bytes",
  "libc",
  "mio",
  "pin-project-lite",

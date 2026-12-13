@@ -12,3 +12,9 @@ workspace = true
 bt-config = { path = "../bt-config" }
 bt-protocol = { path = "../bt-protocol" }
 thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "time"] }
+
+[dev-dependencies]
+sha1.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
