@@ -1,0 +1,25 @@
+ARG BASE_IMAGE=docker.io/library/debian:trixie-slim
+ARG RUST_IMAGE=docker.io/library/rust:1.100-slim-trixie
+
+FROM ${RUST_IMAGE} AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+RUN cargo build --locked --bin btindexer --bin e2e-dht-router
+
+FROM ${BASE_IMAGE} AS runtime-base
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    iproute2 \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+ENTRYPOINT ["/usr/local/bin/btindexer"]
+
+FROM runtime-base AS runtime
+COPY --from=builder /src/target/debug/btindexer /usr/local/bin/btindexer
+COPY --from=builder /src/target/debug/e2e-dht-router /usr/local/bin/e2e-dht-router
+RUN /usr/local/bin/btindexer --version && /usr/local/bin/e2e-dht-router --version
+ENTRYPOINT ["/usr/local/bin/btindexer"]

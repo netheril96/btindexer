@@ -54,6 +54,7 @@ pub struct BindMount<'a> {
 pub struct ContainerRunSpec<'a> {
     pub role: PeerRole,
     pub image: &'a str,
+    pub entrypoint: Option<&'a str>,
     pub mounts: &'a [BindMount<'a>],
     pub command_args: &'a [String],
 }
@@ -366,6 +367,11 @@ pub fn build_container_run_args(
     for mount in spec.mounts {
         args.push("-v".to_owned());
         args.push(format_bind_mount(env, mount));
+    }
+
+    if let Some(ep) = spec.entrypoint {
+        args.push("--entrypoint".to_owned());
+        args.push(ep.to_owned());
     }
 
     args.push(spec.image.to_owned());
@@ -1133,6 +1139,7 @@ mod tests {
             &ContainerRunSpec {
                 role: PeerRole::TransmissionV1,
                 image: "localhost/btindexer-e2e-transmission:abc",
+                entrypoint: None,
                 mounts: &mounts,
                 command_args: &tx_cmd,
             },
@@ -1159,6 +1166,7 @@ mod tests {
             &ContainerRunSpec {
                 role: PeerRole::QbtDual,
                 image: "localhost/btindexer-e2e-qbittorrent:abc",
+                entrypoint: None,
                 mounts: &mounts,
                 command_args: &[],
             },
@@ -1167,6 +1175,25 @@ mod tests {
         assert!(!qbt_args.iter().any(|a| a.contains("--add-host")));
         assert!(qbt_args.contains(&"/tmp/bti-1/payloads:/payloads:ro,z".to_owned()));
         assert!(qbt_args.contains(&"/tmp/bti-1/tx-cfg:/config:rw,Z".to_owned()));
+
+        let router_args = build_container_run_args(
+            &rootless_plain,
+            &run_id,
+            "bti-net-deadbeef",
+            &topo,
+            &ContainerRunSpec {
+                role: PeerRole::DhtRouter,
+                image: BTINDEXER_IMAGE_TAG,
+                entrypoint: Some("/usr/local/bin/e2e-dht-router"),
+                mounts: &[],
+                command_args: &[],
+            },
+        );
+        assert!(
+            router_args
+                .windows(2)
+                .any(|w| w == ["--entrypoint", "/usr/local/bin/e2e-dht-router"])
+        );
     }
 
     #[test]

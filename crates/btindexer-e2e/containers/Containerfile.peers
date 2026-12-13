@@ -1,0 +1,22 @@
+ARG BASE_IMAGE=docker.io/library/debian:trixie-slim
+
+FROM ${BASE_IMAGE} AS qbittorrent
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    qbittorrent-nox \
+    curl \
+    iproute2 \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && qbittorrent-nox --version
+ENTRYPOINT ["qbittorrent-nox"]
+
+FROM ${BASE_IMAGE} AS transmission
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    transmission-daemon \
+    transmission-cli \
+    iproute2 \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && transmission-daemon --version \
+    && transmission-remote --version
+ENTRYPOINT ["transmission-daemon"]
