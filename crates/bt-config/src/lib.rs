@@ -6,6 +6,7 @@ use prost_reflect::{DescriptorError, DescriptorPool, MessageDescriptor};
 
 pub mod error;
 pub mod hardware;
+pub mod loader;
 pub mod resolved;
 
 pub use error::ConfigError;
@@ -13,6 +14,10 @@ pub use hardware::{
     AutoDefaults, DEFAULT_CPU_COUNT, DEFAULT_RAM_BYTES, HostProbe, HostResources, ProbeWarning,
     StorageKind, StorageRole, SysHostProbe, linux_dev_major_minor, parse_proc_meminfo,
     parse_rotational,
+};
+pub use loader::{
+    LoadOutcome, MAX_CONFIG_BYTES, load_from_file, load_from_file_with_probe, load_from_str,
+    load_from_str_with_probe,
 };
 pub use resolved::{
     ApiConfigResolved, ApiListeners, BackoffMultiplier, BackoffPolicy, BootstrapNode,
