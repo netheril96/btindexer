@@ -344,13 +344,21 @@ name = "btindexer-e2e"
 version = "0.1.0"
 dependencies = [
  "bt-config",
+ "bt-dht",
  "bt-protocol",
+ "clap",
+ "http",
+ "httparse",
+ "rand 0.9.4",
  "serde",
  "serde_json",
  "sha1",
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
