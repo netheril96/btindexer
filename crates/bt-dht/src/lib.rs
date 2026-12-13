@@ -3,11 +3,13 @@
 
 pub mod addr;
 pub mod bep42_voter;
+pub mod bootstrap;
 pub mod error;
 pub mod peer_store;
 pub mod rate_limit;
 pub mod routing;
 pub mod token;
+pub mod transport;
 
 pub use addr::{
     CanonicalAddr, IpFamily, NetPrefix, VirtualNodeId, canonicalize_ip, canonicalize_socket_addr,
@@ -15,6 +17,9 @@ pub use addr::{
 pub use bep42_voter::{
     DEFAULT_REKEY_COOLDOWN, DEFAULT_VOTE_TTL, ExternalIpVoter, MAX_VOTER_PREFIXES,
     MIN_CONSENSUS_PREFIXES, VoteOutcome, VoteRejectReason,
+};
+pub use bootstrap::{
+    BootstrapFailure, BootstrapOutcome, HostResolver, TokioHostResolver, resolve_bootstrap_nodes,
 };
 pub use error::{DhtError, RpcError};
 pub use peer_store::{DEFAULT_MAX_HASHES, DEFAULT_MAX_PEERS_PER_HASH, DEFAULT_PEER_TTL, PeerStore};
@@ -24,3 +29,4 @@ pub use routing::{
     NodeSnapshot, RejectReason, RoutingTable,
 };
 pub use token::{ANNOUNCE_TOKEN_LEN, DEFAULT_ROTATION_INTERVAL, TokenManager};
+pub use transport::{TokioUdpTransport, UdpTransport};

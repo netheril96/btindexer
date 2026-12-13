@@ -7,6 +7,7 @@ use bt_protocol::krpc::KrpcError;
 use thiserror::Error;
 
 use crate::addr::{IpFamily, VirtualNodeId};
+use crate::bootstrap::BootstrapFailure;
 
 /// Errors returned during DHT service initialization, socket binding, and bootstrap resolution.
 #[derive(Debug, Error)]
@@ -37,10 +38,13 @@ pub enum DhtError {
     InvalidTransportSet(String),
 
     /// Bootstrap DNS resolution produced zero usable addresses across all enabled IP families.
-    #[error("bootstrap resolution yielded zero usable addresses: {}", failures.join("; "))]
+    #[error(
+        "bootstrap resolution yielded zero usable addresses: {}",
+        format_bootstrap_failures(failures)
+    )]
     NoBootstrapAddresses {
         /// Diagnostic failure descriptions for each failed bootstrap entry.
-        failures: Vec<String>,
+        failures: Vec<BootstrapFailure>,
     },
 }
 
@@ -83,4 +87,15 @@ pub enum RpcError {
     /// Remote peer responded with a KRPC error packet (`y = "e"`).
     #[error("remote KRPC error {}: {}", .0.code.to_i64(), .0.message)]
     Remote(KrpcError),
+}
+
+fn format_bootstrap_failures(failures: &[BootstrapFailure]) -> String {
+    if failures.is_empty() {
+        return "no usable bootstrap endpoints configured".to_owned();
+    }
+    failures
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
 }
