@@ -1,4 +1,6 @@
-//! Error types for BEP 9 / BEP 10 metadata assembly and fetching.
+//! Error types for BEP 9 / BEP 10 metadata assembly, transport dialing, and fetching.
+
+use std::net::SocketAddr;
 
 use bt_protocol::metainfo::MetainfoError;
 use bt_protocol::wire::WireError;
@@ -23,9 +25,35 @@ pub enum AssemblerError {
     InvalidPiece(#[from] WireError),
 }
 
-/// Errors returned by [`crate::fetch_metadata_over_stream`] during a peer metadata session.
+/// Errors returned when validating peer endpoints or establishing TCP/uTP connections.
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    /// Peer address is non-dialable (port 0, unspecified, `0.0.0.0/8`, multicast, or broadcast).
+    #[error("invalid or non-dialable peer address {0}")]
+    InvalidPeerAddr(SocketAddr),
+    /// Peer IP family is disabled by the transport configuration.
+    #[error("address family disabled for peer {0}")]
+    AddressFamilyDisabled(SocketAddr),
+    /// Connection attempt exceeded the configured connect timeout.
+    #[error("transport connect timed out")]
+    Timeout,
+    /// Underlying TCP/socket connect or option configuration failed.
+    #[error("transport connect error: {0}")]
+    Connect(#[source] std::io::Error),
+    /// Binding an outbound uTP UDP socket failed.
+    #[error("transport bind error: {0}")]
+    Bind(#[source] std::io::Error),
+    /// uTP transport or handshake failed.
+    #[error("uTP transport error: {0}")]
+    Utp(String),
+}
+
+/// Errors returned by [`crate::fetch_metadata_over_stream`] and transport-backed peer fetches.
 #[derive(Debug, thiserror::Error)]
 pub enum FetchError {
+    /// Transport connection or validation failed before the `BitTorrent` session started.
+    #[error("transport error: {0}")]
+    Transport(#[from] TransportError),
     /// Stream I/O error before completing the 68-byte `BitTorrent` handshake.
     #[error("pre-handshake I/O error: {0}")]
     PreHandshakeIo(#[source] std::io::Error),
@@ -74,13 +102,21 @@ pub enum FetchError {
 }
 
 impl FetchError {
-    /// Returns `true` only when the peer failed prior to completing the `BitTorrent` handshake,
-    /// indicating a transport/reachability issue eligible for uTP fallback.
+    /// Returns `true` only when the peer failed due to a transient dial/reachability error
+    /// (`Transport(Connect | Timeout)`) or a pre-handshake stream I/O failure (`PreHandshakeIo`),
+    /// indicating eligibility for uTP fallback.
     #[must_use]
     pub const fn allows_utp_fallback(&self) -> bool {
         match self {
-            Self::PreHandshakeIo(_) => true,
-            Self::PostHandshakeIo(_)
+            Self::Transport(TransportError::Connect(_) | TransportError::Timeout)
+            | Self::PreHandshakeIo(_) => true,
+            Self::Transport(
+                TransportError::InvalidPeerAddr(_)
+                | TransportError::AddressFamilyDisabled(_)
+                | TransportError::Bind(_)
+                | TransportError::Utp(_),
+            )
+            | Self::PostHandshakeIo(_)
             | Self::Timeout
             | Self::HandshakeMismatch
             | Self::UnsupportedExtension
@@ -95,5 +131,39 @@ impl FetchError {
             | Self::HashMismatch
             | Self::InvalidMetainfo(_) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+
+    #[test]
+    fn allows_utp_fallback_distinguishes_dial_io_vs_permanent_and_post_handshake_errors() {
+        let addr: SocketAddr = "127.0.0.1:6881".parse().expect("valid addr");
+        let io_err = || io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
+
+        assert!(FetchError::Transport(TransportError::Connect(io_err())).allows_utp_fallback());
+        assert!(FetchError::Transport(TransportError::Timeout).allows_utp_fallback());
+        assert!(FetchError::PreHandshakeIo(io_err()).allows_utp_fallback());
+
+        assert!(
+            !FetchError::Transport(TransportError::InvalidPeerAddr(addr)).allows_utp_fallback()
+        );
+        assert!(
+            !FetchError::Transport(TransportError::AddressFamilyDisabled(addr))
+                .allows_utp_fallback()
+        );
+        assert!(!FetchError::Transport(TransportError::Bind(io_err())).allows_utp_fallback());
+        assert!(
+            !FetchError::Transport(TransportError::Utp("utp error".to_owned()))
+                .allows_utp_fallback()
+        );
+        assert!(!FetchError::PostHandshakeIo(io_err()).allows_utp_fallback());
+        assert!(!FetchError::Timeout.allows_utp_fallback());
+        assert!(!FetchError::PeerRejected.allows_utp_fallback());
+        assert!(!FetchError::HashMismatch.allows_utp_fallback());
     }
 }

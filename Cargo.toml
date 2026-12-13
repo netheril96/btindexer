@@ -17,6 +17,8 @@ pedantic = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
 crc32c = "0.6"
+librqbit-dualstack-sockets = "0.7"
+librqbit-utp = "0.7"
 prost = "0.14"
 prost-build = "0.14"
 prost-reflect = { version = "0.16", features = ["text-format"] }
@@ -30,4 +32,5 @@ subtle = "2.6"
 tempfile = "3"
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
 tracing = "0.1"
