@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/bt-config", "crates/bt-protocol", "crates/bt-dht", "crates/bt-metainfo"]
+members = ["crates/bt-config", "crates/bt-protocol", "crates/bt-dht", "crates/bt-metainfo", "crates/bt-store"]
 
 [workspace.package]
 version = "0.1.0"
@@ -35,3 +35,4 @@ thiserror = "2.0"
 tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-util = "0.7"
 tracing = "0.1"
+zstd = "0.13"

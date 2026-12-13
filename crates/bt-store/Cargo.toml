@@ -1,0 +1,15 @@
+[package]
+name = "bt-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bt-config = { path = "../bt-config" }
+bt-protocol = { path = "../bt-protocol" }
+thiserror.workspace = true
+zstd.workspace = true

@@ -1,0 +1,53 @@
+//! Error types for `bt-store` domain validation, codecs, and storage operations.
+
+use std::io;
+
+use bt_protocol::metadata_proto::MetadataProtoError;
+
+/// Structured error returned by `bt-store` domain types, codecs, and storage operations.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// Input record failed domain validation before persistence.
+    #[error("invalid torrent record: {0}")]
+    InvalidRecord(&'static str),
+
+    /// Integer value is outside the allowed signed SQLite `i64` storage range.
+    #[error("integer out of storage range for `{field}`: {value}")]
+    IntegerRange {
+        /// Name of the out-of-range field or value.
+        field: &'static str,
+        /// Stringified out-of-range value.
+        value: String,
+    },
+
+    /// Persisted permanent metadata row failed structural or flag consistency invariants.
+    #[error("corrupt permanent metadata row: {0}")]
+    CorruptRow(String),
+
+    /// Disposable derived state failed structural, schema, or fixed-width codec invariants.
+    #[error("corrupt derived store state: {0}")]
+    DerivedCorrupt(String),
+
+    /// Compressing `TorrentFiles` with zstd failed.
+    #[error("zstd compression failed: {0}")]
+    Compression(#[source] io::Error),
+
+    /// Decompressing `files_zstd` failed (corrupt frame, oversized window, or trailing bytes).
+    #[error("zstd decompression failed: {0}")]
+    Decompression(String),
+
+    /// Decompressed `files_zstd` payload exceeded [`crate::MAX_DECOMPRESSED_FILES_BYTES`].
+    #[error("decompressed files payload exceeded maximum of {max_bytes} bytes")]
+    DecompressedTooLarge {
+        /// Configured hard byte limit.
+        max_bytes: usize,
+    },
+
+    /// Protobuf encoding/decoding of `TorrentFiles` failed.
+    #[error("metadata protobuf error: {0}")]
+    MetadataProto(#[from] MetadataProtoError),
+
+    /// Underlying filesystem or stream I/O error.
+    #[error("storage I/O error: {0}")]
+    Io(#[from] io::Error),
+}
