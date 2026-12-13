@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/bt-config"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+prost = "0.14"
+prost-build = "0.14"
+prost-reflect = { version = "0.16", features = ["text-format"] }
+prost-types = "0.14"
+protox = "0.10"

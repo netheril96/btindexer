@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package btindexer.metadata.v1;
+
+message FileEntry {
+  string path = 1;
+  uint64 size = 2;
+}
+
+message TorrentFiles {
+  repeated FileEntry files = 1;
+}

@@ -1,0 +1,135 @@
+syntax = "proto3";
+
+package btindexer.config.v1;
+
+message Config {
+  StorageConfig storage = 1;
+  DhtConfig dht = 2;
+  MetainfoConfig metainfo = 3;
+  CrawlerConfig crawler = 4;
+  ApiConfig api = 5;
+  LoggingConfig logging = 6;
+}
+
+message StorageConfig {
+  optional string data_dir = 1;
+  optional string metadata_db_path = 2;
+  optional string derived_dir = 3;
+  SqliteConfig sqlite = 4;
+  FjallConfig fjall = 5;
+  TriageCacheConfig triage_cache = 6;
+}
+
+message SqliteConfig {
+  enum Synchronous {
+    SYNCHRONOUS_UNSPECIFIED = 0;
+    NORMAL = 1;
+    FULL = 2;
+  }
+
+  optional uint32 page_size = 1;
+  Synchronous synchronous = 2;
+  optional uint32 persist_batch_size = 3;
+  optional uint32 persist_batch_interval_secs = 4;
+  optional uint32 wal_checkpoint_interval_secs = 5;
+}
+
+message FjallConfig {
+  optional uint32 cache_mb = 1;
+  optional uint32 write_buffer_mb = 2;
+  optional uint32 compaction_workers = 3;
+  optional uint32 stats_flush_interval_secs = 4;
+}
+
+message TriageCacheConfig {
+  optional uint32 memory_mb = 1;
+}
+
+message RateLimitConfig {
+  optional double rps = 1;
+  optional uint32 burst = 2;
+}
+
+message DhtConfig {
+  bool disable_ipv4 = 1;
+  bool disable_ipv6 = 2;
+  optional string listen_ipv4 = 3;
+  optional string listen_ipv6 = 4;
+  optional uint32 virtual_nodes_per_family = 5;
+  bool disable_bep42 = 6;
+  repeated string bootstrap_nodes = 7;
+  bool disable_default_bootstrap_nodes = 8;
+  optional uint32 k_bucket_size = 9;
+  optional uint32 max_nodes_per_family = 10;
+  optional uint32 query_timeout_ms = 11;
+  RateLimitConfig outbound_per_ip_limit = 12;
+  RateLimitConfig inbound_global_limit = 13;
+  RateLimitConfig inbound_per_ip_limit = 14;
+  optional uint32 bep51_interval_clamp_secs = 15;
+  optional uint32 bep51_zero_yield_backoff_secs = 16;
+  optional uint32 find_node_target_rotate_secs = 17;
+  bool disable_incoming_announce_harvesting = 18;
+}
+
+message MetainfoConfig {
+  bool disable_tcp = 1;
+  bool disable_utp = 2;
+  optional uint32 tcp_connect_timeout_ms = 3;
+  optional uint32 utp_connect_timeout_ms = 4;
+  optional uint32 fetch_timeout_ms = 5;
+  optional uint32 max_metadata_size_bytes = 6;
+  optional uint32 hedged_peers_in_flight = 7;
+  optional uint32 max_peers_per_torrent = 8;
+  RateLimitConfig per_ip_limit = 9;
+}
+
+message BackoffConfig {
+  optional uint32 initial_delay_secs = 1;
+  optional uint32 max_delay_secs = 2;
+  optional double multiplier = 3;
+  optional uint32 max_retries = 4;
+}
+
+message FilterConfig {
+  optional uint32 max_files_per_torrent = 1;
+  optional uint32 min_name_length = 2;
+  optional uint64 min_total_size_bytes = 3;
+  bool reject_invalid_utf8 = 4;
+  bool disable_bep47_padding_filter = 5;
+  bool allow_private = 6;
+}
+
+message CrawlerConfig {
+  optional uint32 find_node_concurrency = 1;
+  optional uint32 sample_concurrency = 2;
+  optional uint32 get_peers_concurrency = 3;
+  optional uint32 metadata_fetch_concurrency = 4;
+  optional uint32 channel_capacity = 5;
+  optional uint32 triage_batch_size = 6;
+  optional uint32 triage_batch_wait_ms = 7;
+  BackoffConfig failed_hash_backoff = 8;
+  FilterConfig filter = 9;
+}
+
+message ApiConfig {
+  bool disable_api = 1;
+  optional string listen_addr = 2;
+  optional string listen_unix = 3;
+  optional uint32 unix_socket_mode = 4;
+  optional uint32 scan_chunk_size = 5;
+  optional uint32 max_concurrent_searches = 6;
+}
+
+message LoggingConfig {
+  enum Level {
+    LEVEL_UNSPECIFIED = 0;
+    ERROR = 1;
+    WARN = 2;
+    INFO = 3;
+    DEBUG = 4;
+    TRACE = 5;
+  }
+
+  Level level = 1;
+  bool json_format = 2;
+}
