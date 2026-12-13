@@ -69,6 +69,29 @@ pub enum StoreError {
     #[error("storage file not found: '{}'", .0.display())]
     NotFound(PathBuf),
 
+    /// Disposable derived directory does not exist or is uninitialized (non-creating offline path).
+    #[error("derived store directory missing or uninitialized: '{}'", .0.display())]
+    DerivedMissing(PathBuf),
+
+    /// Store lock file is already held by another active `TorrentStore` or `rebuild_derived`.
+    #[error("store lock already held at '{}'", .0.display())]
+    StoreLocked(PathBuf),
+
+    /// Derived store `last_indexed_id` exceeds permanent SQLite `MAX(id)`.
+    #[error(
+        "derived store is ahead of permanent metadata (derived_id={derived_id} > sqlite_max_id={sqlite_max_id})"
+    )]
+    DerivedAheadOfMetadata {
+        /// Highest indexed torrent ID recorded in Fjall `meta["last_indexed_id"]`.
+        derived_id: u64,
+        /// Highest torrent ID present in permanent SQLite `metadata.db`.
+        sqlite_max_id: u64,
+    },
+
+    /// `rebuild_derived` rejected an unsafe or overlapping target directory before touching disk.
+    #[error("unsafe rebuild_derived target path: {0}")]
+    UnsafeRebuildPath(String),
+
     /// Configured storage path is empty, a directory where a file was expected, or otherwise invalid.
     #[error("invalid storage path: '{}'", .0.display())]
     InvalidPath(PathBuf),

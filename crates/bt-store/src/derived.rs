@@ -331,6 +331,16 @@ impl DerivedStore {
     pub fn dir(&self) -> &Path {
         &self.dir
     }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_triage_raw_for_test(
+        &self,
+        hash: DhtHash,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        self.triage_state.insert(hash.as_bytes(), bytes)?;
+        Ok(())
+    }
 }
 
 fn validate_derived_dir(dir: &Path) -> Result<(), StoreError> {

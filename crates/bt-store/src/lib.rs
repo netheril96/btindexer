@@ -5,6 +5,7 @@ pub mod derived;
 pub mod error;
 pub mod sqlite;
 pub mod stats_buffer;
+pub mod store;
 pub mod triage_cache;
 pub mod types;
 
@@ -19,6 +20,11 @@ pub use sqlite::{
     SqliteMetadataStore, WalCheckpointStats,
 };
 pub use stats_buffer::{MAX_DIRTY_STATS_ENTRIES, SwarmStatsBackend, SwarmStatsBuffer};
+pub use store::{
+    OpenReport, PersistBatchOutcome, RebuildStats, StoreLock, StoreStats, TorrentStore,
+    TorrentWithStats, TriageDecision, inspect_derived_watermark, lookup_offline_v1,
+    lookup_offline_v2, rebuild_derived,
+};
 pub use triage_cache::{
     ClaimOutcome, MIN_TRIAGE_CACHE_ENTRIES, TRIAGE_CACHE_BYTES_PER_ENTRY, Tier1Lookup, TriageCache,
 };
