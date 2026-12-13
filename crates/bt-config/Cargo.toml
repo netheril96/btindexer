@@ -12,6 +12,9 @@ workspace = true
 prost.workspace = true
 prost-reflect.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [build-dependencies]
 prost.workspace = true
 prost-build.workspace = true

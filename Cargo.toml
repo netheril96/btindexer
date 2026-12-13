@@ -21,3 +21,4 @@ prost-build = "0.14"
 prost-reflect = { version = "0.16", features = ["text-format"] }
 prost-types = "0.14"
 protox = "0.10"
+tempfile = "3"

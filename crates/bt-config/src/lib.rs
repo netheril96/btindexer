@@ -4,6 +4,14 @@ use std::sync::LazyLock;
 
 use prost_reflect::{DescriptorError, DescriptorPool, MessageDescriptor};
 
+pub mod hardware;
+
+pub use hardware::{
+    AutoDefaults, DEFAULT_CPU_COUNT, DEFAULT_RAM_BYTES, HostProbe, HostResources, ProbeWarning,
+    StorageKind, StorageRole, SysHostProbe, linux_dev_major_minor, parse_proc_meminfo,
+    parse_rotational,
+};
+
 /// Generated protobuf types for `btindexer.config.v1`.
 #[allow(clippy::all, clippy::pedantic)]
 pub mod proto {
