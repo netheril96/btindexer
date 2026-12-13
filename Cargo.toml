@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/bt-config"]
+members = ["crates/bt-config", "crates/bt-protocol"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,6 +16,7 @@ correctness = { level = "deny", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
+crc32c = "0.6"
 prost = "0.14"
 prost-build = "0.14"
 prost-reflect = { version = "0.16", features = ["text-format"] }
