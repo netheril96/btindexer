@@ -88,9 +88,14 @@ name = "bt-crawler"
 version = "0.1.0"
 dependencies = [
  "bt-config",
+ "bt-dht",
+ "bt-metainfo",
  "bt-protocol",
+ "bt-store",
+ "tempfile",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -10,9 +10,14 @@ workspace = true
 
 [dependencies]
 bt-config = { path = "../bt-config" }
+bt-dht = { path = "../bt-dht" }
+bt-metainfo = { path = "../bt-metainfo" }
 bt-protocol = { path = "../bt-protocol" }
+bt-store = { path = "../bt-store" }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util"] }
