@@ -1,10 +1,12 @@
 //! Structured CLI and parsing error types with deterministic exit-code mapping.
 
 use std::io;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use bt_config::ConfigError;
 use bt_protocol::id::HexParseError;
+use bt_store::StoreError;
 
 /// Error returned when parsing a CLI or HTTP info-hash argument fails.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -82,6 +84,76 @@ impl AppError {
     pub fn exit_code(&self) -> ExitCode {
         ExitCode::from(self.exit_code_u8())
     }
+}
+
+/// Error returned by HTTP point-lookup service implementations.
+#[derive(Debug, thiserror::Error)]
+pub enum LookupError {
+    /// Point lookup is unavailable in this server mode (e.g. `--search-only`).
+    #[error("point lookup is unavailable in search-only mode")]
+    Unavailable,
+
+    /// Underlying storage error during point lookup.
+    #[error("lookup store error: {0}")]
+    Store(#[from] StoreError),
+}
+
+/// Error returned when binding API listeners or servicing API metadata/health checks.
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    /// Unix domain sockets are not supported on this platform.
+    #[error("unix domain sockets are not supported on this platform")]
+    UnixSocketUnsupported,
+
+    /// Sibling temporary Unix socket path exceeds the 107-byte `sockaddr_un` limit.
+    #[error(
+        "unix socket temporary path '{}' exceeds {max_bytes}-byte sockaddr_un limit ({actual_bytes} bytes)",
+        path.display()
+    )]
+    UnixSocketPathTooLong {
+        /// Temporary sibling socket path that exceeded the limit.
+        path: PathBuf,
+        /// Actual byte length of `path`.
+        actual_bytes: usize,
+        /// Maximum supported Linux `sun_path` byte length (`107`).
+        max_bytes: usize,
+    },
+
+    /// Target Unix socket path already exists and is not a socket (file, symlink, or directory).
+    #[error("unix socket path '{}' already exists and is not a socket", path.display())]
+    UnixPathNotASocket {
+        /// Existing non-socket path.
+        path: PathBuf,
+    },
+
+    /// Target Unix socket path is already actively accepting connections.
+    #[error("unix socket '{}' is already in use by a live listener", path.display())]
+    UnixSocketInUse {
+        /// Existing live socket path.
+        path: PathBuf,
+    },
+
+    /// Failed to bind a TCP or Unix API listener.
+    #[error("failed to bind API listener at '{address}': {source}")]
+    Bind {
+        /// Target socket address or filesystem path string.
+        address: String,
+        /// Underlying OS bind/connect error.
+        #[source]
+        source: io::Error,
+    },
+
+    /// Underlying storage error during an API service check or snapshot.
+    #[error("API storage error: {0}")]
+    Store(#[from] StoreError),
+
+    /// Underlying filesystem or stream I/O error.
+    #[error("API I/O error: {0}")]
+    Io(#[from] io::Error),
+
+    /// Internal service failure surfaced at an API boundary.
+    #[error("internal API service error: {0}")]
+    Internal(String),
 }
 
 #[cfg(test)]

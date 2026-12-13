@@ -2,6 +2,10 @@
 
 use std::fmt::Write as _;
 
+use bt_protocol::infohash::InfoHash;
+use bt_protocol::metainfo::TorrentFile;
+use bt_search::SearchHit;
+use bt_store::{StoreStats, SwarmStats, TorrentFlags, TorrentId, TorrentWithStats};
 use serde::Serialize;
 
 /// Individual file entry inside a torrent payload.
@@ -225,6 +229,115 @@ pub struct StatsDto {
 pub struct HealthDto {
     /// Readiness status string (e.g. `"ok"`).
     pub status: &'static str,
+}
+
+impl From<TorrentFile> for FileDto {
+    fn from(file: TorrentFile) -> Self {
+        Self {
+            path: file.path,
+            size: file.size,
+        }
+    }
+}
+
+impl From<SwarmStats> for SwarmStatsDto {
+    fn from(stats: SwarmStats) -> Self {
+        Self {
+            last_seen_at: stats.last_seen_at,
+            discovery_peers: stats.discovery_peers,
+            passive_hits_total: stats.passive_hits_total,
+            recent_activity_milli: stats.recent_activity_milli,
+        }
+    }
+}
+
+struct TorrentDtoParts {
+    id: TorrentId,
+    info_hash: InfoHash,
+    name: String,
+    total_size: u64,
+    file_count: u64,
+    source: Option<String>,
+    flags: TorrentFlags,
+    discovered_at: u64,
+    files: Option<Vec<TorrentFile>>,
+    stats: Option<SwarmStats>,
+}
+
+impl From<TorrentDtoParts> for TorrentDto {
+    fn from(parts: TorrentDtoParts) -> Self {
+        let magnet = parts.info_hash.to_magnet_uri(Some(&parts.name));
+        Self {
+            id: parts.id.get(),
+            v1_hash: parts.info_hash.v1().map(|h| h.to_string()),
+            v2_hash: parts.info_hash.v2().map(|h| h.to_string()),
+            magnet,
+            name: parts.name,
+            total_size: parts.total_size,
+            file_count: parts.file_count,
+            source: parts.source,
+            private: parts.flags.is_private(),
+            files_truncated: parts.flags.is_files_truncated(),
+            files_unknown: parts.flags.is_files_unknown(),
+            discovered_at: parts.discovered_at,
+            files: parts
+                .files
+                .map(|files| files.into_iter().map(FileDto::from).collect()),
+            stats: parts.stats.map(SwarmStatsDto::from),
+        }
+    }
+}
+
+impl From<SearchHit> for TorrentDto {
+    fn from(hit: SearchHit) -> Self {
+        TorrentDtoParts {
+            id: hit.id,
+            info_hash: hit.info_hash,
+            name: hit.name,
+            total_size: hit.total_size,
+            file_count: hit.file_count,
+            source: hit.source,
+            flags: hit.flags,
+            discovered_at: hit.discovered_at,
+            files: hit.files,
+            stats: hit.stats,
+        }
+        .into()
+    }
+}
+
+impl From<TorrentWithStats> for TorrentDto {
+    fn from(item: TorrentWithStats) -> Self {
+        TorrentDtoParts {
+            id: item.torrent.id,
+            info_hash: item.torrent.info_hash,
+            name: item.torrent.name,
+            total_size: item.torrent.total_size,
+            file_count: item.torrent.file_count,
+            source: item.torrent.source,
+            flags: item.torrent.flags,
+            discovered_at: item.torrent.discovered_at,
+            files: Some(item.torrent.files),
+            stats: item.stats,
+        }
+        .into()
+    }
+}
+
+impl From<StoreStats> for StoreStatsDto {
+    fn from(stats: StoreStats) -> Self {
+        Self {
+            max_id: stats.metadata.max_id,
+            torrent_count: stats.metadata.torrent_count,
+            db_size_bytes: stats.metadata.db_size_bytes,
+            last_indexed_id: Some(stats.last_indexed_id),
+            derived_locked: false,
+            dirty_stats_entries: Some(stats.dirty_stats_entries),
+            dropped_stats_updates: Some(stats.dropped_stats_updates),
+            triage_cache_len: Some(stats.triage_cache_len),
+            in_flight_count: Some(stats.in_flight_count),
+        }
+    }
 }
 
 /// Formats a [`TorrentDto`] into a deterministic human-readable text block.
@@ -687,5 +800,84 @@ mod tests {
         assert!(daemon_text.contains("DHT:"));
         assert!(daemon_text.contains("Metainfo:"));
         assert!(daemon_text.contains("Crawler:"));
+    }
+
+    #[test]
+    fn dto_from_conversions_preserve_flags_hashes_files_and_stats() {
+        use bt_store::{MetadataDbStats, StoredTorrent};
+
+        let v1 = "0123456789abcdef0123456789abcdef01234567"
+            .parse::<InfoHashV1>()
+            .expect("v1");
+        let v2 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+            .parse::<InfoHashV2>()
+            .expect("v2");
+        let hit = SearchHit {
+            id: TorrentId::try_from_u64(5).expect("id"),
+            info_hash: InfoHash::V2(v2),
+            name: "Pure V2".to_owned(),
+            total_size: 8_192,
+            file_count: 3,
+            source: Some("import".to_owned()),
+            flags: TorrentFlags::FILES_TRUNCATED | TorrentFlags::PRIVATE,
+            discovered_at: 1_700_000_500,
+            files: None,
+            stats: None,
+        };
+        let hit_dto = TorrentDto::from(hit);
+        assert_eq!(hit_dto.id, 5);
+        assert_eq!(hit_dto.v1_hash, None);
+        assert_eq!(hit_dto.v2_hash, Some(v2.to_string()));
+        assert!(hit_dto.private);
+        assert!(hit_dto.files_truncated);
+        assert!(!hit_dto.files_unknown);
+        assert_eq!(hit_dto.files, None);
+        assert_eq!(hit_dto.stats, None);
+
+        let tws = TorrentWithStats {
+            torrent: StoredTorrent {
+                id: TorrentId::try_from_u64(6).expect("id"),
+                info_hash: InfoHash::V1(v1),
+                name: "V1 Lookup".to_owned(),
+                total_size: 1_024,
+                file_count: 1,
+                source: None,
+                flags: TorrentFlags::IS_SINGLE_FILE,
+                discovered_at: 1_700_000_600,
+                files: vec![TorrentFile {
+                    path: "a.bin".to_owned(),
+                    size: 1_024,
+                }],
+            },
+            stats: Some(SwarmStats {
+                last_seen_at: 1_700_000_700,
+                discovery_peers: 4,
+                passive_hits_total: 15,
+                recent_activity_milli: 3_000,
+            }),
+        };
+        let tws_dto = TorrentDto::from(tws);
+        assert_eq!(tws_dto.id, 6);
+        assert_eq!(tws_dto.v1_hash, Some(v1.to_string()));
+        assert_eq!(tws_dto.files.as_ref().expect("files").len(), 1);
+        assert_eq!(tws_dto.stats.as_ref().expect("stats").discovery_peers, 4);
+
+        let store_dto = StoreStatsDto::from(StoreStats {
+            metadata: MetadataDbStats {
+                max_id: 20,
+                torrent_count: 18,
+                db_size_bytes: 8_192,
+            },
+            last_indexed_id: 20,
+            dirty_stats_entries: 3,
+            dropped_stats_updates: 1,
+            triage_cache_len: 100,
+            in_flight_count: 2,
+        });
+        assert_eq!(store_dto.max_id, 20);
+        assert_eq!(store_dto.last_indexed_id, Some(20));
+        assert!(!store_dto.derived_locked);
+        assert_eq!(store_dto.dirty_stats_entries, Some(3));
+        assert_eq!(store_dto.in_flight_count, Some(2));
     }
 }
