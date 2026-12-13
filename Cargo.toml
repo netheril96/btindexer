@@ -26,6 +26,7 @@ prost-build = "0.14"
 prost-reflect = { version = "0.16", features = ["text-format"] }
 prost-types = "0.14"
 protox = "0.10"
+quick_cache = "0.6"
 rand = "0.9"
 rusqlite = { version = "0.37", features = ["bundled"] }
 sha1 = "0.10"
