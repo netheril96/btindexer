@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/bt-config", "crates/bt-protocol"]
+members = ["crates/bt-config", "crates/bt-protocol", "crates/bt-dht"]
 
 [workspace.package]
 version = "0.1.0"
@@ -22,7 +22,9 @@ prost-build = "0.14"
 prost-reflect = { version = "0.16", features = ["text-format"] }
 prost-types = "0.14"
 protox = "0.10"
+rand = "0.9"
 sha1 = "0.10"
 sha2 = "0.10"
+subtle = "2.6"
 tempfile = "3"
 thiserror = "2.0"
