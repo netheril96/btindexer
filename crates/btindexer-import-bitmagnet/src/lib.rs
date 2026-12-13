@@ -26,7 +26,8 @@ pub use source::{
     plan_ctid_ranges, resolve_execution_plan, rewrite_dsn_sslmode_for_tokio_postgres,
 };
 pub use transform::{
-    BitmagnetFilesStatus, MIN_VALID_PUBLISHED_AT, RawBitmagnetBundle, RawBitmagnetFile,
-    RawBitmagnetSource, RawBitmagnetTorrent, SkipReason, TransformOptions, TransformOutcome,
-    transform_bundle, transform_row,
+    BitmagnetFilesStatus, CollectedFiles, MIN_VALID_PUBLISHED_AT, MultiFileAccumulator,
+    RawBitmagnetBundle, RawBitmagnetFile, RawBitmagnetSource, RawBitmagnetTorrent, SkipReason,
+    SourceAccumulator, TransformOptions, TransformOutcome, transform_accumulated, transform_bundle,
+    transform_row,
 };

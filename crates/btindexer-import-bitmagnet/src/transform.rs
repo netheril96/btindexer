@@ -3,6 +3,7 @@
 //! Handles all 12 verified bitmagnet database anomalies and reuses `bt-protocol`'s canonical
 //! `sanitize_torrent_name`, `sanitize_file_path`, and `is_bep47_padding_path` helpers.
 
+use std::collections::BinaryHeap;
 use std::num::NonZeroU64;
 
 use bt_config::FilterConfigResolved;
@@ -191,53 +192,197 @@ pub fn transform_bundle(bundle: &RawBitmagnetBundle, opts: &TransformOptions) ->
     transform_row(&bundle.torrent, &bundle.files, &bundle.sources, opts)
 }
 
-struct CollectedFiles {
+/// Bounded summary of child `torrent_files` rows accumulated for a multi-file torrent.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CollectedFiles {
     top_files: Vec<TorrentFile>,
     surviving_count: u64,
     padding_stripped: u64,
     non_padding_sum: i64,
 }
 
-fn collect_multi_files(
-    files: &[RawBitmagnetFile],
-    opts: &TransformOptions,
-) -> Result<CollectedFiles, SkipReason> {
-    let mut surviving = Vec::with_capacity(files.len());
-    let mut padding_stripped: u64 = 0;
-    let mut non_padding_sum: i64 = 0;
+impl CollectedFiles {
+    /// Returns the retained top files sorted by size descending, then path ascending.
+    #[must_use]
+    pub fn top_files(&self) -> &[TorrentFile] {
+        &self.top_files
+    }
 
-    for file in files {
-        if file.size < 0 {
-            return Err(SkipReason::InvalidSize);
+    /// Returns the total count of surviving non-padding files observed.
+    #[must_use]
+    pub const fn surviving_count(&self) -> u64 {
+        self.surviving_count
+    }
+
+    /// Returns the count of BEP 47 padding files stripped during accumulation.
+    #[must_use]
+    pub const fn padding_stripped(&self) -> u64 {
+        self.padding_stripped
+    }
+
+    /// Returns the checked sum of non-padding file sizes in bytes.
+    #[must_use]
+    pub const fn non_padding_sum(&self) -> i64 {
+        self.non_padding_sum
+    }
+}
+
+/// Wrapper ordering [`TorrentFile`] so the *worst* file (smallest size, or lexicographically
+/// largest path on ties) sits at the root of a max-[`BinaryHeap`] for O(log K) eviction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorstFirstFile(TorrentFile);
+
+impl Ord for WorstFirstFile {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .0
+            .size
+            .cmp(&self.0.size)
+            .then_with(|| self.0.path.cmp(&other.0.path))
+    }
+}
+
+impl PartialOrd for WorstFirstFile {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Streaming bounded accumulator for `torrent_files` rows belonging to a multi-file torrent.
+///
+/// Allocates its internal heap lazily (`BinaryHeap::new()`) only when non-padding files arrive
+/// and `max_files > 0`.
+#[derive(Debug, Clone)]
+pub struct MultiFileAccumulator {
+    max_files: usize,
+    disable_bep47_padding_filter: bool,
+    heap: BinaryHeap<WorstFirstFile>,
+    surviving_count: u64,
+    padding_stripped: u64,
+    non_padding_sum: i64,
+    first_error: Option<SkipReason>,
+}
+
+impl MultiFileAccumulator {
+    /// Creates a new [`MultiFileAccumulator`] with zero upfront heap allocation.
+    #[must_use]
+    pub const fn new(opts: &TransformOptions) -> Self {
+        Self {
+            max_files: opts.max_files,
+            disable_bep47_padding_filter: opts.disable_bep47_padding_filter,
+            heap: BinaryHeap::new(),
+            surviving_count: 0,
+            padding_stripped: 0,
+            non_padding_sum: 0,
+            first_error: None,
         }
-        let Ok(clean_path) = sanitize_file_path([file.path.as_bytes()], false) else {
-            return Err(SkipReason::UnsafePath);
+    }
+
+    /// Processes a single child `torrent_files` row, latching the first validation error.
+    pub fn push(&mut self, path: &str, size: i64) {
+        if self.first_error.is_some() {
+            return;
+        }
+        if size < 0 {
+            self.first_error = Some(SkipReason::InvalidSize);
+            return;
+        }
+        let Ok(clean_path) = sanitize_file_path([path.as_bytes()], false) else {
+            self.first_error = Some(SkipReason::UnsafePath);
+            return;
         };
-        if !opts.disable_bep47_padding_filter && is_bep47_padding_path(&clean_path) {
-            padding_stripped = padding_stripped.saturating_add(1);
-            continue;
+        if !self.disable_bep47_padding_filter && is_bep47_padding_path(&clean_path) {
+            self.padding_stripped = self.padding_stripped.saturating_add(1);
+            return;
         }
-        non_padding_sum = non_padding_sum
-            .checked_add(file.size)
-            .ok_or(SkipReason::IntegerRange)?;
-        let file_size = u64::try_from(file.size).unwrap_or(0);
-        surviving.push(TorrentFile {
+        let Some(new_sum) = self.non_padding_sum.checked_add(size) else {
+            self.first_error = Some(SkipReason::IntegerRange);
+            return;
+        };
+        self.non_padding_sum = new_sum;
+        self.surviving_count = self.surviving_count.saturating_add(1);
+
+        if self.max_files == 0 {
+            return;
+        }
+
+        let file_size = u64::try_from(size).unwrap_or(0);
+        let item = WorstFirstFile(TorrentFile {
             path: clean_path,
             size: file_size,
         });
+        if self.heap.len() < self.max_files {
+            self.heap.push(item);
+        } else if let Some(mut worst) = self.heap.peek_mut()
+            && item < *worst
+        {
+            *worst = item;
+        }
     }
 
-    // Capture surviving count BEFORE truncating to opts.max_files so max_files == 0 works.
-    let surviving_count = u64::try_from(surviving.len()).unwrap_or(u64::MAX);
-    surviving.sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
-    surviving.truncate(opts.max_files);
+    /// Finalizes accumulation, returning either the latched [`SkipReason`] or [`CollectedFiles`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`SkipReason`] latched during [`MultiFileAccumulator::push`]
+    /// (`InvalidSize`, `UnsafePath`, or `IntegerRange`).
+    pub fn finish(self) -> Result<CollectedFiles, SkipReason> {
+        if let Some(err) = self.first_error {
+            return Err(err);
+        }
+        let mut top_files: Vec<TorrentFile> = self.heap.into_iter().map(|w| w.0).collect();
+        top_files.sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+        Ok(CollectedFiles {
+            top_files,
+            surviving_count: self.surviving_count,
+            padding_stripped: self.padding_stripped,
+            non_padding_sum: self.non_padding_sum,
+        })
+    }
+}
 
-    Ok(CollectedFiles {
-        top_files: surviving,
-        surviving_count,
-        padding_stripped,
-        non_padding_sum,
-    })
+/// Streaming aggregator for `torrents_torrent_sources` rows associated with a single torrent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceAccumulator {
+    min_ts: i64,
+    max_peers: u32,
+}
+
+impl SourceAccumulator {
+    /// Creates a new [`SourceAccumulator`] seeded with the parent torrent's `created_at_unix`.
+    #[must_use]
+    pub const fn new(created_at_unix: i64) -> Self {
+        Self {
+            min_ts: created_at_unix,
+            max_peers: 0,
+        }
+    }
+
+    /// Incorporates one `torrents_torrent_sources` row into the discovery aggregate.
+    pub fn push(&mut self, src: &RawBitmagnetSource) {
+        self.min_ts = self.min_ts.min(src.created_at_unix);
+        if let Some(published_at) = src.published_at_unix
+            && published_at > MIN_VALID_PUBLISHED_AT
+        {
+            self.min_ts = self.min_ts.min(published_at);
+        }
+        let seeders = src
+            .seeders
+            .and_then(|s| u32::try_from(s.max(0)).ok())
+            .unwrap_or(0);
+        let leechers = src
+            .leechers
+            .and_then(|l| u32::try_from(l.max(0)).ok())
+            .unwrap_or(0);
+        self.max_peers = self.max_peers.max(seeders.saturating_add(leechers));
+    }
+
+    /// Finalizes the aggregate and returns `(discovered_at, discovery_peers)`.
+    #[must_use]
+    pub fn finish(self) -> (u64, u32) {
+        let discovered_at = u64::try_from(self.min_ts.max(0)).unwrap_or(0);
+        (discovered_at, self.max_peers)
+    }
 }
 
 fn resolve_total_size(raw: &RawBitmagnetTorrent, non_padding_sum: i64) -> u64 {
@@ -308,37 +453,16 @@ fn check_admission_policy(
     Ok(())
 }
 
-fn aggregate_sources(created_at_unix: i64, sources: &[RawBitmagnetSource]) -> (u64, u32) {
-    let mut min_ts = created_at_unix;
-    let mut max_peers: u32 = 0;
-    for src in sources {
-        min_ts = min_ts.min(src.created_at_unix);
-        if let Some(published_at) = src.published_at_unix
-            && published_at > MIN_VALID_PUBLISHED_AT
-        {
-            min_ts = min_ts.min(published_at);
-        }
-        let seeders = src
-            .seeders
-            .and_then(|s| u32::try_from(s.max(0)).ok())
-            .unwrap_or(0);
-        let leechers = src
-            .leechers
-            .and_then(|l| u32::try_from(l.max(0)).ok())
-            .unwrap_or(0);
-        max_peers = max_peers.max(seeders.saturating_add(leechers));
-    }
-    let discovered_at = u64::try_from(min_ts.max(0)).unwrap_or(0);
-    (discovered_at, max_peers)
-}
-
-/// Pure 10-step transformation of a bitmagnet `torrents` row + files + sources into a
-/// validated [`NewTorrentRecord`] or deterministic [`SkipReason`].
+/// Pure 10-step transformation of a bitmagnet `torrents` row plus pre-accumulated files and
+/// sources into a validated [`NewTorrentRecord`] or deterministic [`SkipReason`].
+///
+/// Executes torrent-level steps 1–4 before inspecting `collected_files` so torrent-level errors
+/// take precedence over child-file errors, and ignores `collected_files` for `Single` / `NoInfo`.
 #[must_use]
-pub fn transform_row(
+pub fn transform_accumulated(
     raw: &RawBitmagnetTorrent,
-    files: &[RawBitmagnetFile],
-    sources: &[RawBitmagnetSource],
+    collected_files: Option<Result<CollectedFiles, SkipReason>>,
+    source_acc: SourceAccumulator,
     opts: &TransformOptions,
 ) -> TransformOutcome {
     // 1. Validate 20-byte v1 info_hash.
@@ -365,22 +489,18 @@ pub fn transform_row(
         return TransformOutcome::Skip(SkipReason::UnsafePath);
     };
 
-    // 5. Process child files for Multi / OverThreshold.
+    // 5. Process child files for Multi / OverThreshold (ignore collected_files for Single / NoInfo).
     let collected = if matches!(
         raw.files_status,
         BitmagnetFilesStatus::Multi | BitmagnetFilesStatus::OverThreshold
     ) {
-        match collect_multi_files(files, opts) {
-            Ok(c) => c,
-            Err(reason) => return TransformOutcome::Skip(reason),
+        match collected_files {
+            Some(Ok(c)) => c,
+            Some(Err(reason)) => return TransformOutcome::Skip(reason),
+            None => CollectedFiles::default(),
         }
     } else {
-        CollectedFiles {
-            top_files: Vec::new(),
-            surviving_count: 0,
-            padding_stripped: 0,
-            non_padding_sum: 0,
-        }
+        CollectedFiles::default()
     };
 
     // 6. Resolve total_size (fixing bitmagnet's stale-zero ON CONFLICT bug without assuming equality).
@@ -398,7 +518,7 @@ pub fn transform_row(
     }
 
     // 9. Aggregate discovery timestamp and peer count across sources.
-    let (discovered_at, max_peers) = aggregate_sources(raw.created_at_unix, sources);
+    let (discovered_at, max_peers) = source_acc.finish();
 
     // 10. Construct NewTorrentRecord (always source: None — never conflate bitmagnet source with BEP 27).
     match NewTorrentRecord::new(
@@ -414,6 +534,36 @@ pub fn transform_row(
         Ok(record) => TransformOutcome::Accept(record),
         Err(_) => TransformOutcome::Skip(SkipReason::IntegerRange),
     }
+}
+
+/// Pure 10-step transformation of a bitmagnet `torrents` row + files + sources into a
+/// validated [`NewTorrentRecord`] or deterministic [`SkipReason`].
+#[must_use]
+pub fn transform_row(
+    raw: &RawBitmagnetTorrent,
+    files: &[RawBitmagnetFile],
+    sources: &[RawBitmagnetSource],
+    opts: &TransformOptions,
+) -> TransformOutcome {
+    let collected_files = if matches!(
+        raw.files_status,
+        BitmagnetFilesStatus::Multi | BitmagnetFilesStatus::OverThreshold
+    ) {
+        let mut file_acc = MultiFileAccumulator::new(opts);
+        for file in files {
+            file_acc.push(&file.path, file.size);
+        }
+        Some(file_acc.finish())
+    } else {
+        None
+    };
+
+    let mut source_acc = SourceAccumulator::new(raw.created_at_unix);
+    for src in sources {
+        source_acc.push(src);
+    }
+
+    transform_accumulated(raw, collected_files, source_acc, opts)
 }
 
 #[cfg(test)]
@@ -927,5 +1077,571 @@ mod tests {
             panic!("expected accept");
         };
         assert_eq!(rec_neg.discovered_at(), 0);
+    }
+
+    #[test]
+    fn multi_file_accumulator_lazy_heap_and_max_files_zero() {
+        let opts_nonzero = TransformOptions {
+            max_files: 10,
+            ..TransformOptions::default()
+        };
+        let mut acc_lazy = MultiFileAccumulator::new(&opts_nonzero);
+        assert_eq!(acc_lazy.heap.capacity(), 0);
+        // Padding-only pushes must NOT allocate the heap.
+        acc_lazy.push(".pad/00001", 1_024);
+        acc_lazy.push("sub/_____padding_file_0_test", 2_048);
+        assert_eq!(acc_lazy.heap.capacity(), 0);
+        let collected_pad = acc_lazy.finish().expect("padding-only finishes ok");
+        assert_eq!(collected_pad.surviving_count(), 0);
+        assert_eq!(collected_pad.padding_stripped(), 2);
+        assert_eq!(collected_pad.non_padding_sum(), 0);
+        assert_eq!(collected_pad.top_files(), []);
+
+        // max_files == 0 must skip heap allocation while preserving counts, sums, and errors.
+        let opts_zero = TransformOptions {
+            max_files: 0,
+            ..TransformOptions::default()
+        };
+        let mut acc = MultiFileAccumulator::new(&opts_zero);
+        acc.push("dir/a.bin", 120);
+        acc.push(".pad/0", 999);
+        acc.push("dir/b.bin", 380);
+        assert_eq!(acc.heap.capacity(), 0);
+
+        let collected = acc.finish().expect("max_files == 0 valid files");
+        assert_eq!(collected.top_files(), []);
+        assert_eq!(collected.surviving_count(), 2);
+        assert_eq!(collected.padding_stripped(), 1);
+        assert_eq!(collected.non_padding_sum(), 500);
+
+        // Error latching still fires when max_files == 0.
+        let mut err_size = MultiFileAccumulator::new(&opts_zero);
+        err_size.push("ok.bin", 10);
+        err_size.push("neg.bin", -1);
+        assert_eq!(err_size.heap.capacity(), 0);
+        assert_eq!(err_size.finish(), Err(SkipReason::InvalidSize));
+
+        let mut err_path = MultiFileAccumulator::new(&opts_zero);
+        err_path.push("../bad", 10);
+        assert_eq!(err_path.finish(), Err(SkipReason::UnsafePath));
+
+        let mut err_overflow = MultiFileAccumulator::new(&opts_zero);
+        err_overflow.push("huge1.bin", i64::MAX);
+        err_overflow.push("huge2.bin", 1);
+        assert_eq!(err_overflow.heap.capacity(), 0);
+        assert_eq!(err_overflow.finish(), Err(SkipReason::IntegerRange));
+    }
+
+    #[test]
+    fn multi_file_accumulator_first_error_latching_precedence() {
+        let opts = TransformOptions {
+            max_files: 5,
+            ..TransformOptions::default()
+        };
+
+        // InvalidSize before UnsafePath and IntegerRange.
+        let mut a = MultiFileAccumulator::new(&opts);
+        a.push("valid.bin", 100);
+        a.push("neg.bin", -5);
+        a.push("../bad", 10);
+        a.push("huge.bin", i64::MAX);
+        a.push("after_err.bin", 200);
+        assert_eq!(a.surviving_count, 1);
+        assert_eq!(a.non_padding_sum, 100);
+        assert_eq!(a.finish(), Err(SkipReason::InvalidSize));
+
+        // UnsafePath before InvalidSize and IntegerRange.
+        let mut b = MultiFileAccumulator::new(&opts);
+        b.push("../bad", 10);
+        b.push("neg.bin", -5);
+        b.push("huge.bin", i64::MAX);
+        assert_eq!(b.finish(), Err(SkipReason::UnsafePath));
+
+        // IntegerRange before InvalidSize and UnsafePath.
+        let mut c = MultiFileAccumulator::new(&opts);
+        c.push("huge1.bin", i64::MAX);
+        c.push("huge2.bin", 1);
+        c.push("neg.bin", -5);
+        c.push("../bad", 10);
+        assert_eq!(c.finish(), Err(SkipReason::IntegerRange));
+    }
+
+    #[test]
+    fn transform_accumulated_torrent_errors_override_child_errors() {
+        let opts = TransformOptions::default();
+        let child_err = Some(Err(SkipReason::IntegerRange));
+
+        // 1. InvalidHashLen overrides child error.
+        let mut bad_hash = base_torrent(BitmagnetFilesStatus::Multi);
+        bad_hash.info_hash = vec![0xaa; 19];
+        assert_eq!(
+            transform_accumulated(
+                &bad_hash,
+                child_err.clone(),
+                SourceAccumulator::new(0),
+                &opts
+            ),
+            TransformOutcome::Skip(SkipReason::InvalidHashLen)
+        );
+
+        // 2. NoInfo overrides child error (and ignores collected_files).
+        let no_info = base_torrent(BitmagnetFilesStatus::NoInfo);
+        assert_eq!(
+            transform_accumulated(
+                &no_info,
+                child_err.clone(),
+                SourceAccumulator::new(0),
+                &opts
+            ),
+            TransformOutcome::Skip(SkipReason::NoInfo)
+        );
+
+        // 3a. Negative raw.size overrides child error.
+        let mut neg_size = base_torrent(BitmagnetFilesStatus::Multi);
+        neg_size.size = -1;
+        assert_eq!(
+            transform_accumulated(
+                &neg_size,
+                child_err.clone(),
+                SourceAccumulator::new(0),
+                &opts
+            ),
+            TransformOutcome::Skip(SkipReason::InvalidSize)
+        );
+
+        // 3b. Negative raw.files_count overrides child error.
+        let mut neg_count = base_torrent(BitmagnetFilesStatus::OverThreshold);
+        neg_count.files_count = Some(-2);
+        assert_eq!(
+            transform_accumulated(
+                &neg_count,
+                child_err.clone(),
+                SourceAccumulator::new(0),
+                &opts
+            ),
+            TransformOutcome::Skip(SkipReason::InvalidFilesCount)
+        );
+
+        // 4. Unsafe torrent name overrides child error.
+        let mut bad_name = base_torrent(BitmagnetFilesStatus::Multi);
+        bad_name.name = "bad/name".to_owned();
+        assert_eq!(
+            transform_accumulated(&bad_name, child_err, SourceAccumulator::new(0), &opts),
+            TransformOutcome::Skip(SkipReason::UnsafePath)
+        );
+    }
+
+    #[test]
+    fn transform_accumulated_ignores_collected_files_for_single_and_no_info() {
+        let opts = TransformOptions::default();
+        let child_err = Some(Err(SkipReason::IntegerRange));
+        let mut file_acc = MultiFileAccumulator::new(&opts);
+        file_acc.push("stray.bin", 999);
+        let non_empty_collected = Some(file_acc.finish());
+
+        let single = base_torrent(BitmagnetFilesStatus::Single);
+        let expected_single = transform_row(&single, &[], &[], &opts);
+        assert_eq!(
+            transform_accumulated(
+                &single,
+                child_err.clone(),
+                SourceAccumulator::new(single.created_at_unix),
+                &opts
+            ),
+            expected_single
+        );
+        assert_eq!(
+            transform_accumulated(
+                &single,
+                non_empty_collected.clone(),
+                SourceAccumulator::new(single.created_at_unix),
+                &opts
+            ),
+            expected_single
+        );
+
+        let no_info = base_torrent(BitmagnetFilesStatus::NoInfo);
+        let opts_inc = TransformOptions {
+            include_no_info: true,
+            ..opts
+        };
+        let expected_no_info = transform_row(&no_info, &[], &[], &opts_inc);
+        assert_eq!(
+            transform_accumulated(
+                &no_info,
+                child_err,
+                SourceAccumulator::new(no_info.created_at_unix),
+                &opts_inc
+            ),
+            expected_no_info
+        );
+        assert_eq!(
+            transform_accumulated(
+                &no_info,
+                non_empty_collected,
+                SourceAccumulator::new(no_info.created_at_unix),
+                &opts_inc
+            ),
+            expected_no_info
+        );
+    }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn gen_range(&mut self, upper: usize) -> usize {
+            usize::try_from(self.next_u64() % u64::try_from(upper).unwrap()).unwrap()
+        }
+
+        fn gen_bool(&mut self, numerator: u64, denominator: u64) -> bool {
+            (self.next_u64() % denominator) < numerator
+        }
+    }
+
+    fn naive_collect_multi_files(
+        files: &[RawBitmagnetFile],
+        opts: &TransformOptions,
+    ) -> Result<CollectedFiles, SkipReason> {
+        let mut surviving = Vec::new();
+        let mut padding_stripped: u64 = 0;
+        let mut non_padding_sum: i64 = 0;
+
+        for file in files {
+            if file.size < 0 {
+                return Err(SkipReason::InvalidSize);
+            }
+            let Ok(clean_path) = sanitize_file_path([file.path.as_bytes()], false) else {
+                return Err(SkipReason::UnsafePath);
+            };
+            if !opts.disable_bep47_padding_filter && is_bep47_padding_path(&clean_path) {
+                padding_stripped = padding_stripped.saturating_add(1);
+                continue;
+            }
+            non_padding_sum = non_padding_sum
+                .checked_add(file.size)
+                .ok_or(SkipReason::IntegerRange)?;
+            surviving.push(TorrentFile {
+                path: clean_path,
+                size: u64::try_from(file.size).unwrap_or(0),
+            });
+        }
+
+        let surviving_count = u64::try_from(surviving.len()).unwrap_or(u64::MAX);
+        surviving.sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+        surviving.truncate(opts.max_files);
+        Ok(CollectedFiles {
+            top_files: surviving,
+            surviving_count,
+            padding_stripped,
+            non_padding_sum,
+        })
+    }
+
+    fn gen_random_opts(rng: &mut SplitMix64) -> TransformOptions {
+        const MAX_FILES_CHOICES: [usize; 5] = [0, 1, 2, 5, 50];
+        const MIN_NAME_CHOICES: [usize; 4] = [0, 1, 3, 25];
+        const MIN_SIZE_CHOICES: [u64; 4] = [0, 100, 1_000, 10_000];
+
+        TransformOptions {
+            include_no_info: rng.gen_bool(1, 2),
+            no_filter: rng.gen_bool(1, 5),
+            max_files: MAX_FILES_CHOICES[rng.gen_range(MAX_FILES_CHOICES.len())],
+            min_name_length: MIN_NAME_CHOICES[rng.gen_range(MIN_NAME_CHOICES.len())],
+            min_total_size_bytes: MIN_SIZE_CHOICES[rng.gen_range(MIN_SIZE_CHOICES.len())],
+            allow_private: rng.gen_bool(1, 2),
+            disable_bep47_padding_filter: rng.gen_bool(1, 3),
+        }
+    }
+
+    fn gen_random_files(rng: &mut SplitMix64) -> Vec<RawBitmagnetFile> {
+        let num_files = rng.gen_range(16);
+        let mut files = Vec::with_capacity(num_files);
+        for f_idx in 0..num_files {
+            let path = match rng.gen_range(16) {
+                0 => "../escape".to_owned(),
+                1 => "\\bad".to_owned(),
+                2 => String::new(),
+                3 => format!(".pad/{f_idx:05}"),
+                4 => format!("sub/_____padding_file_{f_idx}_x"),
+                5..=7 => format!("tie_{}.bin", ["delta", "alpha", "gamma", "beta"][f_idx % 4]),
+                _ => format!("dir_{}/file_{f_idx:02}.dat", f_idx % 3),
+            };
+            let f_size = match rng.gen_range(24) {
+                0 => -1,
+                1 => i64::MAX,
+                2 => 0,
+                3..=6 => 420, // force equal-size tie-breaking!
+                _ => i64::try_from(rng.next_u64() % 10_000).unwrap(),
+            };
+            files.push(RawBitmagnetFile { path, size: f_size });
+        }
+        files
+    }
+
+    fn gen_random_sources(rng: &mut SplitMix64) -> Vec<RawBitmagnetSource> {
+        let num_sources = rng.gen_range(5);
+        let mut sources = Vec::with_capacity(num_sources);
+        for _ in 0..num_sources {
+            let published_at_unix = match rng.gen_range(5) {
+                0 => None,
+                1 => Some(MIN_VALID_PUBLISHED_AT),
+                2 => Some(-100),
+                _ => Some(
+                    MIN_VALID_PUBLISHED_AT + 1 + i64::try_from(rng.next_u64() % 1_000_000).unwrap(),
+                ),
+            };
+            let seeders = match rng.gen_range(6) {
+                0 => None,
+                1 => Some(-3),
+                2 => Some(i32::MAX),
+                _ => Some(i32::try_from(rng.next_u64() % 500).unwrap()),
+            };
+            let leechers = match rng.gen_range(6) {
+                0 => None,
+                1 => Some(-1),
+                2 => Some(i32::MAX),
+                _ => Some(i32::try_from(rng.next_u64() % 500).unwrap()),
+            };
+            sources.push(RawBitmagnetSource {
+                seeders,
+                leechers,
+                published_at_unix,
+                created_at_unix: 1_700_000_000 + i64::try_from(rng.next_u64() % 50_000).unwrap(),
+            });
+        }
+        sources
+    }
+
+    fn gen_random_bundle(rng: &mut SplitMix64, idx: usize) -> RawBitmagnetBundle {
+        let status = match rng.gen_range(4) {
+            0 => BitmagnetFilesStatus::NoInfo,
+            1 => BitmagnetFilesStatus::Single,
+            2 => BitmagnetFilesStatus::Multi,
+            _ => BitmagnetFilesStatus::OverThreshold,
+        };
+
+        let hash_len = match rng.gen_range(12) {
+            0 => 0,
+            1 => 19,
+            2 => 21,
+            _ => 20,
+        };
+        let mut info_hash = vec![0u8; hash_len];
+        for (i, byte) in info_hash.iter_mut().enumerate() {
+            *byte =
+                u8::try_from((rng.next_u64() + u64::try_from(i + idx).unwrap()) & 0xff).unwrap();
+        }
+
+        let name = match rng.gen_range(12) {
+            0 => String::new(),
+            1 => "   ".to_owned(),
+            2 => "bad/name".to_owned(),
+            3 => "a".to_owned(),
+            4 => "ab".to_owned(),
+            5 => "  日本語  ".to_owned(),
+            _ => format!("Release_{idx}"),
+        };
+
+        let size = match rng.gen_range(10) {
+            0 => -10,
+            1..=2 => 0,
+            3 => 50,
+            _ => i64::try_from((rng.next_u64() % 50_000) + 500).unwrap(),
+        };
+
+        let files_count = match rng.gen_range(8) {
+            0 => None,
+            1 => Some(-1),
+            2 => Some(0),
+            3 => Some(3),
+            _ => Some(i32::try_from((rng.next_u64() % 200) + 1).unwrap()),
+        };
+
+        let created_at_unix = if rng.gen_bool(1, 10) {
+            -5_000
+        } else {
+            1_700_000_000 + i64::try_from(rng.next_u64() % 100_000).unwrap()
+        };
+
+        let files = gen_random_files(rng);
+        let sources = gen_random_sources(rng);
+
+        RawBitmagnetBundle {
+            torrent: RawBitmagnetTorrent {
+                info_hash,
+                name,
+                size,
+                private: rng.gen_bool(1, 3),
+                files_status: status,
+                files_count,
+                created_at_unix,
+            },
+            files,
+            sources,
+        }
+    }
+
+    #[derive(Default)]
+    struct CoverageCounters {
+        skip_invalid_hash_len: usize,
+        skip_no_info: usize,
+        skip_invalid_size: usize,
+        skip_invalid_files_count: usize,
+        skip_unsafe_path: usize,
+        skip_integer_range: usize,
+        skip_empty_files_after_filter: usize,
+        skip_private: usize,
+        skip_name_too_short: usize,
+        skip_below_min_total_size: usize,
+        layout_single_file: usize,
+        layout_unknown: usize,
+        layout_multi_full: usize,
+        layout_multi_truncated: usize,
+        status_no_info: usize,
+        status_single: usize,
+        status_multi: usize,
+        status_over_threshold: usize,
+    }
+
+    impl CoverageCounters {
+        fn record(&mut self, status: BitmagnetFilesStatus, outcome: &TransformOutcome) {
+            match status {
+                BitmagnetFilesStatus::NoInfo => self.status_no_info += 1,
+                BitmagnetFilesStatus::Single => self.status_single += 1,
+                BitmagnetFilesStatus::Multi => self.status_multi += 1,
+                BitmagnetFilesStatus::OverThreshold => self.status_over_threshold += 1,
+            }
+            match outcome {
+                TransformOutcome::Skip(reason) => match reason {
+                    SkipReason::InvalidHashLen => self.skip_invalid_hash_len += 1,
+                    SkipReason::NoInfo => self.skip_no_info += 1,
+                    SkipReason::InvalidSize => self.skip_invalid_size += 1,
+                    SkipReason::InvalidFilesCount => self.skip_invalid_files_count += 1,
+                    SkipReason::UnsafePath => self.skip_unsafe_path += 1,
+                    SkipReason::IntegerRange => self.skip_integer_range += 1,
+                    SkipReason::EmptyFilesAfterFilter => self.skip_empty_files_after_filter += 1,
+                    SkipReason::Private => self.skip_private += 1,
+                    SkipReason::NameTooShort => self.skip_name_too_short += 1,
+                    SkipReason::BelowMinTotalSize => self.skip_below_min_total_size += 1,
+                },
+                TransformOutcome::Accept(rec) => {
+                    let flags = rec.flags();
+                    if flags.is_single_file() {
+                        self.layout_single_file += 1;
+                    } else if flags.is_files_unknown() {
+                        self.layout_unknown += 1;
+                    } else if flags.is_files_truncated() {
+                        self.layout_multi_truncated += 1;
+                    } else {
+                        self.layout_multi_full += 1;
+                    }
+                }
+            }
+        }
+
+        fn assert_all_nonzero(&self) {
+            assert!(self.skip_invalid_hash_len > 0, "missing InvalidHashLen");
+            assert!(self.skip_no_info > 0, "missing NoInfo");
+            assert!(self.skip_invalid_size > 0, "missing InvalidSize");
+            assert!(
+                self.skip_invalid_files_count > 0,
+                "missing InvalidFilesCount"
+            );
+            assert!(self.skip_unsafe_path > 0, "missing UnsafePath");
+            assert!(self.skip_integer_range > 0, "missing IntegerRange");
+            assert!(
+                self.skip_empty_files_after_filter > 0,
+                "missing EmptyFilesAfterFilter"
+            );
+            assert!(self.skip_private > 0, "missing Private");
+            assert!(self.skip_name_too_short > 0, "missing NameTooShort");
+            assert!(
+                self.skip_below_min_total_size > 0,
+                "missing BelowMinTotalSize"
+            );
+            assert!(self.layout_single_file > 0, "missing SingleFile layout");
+            assert!(self.layout_unknown > 0, "missing Unknown layout");
+            assert!(self.layout_multi_full > 0, "missing MultiFile full layout");
+            assert!(
+                self.layout_multi_truncated > 0,
+                "missing MultiFile truncated layout"
+            );
+            assert!(self.status_no_info > 0, "missing NoInfo status");
+            assert!(self.status_single > 0, "missing Single status");
+            assert!(self.status_multi > 0, "missing Multi status");
+            assert!(
+                self.status_over_threshold > 0,
+                "missing OverThreshold status"
+            );
+        }
+    }
+
+    #[test]
+    fn differential_transform_accumulated_matches_transform_row_and_oracle() {
+        let mut rng = SplitMix64(0x5eed_c0de_2026_0011);
+        let mut counters = CoverageCounters::default();
+
+        for idx in 0..3_000 {
+            let bundle = gen_random_bundle(&mut rng, idx);
+            let opts = gen_random_opts(&mut rng);
+
+            let row_outcome = transform_row(&bundle.torrent, &bundle.files, &bundle.sources, &opts);
+
+            // Independently verify MultiFileAccumulator against the naive full-sort oracle.
+            let mut file_acc = MultiFileAccumulator::new(&opts);
+            for f in &bundle.files {
+                file_acc.push(&f.path, f.size);
+            }
+            let acc_files_res = file_acc.finish();
+            let oracle_files_res = naive_collect_multi_files(&bundle.files, &opts);
+            assert_eq!(
+                acc_files_res, oracle_files_res,
+                "MultiFileAccumulator diverged from naive oracle at idx={idx}"
+            );
+
+            let mut source_acc = SourceAccumulator::new(bundle.torrent.created_at_unix);
+            for src in &bundle.sources {
+                source_acc.push(src);
+            }
+
+            let is_multi = matches!(
+                bundle.torrent.files_status,
+                BitmagnetFilesStatus::Multi | BitmagnetFilesStatus::OverThreshold
+            );
+            let collected_opt = if is_multi {
+                Some(acc_files_res.clone())
+            } else {
+                None
+            };
+
+            let acc_outcome =
+                transform_accumulated(&bundle.torrent, collected_opt, source_acc.clone(), &opts);
+            assert_eq!(
+                acc_outcome, row_outcome,
+                "transform_accumulated diverged from transform_row at idx={idx}"
+            );
+
+            // For Single/NoInfo, even passing Some(acc_files_res) must still match transform_row.
+            if !is_multi {
+                let acc_with_stray =
+                    transform_accumulated(&bundle.torrent, Some(acc_files_res), source_acc, &opts);
+                assert_eq!(
+                    acc_with_stray, row_outcome,
+                    "Single/NoInfo did not ignore collected_files at idx={idx}"
+                );
+            }
+
+            counters.record(bundle.torrent.files_status, &row_outcome);
+        }
+
+        counters.assert_all_nonzero();
     }
 }
