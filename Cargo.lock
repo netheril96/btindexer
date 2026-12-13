@@ -308,6 +308,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "btindexer-import-bitmagnet"
+version = "0.1.0"
+dependencies = [
+ "bt-config",
+ "bt-protocol",
+ "bt-store",
+ "clap",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

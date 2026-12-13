@@ -1,0 +1,17 @@
+[package]
+name = "btindexer-import-bitmagnet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bt-config = { path = "../bt-config" }
+bt-protocol = { path = "../bt-protocol" }
+bt-store = { path = "../bt-store" }
+clap.workspace = true
+serde.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,22 @@
+#![forbid(unsafe_code)]
+//! Isolated `bitmagnet` PostgreSQL importer core for `btindexer`.
+
+pub mod cli;
+pub mod error;
+pub mod pg_config;
+pub mod transform;
+
+pub use cli::{
+    Cli, DEFAULT_FILES_SUB_BATCH_SIZE, DEFAULT_KEYSET_PAGE_SIZE, DEFAULT_PAGE_CHUNK_SIZE,
+    ExecutionPlan, MAX_FILES_SUB_BATCH_SIZE, MAX_KEYSET_PAGE_SIZE, MAX_PAGE_CHUNK_SIZE,
+    ReportFormat, RequestedStrategy, StrategyArg, ValidatedCli,
+};
+pub use error::ImportError;
+pub use pg_config::{
+    PgConnConfig, PgConnTarget, PgSslMode, SecretString, redact_dsn, resolve_pg_config,
+};
+pub use transform::{
+    BitmagnetFilesStatus, MIN_VALID_PUBLISHED_AT, RawBitmagnetBundle, RawBitmagnetFile,
+    RawBitmagnetSource, RawBitmagnetTorrent, SkipReason, TransformOptions, TransformOutcome,
+    transform_bundle, transform_row,
+};

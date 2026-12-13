@@ -1,0 +1,112 @@
+//! Structured error types and process exit-code mappings for `btindexer-import-bitmagnet`.
+
+use std::io;
+use std::process::ExitCode;
+
+use bt_config::ConfigError;
+use bt_protocol::id::HexParseError;
+use bt_store::StoreError;
+
+/// Top-level error returned by configuration, CLI validation, and import execution.
+#[derive(Debug, thiserror::Error)]
+pub enum ImportError {
+    /// Invalid or contradictory CLI flag or parameter bounds (maps to exit `2`).
+    #[error("invalid CLI usage: {0}")]
+    Usage(String),
+
+    /// Configuration file loading or validation failed (maps to exit `2`).
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+
+    /// `--resume-from-hash` was not a valid 40-character hexadecimal v1 info-hash (maps to exit `2`).
+    #[error("invalid --resume-from-hash (expected 40 ASCII hex characters): {0}")]
+    InvalidResumeHash(#[from] HexParseError),
+
+    /// PostgreSQL port value was zero, non-numeric, or out of `1..=65535` (maps to exit `2`).
+    #[error("invalid PostgreSQL port: {0}")]
+    InvalidPgPort(String),
+
+    /// Unsupported or unrecognized PostgreSQL `sslmode` (maps to exit `2`).
+    #[error(
+        "unsupported PostgreSQL sslmode `{0}` (supported: disable, prefer, require, verify-full)"
+    )]
+    UnsupportedSslMode(String),
+
+    /// Client-certificate mTLS parameters (`sslcert`/`sslkey`) were supplied (maps to exit `2`).
+    #[error("PostgreSQL mTLS client certificates are not supported: {0}")]
+    UnsupportedClientCert(String),
+
+    /// Supplied PostgreSQL DSN was malformed or empty (maps to exit `2`).
+    #[error("invalid PostgreSQL DSN: {0}")]
+    InvalidDsn(String),
+
+    /// Target `bt-store` operation failed (maps to exit `1`).
+    #[error(transparent)]
+    Store(#[from] StoreError),
+
+    /// General filesystem or stream I/O error (maps to exit `1`).
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+impl ImportError {
+    /// Returns the numeric process exit code for this error:
+    /// `2` for CLI/config/`sslmode`/client-cert/DSN/port usage errors,
+    /// and `1` for runtime/store/I/O errors.
+    #[must_use]
+    pub const fn exit_code_u8(&self) -> u8 {
+        match self {
+            Self::Usage(_)
+            | Self::Config(_)
+            | Self::InvalidResumeHash(_)
+            | Self::InvalidPgPort(_)
+            | Self::UnsupportedSslMode(_)
+            | Self::UnsupportedClientCert(_)
+            | Self::InvalidDsn(_) => 2,
+            Self::Store(_) | Self::Io(_) => 1,
+        }
+    }
+
+    /// Maps this error to a [`std::process::ExitCode`].
+    #[must_use = "returns the mapped process exit code"]
+    pub fn exit_code(&self) -> ExitCode {
+        ExitCode::from(self.exit_code_u8())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_code_mapping_distinguishes_usage_from_runtime_errors() {
+        let usage_errors = [
+            ImportError::Usage("bad flags".to_owned()),
+            ImportError::InvalidPgPort("0".to_owned()),
+            ImportError::UnsupportedSslMode("allow".to_owned()),
+            ImportError::UnsupportedClientCert("PGSSLCERT".to_owned()),
+            ImportError::InvalidDsn("empty".to_owned()),
+            ImportError::InvalidResumeHash(HexParseError::InvalidLength {
+                expected: 40,
+                actual: 4,
+            }),
+            ImportError::Config(ConfigError::InvalidIntegerField {
+                field: "test",
+                reason: "bad".to_owned(),
+            }),
+        ];
+        for err in usage_errors {
+            assert_eq!(err.exit_code_u8(), 2, "expected exit code 2 for {err}");
+            assert_eq!(err.exit_code(), ExitCode::from(2));
+        }
+
+        let runtime_errors = [
+            ImportError::Store(StoreError::InvalidRecord("bad")),
+            ImportError::Io(io::Error::other("disk error")),
+        ];
+        for err in runtime_errors {
+            assert_eq!(err.exit_code_u8(), 1, "expected exit code 1 for {err}");
+            assert_eq!(err.exit_code(), ExitCode::from(1));
+        }
+    }
+}
