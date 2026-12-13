@@ -61,6 +61,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bt-metainfo"
+version = "0.1.0"
+dependencies = [
+ "bt-config",
+ "bt-protocol",
+ "thiserror",
+]
+
+[[package]]
 name = "bt-protocol"
 version = "0.1.0"
 dependencies = [
