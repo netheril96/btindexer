@@ -4,12 +4,28 @@ use std::sync::LazyLock;
 
 use prost_reflect::{DescriptorError, DescriptorPool, MessageDescriptor};
 
+pub mod error;
 pub mod hardware;
+pub mod resolved;
 
+pub use error::ConfigError;
 pub use hardware::{
     AutoDefaults, DEFAULT_CPU_COUNT, DEFAULT_RAM_BYTES, HostProbe, HostResources, ProbeWarning,
     StorageKind, StorageRole, SysHostProbe, linux_dev_major_minor, parse_proc_meminfo,
     parse_rotational,
+};
+pub use resolved::{
+    ApiConfigResolved, ApiListeners, BackoffMultiplier, BackoffPolicy, BootstrapNode,
+    BootstrapNodeKind, CrawlerConfigResolved, DEFAULT_BOOTSTRAP_NODES, DEFAULT_DATA_DIR,
+    DEFAULT_MAX_CONCURRENT_SEARCHES, DEFAULT_METADATA_SIZE_BYTES, DEFAULT_SCAN_CHUNK_SIZE,
+    DEFAULT_UNIX_SOCKET_MODE, DhtConfigResolved, FilterConfigResolved, FjallConfigResolved,
+    IpFamilies, Ipv4DhtEndpoint, Ipv6DhtEndpoint, LogLevel, LoggingConfigResolved,
+    MAX_FILES_PER_TORRENT_CAP, MAX_MEMORY_MB, MAX_METADATA_SIZE_BYTES, MAX_UNIX_SOCKET_PATH_BYTES,
+    MAX_VIRTUAL_NODES_PER_FAMILY, MIN_METADATA_SIZE_BYTES, MemorySizeMb, MetadataSizeLimit,
+    MetainfoConfigResolved, PeerTransports, PositiveF64, RateLimit, ResolvedConfig,
+    SqliteConfigResolved, SqlitePageSize, SqliteSynchronous, StorageConfigResolved,
+    TcpTransportConfig, TriageCacheConfigResolved, UnixSocketConfig, UnixSocketMode,
+    UnixSocketPath, UtpTransportConfig, resolve_storage_paths, resolve_with_resources,
 };
 
 /// Generated protobuf types for `btindexer.config.v1`.

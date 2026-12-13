@@ -1,0 +1,3139 @@
+use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use crate::error::ConfigError;
+use crate::hardware::{AutoDefaults, HostResources};
+use crate::proto;
+
+/// Default root data directory when `storage.data_dir` is omitted.
+pub const DEFAULT_DATA_DIR: &str = "./data";
+
+/// Maximum allowed memory allocation per MiB-configured subsystem (1 TiB = 1,048,576 MiB).
+pub const MAX_MEMORY_MB: u32 = 1024 * 1024;
+
+/// Minimum allowed torrent metadata payload size limit (16 KiB = 1 piece).
+pub const MIN_METADATA_SIZE_BYTES: usize = 16_384;
+
+/// Maximum allowed torrent metadata payload size limit (64 MiB).
+pub const MAX_METADATA_SIZE_BYTES: usize = 67_108_864;
+
+/// Default torrent metadata payload size limit (4 MiB).
+pub const DEFAULT_METADATA_SIZE_BYTES: usize = 4_194_304;
+
+/// Maximum allowed `filter.max_files_per_torrent` to guard against pathological allocations.
+pub const MAX_FILES_PER_TORRENT_CAP: usize = 10_000;
+
+/// Maximum allowed `dht.virtual_nodes_per_family` (BEP 42 uses `rand: u8`, at most 256 prefixes).
+pub const MAX_VIRTUAL_NODES_PER_FAMILY: u16 = 256;
+
+/// Maximum UTF-8 byte length for a Linux `sockaddr_un.sun_path` (108 bytes minus trailing NUL).
+pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
+
+/// Default Unix domain socket permissions (`0o600`, owner read/write only).
+pub const DEFAULT_UNIX_SOCKET_MODE: u32 = 0o600;
+
+/// Default API scan chunk size (`4096`).
+pub const DEFAULT_SCAN_CHUNK_SIZE: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
+
+/// Default API maximum concurrent searches (`8`).
+pub const DEFAULT_MAX_CONCURRENT_SEARCHES: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+
+/// Default dual-stack `BitTorrent` DHT bootstrap routers used when `dht.bootstrap_nodes` is empty
+/// and `dht.disable_default_bootstrap_nodes` is `false`.
+pub const DEFAULT_BOOTSTRAP_NODES: &[&str] = &[
+    "router.bittorrent.com:6881",
+    "dht.transmissionbt.com:6881",
+    "router.utorrent.com:6881",
+    "dht.libtorrent.org:25401",
+];
+
+const MIB_BYTES: u64 = 1024 * 1024;
+const DEFAULT_DHT_PORT: u16 = 6881;
+const DEFAULT_API_PORT: u16 = 8080;
+
+/// Validated SQLite page size (power of two in `[512, 65536]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SqlitePageSize {
+    B512,
+    B1024,
+    B2048,
+    B4096,
+    B8192,
+    B16384,
+    B32768,
+    B65536,
+}
+
+impl SqlitePageSize {
+    /// Returns the page size in bytes.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::B512 => 512,
+            Self::B1024 => 1024,
+            Self::B2048 => 2048,
+            Self::B4096 => 4096,
+            Self::B8192 => 8192,
+            Self::B16384 => 16_384,
+            Self::B32768 => 32_768,
+            Self::B65536 => 65_536,
+        }
+    }
+
+    /// Converts a raw `u32` into [`SqlitePageSize`], rejecting non-powers-of-two or out-of-range values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidIntegerField`] if `value` is not a power of two in `[512, 65536]`.
+    pub fn from_u32(value: u32) -> Result<Self, ConfigError> {
+        match value {
+            512 => Ok(Self::B512),
+            1024 => Ok(Self::B1024),
+            2048 => Ok(Self::B2048),
+            4096 => Ok(Self::B4096),
+            8192 => Ok(Self::B8192),
+            16_384 => Ok(Self::B16384),
+            32_768 => Ok(Self::B32768),
+            65_536 => Ok(Self::B65536),
+            _ => Err(ConfigError::InvalidIntegerField {
+                field: "storage.sqlite.page_size",
+                reason: format!("{value} must be a power of two in [512, 65536]"),
+            }),
+        }
+    }
+}
+
+/// Validated SQLite `PRAGMA synchronous` setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SqliteSynchronous {
+    Normal,
+    Full,
+}
+
+impl SqliteSynchronous {
+    fn from_proto_i32(raw: i32) -> Result<Self, ConfigError> {
+        match proto::sqlite_config::Synchronous::try_from(raw) {
+            Ok(
+                proto::sqlite_config::Synchronous::Unspecified
+                | proto::sqlite_config::Synchronous::Full,
+            ) => Ok(Self::Full),
+            Ok(proto::sqlite_config::Synchronous::Normal) => Ok(Self::Normal),
+            Err(_) => Err(ConfigError::InvalidEnumValue {
+                field: "storage.sqlite.synchronous",
+                value: raw,
+            }),
+        }
+    }
+
+    const fn to_proto_i32(self) -> i32 {
+        match self {
+            Self::Normal => proto::sqlite_config::Synchronous::Normal as i32,
+            Self::Full => proto::sqlite_config::Synchronous::Full as i32,
+        }
+    }
+}
+
+/// Validated logging verbosity level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    fn from_proto_i32(raw: i32) -> Result<Self, ConfigError> {
+        match proto::logging_config::Level::try_from(raw) {
+            Ok(proto::logging_config::Level::Error) => Ok(Self::Error),
+            Ok(proto::logging_config::Level::Warn) => Ok(Self::Warn),
+            Ok(proto::logging_config::Level::Unspecified | proto::logging_config::Level::Info) => {
+                Ok(Self::Info)
+            }
+            Ok(proto::logging_config::Level::Debug) => Ok(Self::Debug),
+            Ok(proto::logging_config::Level::Trace) => Ok(Self::Trace),
+            Err(_) => Err(ConfigError::InvalidEnumValue {
+                field: "logging.level",
+                value: raw,
+            }),
+        }
+    }
+
+    const fn to_proto_i32(self) -> i32 {
+        match self {
+            Self::Error => proto::logging_config::Level::Error as i32,
+            Self::Warn => proto::logging_config::Level::Warn as i32,
+            Self::Info => proto::logging_config::Level::Info as i32,
+            Self::Debug => proto::logging_config::Level::Debug as i32,
+            Self::Trace => proto::logging_config::Level::Trace as i32,
+        }
+    }
+}
+
+/// Validated non-zero memory budget in MiB (`1..=1_048_576`, i.e., `<= 1 TiB`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MemorySizeMb(u32);
+
+impl MemorySizeMb {
+    /// Constructs a validated memory size in MiB (`1..=MAX_MEMORY_MB`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidIntegerField`] if `mb == 0` or `mb > MAX_MEMORY_MB`.
+    pub fn new(mb: u32, field: &'static str) -> Result<Self, ConfigError> {
+        if mb == 0 || mb > MAX_MEMORY_MB {
+            return Err(ConfigError::InvalidIntegerField {
+                field,
+                reason: format!("{mb} MiB must be in [1, {MAX_MEMORY_MB}]"),
+            });
+        }
+        let _bytes = u64::from(mb).checked_mul(MIB_BYTES).ok_or_else(|| {
+            ConfigError::InvalidIntegerField {
+                field,
+                reason: format!("{mb} MiB overflows u64 byte count"),
+            }
+        })?;
+        Ok(Self(mb))
+    }
+
+    /// Returns the size in MiB.
+    #[must_use]
+    pub const fn as_mb(self) -> u32 {
+        self.0
+    }
+
+    /// Returns the exact size in bytes (`u64::from(mb) * 1024 * 1024`).
+    #[must_use]
+    pub fn as_bytes(self) -> u64 {
+        u64::from(self.0) * MIB_BYTES
+    }
+}
+
+/// Validated torrent metadata payload limit in `[16_384, 67_108_864]` bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MetadataSizeLimit(usize);
+
+impl MetadataSizeLimit {
+    /// Constructs a validated metadata size limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidIntegerField`] if `bytes` is outside `[16_384, 67_108_864]`.
+    pub fn new(bytes: usize) -> Result<Self, ConfigError> {
+        if !(MIN_METADATA_SIZE_BYTES..=MAX_METADATA_SIZE_BYTES).contains(&bytes) {
+            return Err(ConfigError::InvalidIntegerField {
+                field: "metainfo.max_metadata_size_bytes",
+                reason: format!(
+                    "{bytes} must be in [{MIN_METADATA_SIZE_BYTES}, {MAX_METADATA_SIZE_BYTES}]"
+                ),
+            });
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Returns the limit in bytes.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0
+    }
+
+    fn as_u32(self) -> u32 {
+        // Guaranteed <= 67_108_864, which fits comfortably in u32.
+        u32::try_from(self.0).unwrap_or(u32::MAX)
+    }
+}
+
+/// Strictly positive finite `f64` (`v.is_finite() && v > 0.0`).
+#[derive(Debug, Clone, Copy)]
+pub struct PositiveF64(f64);
+
+impl PositiveF64 {
+    /// Constructs a [`PositiveF64`], rejecting non-finite, zero, or negative values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidFloatField`] if `value` is not finite or `<= 0.0`.
+    pub fn new(value: f64, field: &'static str) -> Result<Self, ConfigError> {
+        if !value.is_finite() || value <= 0.0 {
+            return Err(ConfigError::InvalidFloatField {
+                field,
+                reason: format!("{value} must be finite and > 0.0"),
+            });
+        }
+        Ok(Self(value))
+    }
+
+    /// Returns the inner finite positive `f64`.
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl PartialEq for PositiveF64 {
+    fn eq(&self, other: &Self) -> bool {
+        // NaN and -0.0/+0.0 are excluded by construction.
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for PositiveF64 {}
+
+/// Finite backoff multiplier `>= 1.0`.
+#[derive(Debug, Clone, Copy)]
+pub struct BackoffMultiplier(f64);
+
+impl BackoffMultiplier {
+    /// Constructs a [`BackoffMultiplier`], rejecting non-finite values or values `< 1.0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidFloatField`] if `value` is not finite or `< 1.0`.
+    pub fn new(value: f64, field: &'static str) -> Result<Self, ConfigError> {
+        if !value.is_finite() || value < 1.0 {
+            return Err(ConfigError::InvalidFloatField {
+                field,
+                reason: format!("{value} must be finite and >= 1.0"),
+            });
+        }
+        Ok(Self(value))
+    }
+
+    /// Returns the inner finite `f64 >= 1.0`.
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl PartialEq for BackoffMultiplier {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for BackoffMultiplier {}
+
+/// Validated token-bucket rate limiter parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimit {
+    rps: PositiveF64,
+    burst: NonZeroU32,
+}
+
+impl RateLimit {
+    /// Constructs a [`RateLimit`] from validated `rps` and `burst`.
+    #[must_use]
+    pub const fn new(rps: PositiveF64, burst: NonZeroU32) -> Self {
+        Self { rps, burst }
+    }
+
+    /// Returns requests per second.
+    #[must_use]
+    pub const fn rps(&self) -> PositiveF64 {
+        self.rps
+    }
+
+    /// Returns token bucket burst capacity.
+    #[must_use]
+    pub const fn burst(&self) -> NonZeroU32 {
+        self.burst
+    }
+
+    fn to_proto(self) -> proto::RateLimitConfig {
+        proto::RateLimitConfig {
+            rps: Some(self.rps.get()),
+            burst: Some(self.burst.get()),
+        }
+    }
+}
+
+/// Validated exponential backoff policy (`0 < initial_delay <= max_delay`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackoffPolicy {
+    initial_delay: Duration,
+    max_delay: Duration,
+    multiplier: BackoffMultiplier,
+    max_retries: NonZeroU32,
+}
+
+impl BackoffPolicy {
+    /// Constructs a [`BackoffPolicy`], enforcing `initial_delay > 0` and `initial_delay <= max_delay`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidConstraint`] if `initial_delay` is zero or exceeds `max_delay`.
+    pub fn new(
+        initial_delay: Duration,
+        max_delay: Duration,
+        multiplier: BackoffMultiplier,
+        max_retries: NonZeroU32,
+    ) -> Result<Self, ConfigError> {
+        if initial_delay.is_zero() {
+            return Err(ConfigError::InvalidConstraint(
+                "crawler.failed_hash_backoff.initial_delay_secs must be > 0".to_owned(),
+            ));
+        }
+        if max_delay < initial_delay {
+            return Err(ConfigError::InvalidConstraint(format!(
+                "crawler.failed_hash_backoff.max_delay_secs ({}s) must be >= initial_delay_secs ({}s)",
+                max_delay.as_secs(),
+                initial_delay.as_secs()
+            )));
+        }
+        Ok(Self {
+            initial_delay,
+            max_delay,
+            multiplier,
+            max_retries,
+        })
+    }
+
+    /// Returns the initial retry delay.
+    #[must_use]
+    pub const fn initial_delay(&self) -> Duration {
+        self.initial_delay
+    }
+
+    /// Returns the capped maximum retry delay.
+    #[must_use]
+    pub const fn max_delay(&self) -> Duration {
+        self.max_delay
+    }
+
+    /// Returns the exponential multiplier (`>= 1.0`).
+    #[must_use]
+    pub const fn multiplier(&self) -> BackoffMultiplier {
+        self.multiplier
+    }
+
+    /// Returns the maximum retry count.
+    #[must_use]
+    pub const fn max_retries(&self) -> NonZeroU32 {
+        self.max_retries
+    }
+
+    fn to_proto(self) -> proto::BackoffConfig {
+        proto::BackoffConfig {
+            initial_delay_secs: Some(duration_secs_u32(self.initial_delay)),
+            max_delay_secs: Some(duration_secs_u32(self.max_delay)),
+            multiplier: Some(self.multiplier.get()),
+            max_retries: Some(self.max_retries.get()),
+        }
+    }
+}
+
+/// Validated IPv4 DHT listening endpoint (non-zero port).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Ipv4DhtEndpoint(SocketAddrV4);
+
+impl Ipv4DhtEndpoint {
+    /// Parses a `SocketAddrV4` string (`ip:port`), rejecting empty strings and port `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidAddress`] on syntax failure or port `0`.
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        if raw.trim().is_empty() {
+            return Err(ConfigError::InvalidAddress {
+                field: "dht.listen_ipv4",
+                reason: "address must not be empty".to_owned(),
+            });
+        }
+        let addr: SocketAddrV4 = raw.parse().map_err(|err| ConfigError::InvalidAddress {
+            field: "dht.listen_ipv4",
+            reason: format!("invalid IPv4 socket address '{raw}': {err}"),
+        })?;
+        Self::from_addr(addr)
+    }
+
+    /// Validates an existing [`SocketAddrV4`] (non-zero port).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidAddress`] if port is `0`.
+    pub fn from_addr(addr: SocketAddrV4) -> Result<Self, ConfigError> {
+        if addr.port() == 0 {
+            return Err(ConfigError::InvalidAddress {
+                field: "dht.listen_ipv4",
+                reason: format!("port 0 is not allowed in '{addr}'"),
+            });
+        }
+        Ok(Self(addr))
+    }
+
+    /// Returns the validated [`SocketAddrV4`].
+    #[must_use]
+    pub const fn addr(&self) -> SocketAddrV4 {
+        self.0
+    }
+}
+
+impl Default for Ipv4DhtEndpoint {
+    fn default() -> Self {
+        Self(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DEFAULT_DHT_PORT))
+    }
+}
+
+/// Validated IPv6 DHT listening endpoint (non-zero port, non-IPv4-mapped).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Ipv6DhtEndpoint(SocketAddrV6);
+
+impl Ipv6DhtEndpoint {
+    /// Parses a `SocketAddrV6` string (`[ip]:port`), rejecting empty strings, port `0`,
+    /// and IPv4-mapped IPv6 addresses (`::ffff:x.x.x.x`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidAddress`] on syntax failure, port `0`, or IPv4-mapped IPv6.
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        if raw.trim().is_empty() {
+            return Err(ConfigError::InvalidAddress {
+                field: "dht.listen_ipv6",
+                reason: "address must not be empty".to_owned(),
+            });
+        }
+        let addr: SocketAddrV6 = raw.parse().map_err(|err| ConfigError::InvalidAddress {
+            field: "dht.listen_ipv6",
+            reason: format!("invalid IPv6 socket address '{raw}': {err}"),
+        })?;
+        Self::from_addr(addr)
+    }
+
+    /// Validates an existing [`SocketAddrV6`] (non-zero port, non-IPv4-mapped).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidAddress`] if port is `0` or IP is IPv4-mapped.
+    pub fn from_addr(addr: SocketAddrV6) -> Result<Self, ConfigError> {
+        if addr.port() == 0 {
+            return Err(ConfigError::InvalidAddress {
+                field: "dht.listen_ipv6",
+                reason: format!("port 0 is not allowed in '{addr}'"),
+            });
+        }
+        if addr.ip().to_ipv4_mapped().is_some() {
+            return Err(ConfigError::InvalidAddress {
+                field: "dht.listen_ipv6",
+                reason: format!("IPv4-mapped IPv6 address '{addr}' is not allowed"),
+            });
+        }
+        Ok(Self(addr))
+    }
+
+    /// Returns the validated [`SocketAddrV6`].
+    #[must_use]
+    pub const fn addr(&self) -> SocketAddrV6 {
+        self.0
+    }
+}
+
+impl Default for Ipv6DhtEndpoint {
+    fn default() -> Self {
+        Self(SocketAddrV6::new(
+            Ipv6Addr::UNSPECIFIED,
+            DEFAULT_DHT_PORT,
+            0,
+            0,
+        ))
+    }
+}
+
+/// Enabled DHT IP address families (never both disabled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpFamilies {
+    V4Only(Ipv4DhtEndpoint),
+    V6Only(Ipv6DhtEndpoint),
+    DualStack {
+        v4: Ipv4DhtEndpoint,
+        v6: Ipv6DhtEndpoint,
+    },
+}
+
+/// Borrowed view of a validated [`BootstrapNode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootstrapNodeKind<'a> {
+    SocketAddr(SocketAddr),
+    Domain { host: &'a str, port: NonZeroU16 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum BootstrapNodeInner {
+    SocketAddr(SocketAddr),
+    Domain { host: String, port: NonZeroU16 },
+}
+
+/// Validated `BitTorrent` DHT bootstrap router (`ip:port`, `[ipv6]:port`, or `domain:port`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BootstrapNode(BootstrapNodeInner);
+
+impl BootstrapNode {
+    /// Parses a bootstrap router entry, enforcing host, port (`1..=65535`), bracketed IPv6,
+    /// and absence of whitespace or control characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidBootstrapNode`] if malformed.
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        if raw.is_empty() {
+            return Err(ConfigError::InvalidBootstrapNode {
+                value: raw.to_owned(),
+                reason: "bootstrap node must not be empty".to_owned(),
+            });
+        }
+        if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(ConfigError::InvalidBootstrapNode {
+                value: raw.to_owned(),
+                reason: "bootstrap node must not contain whitespace or control characters"
+                    .to_owned(),
+            });
+        }
+
+        if let Ok(addr) = raw.parse::<SocketAddr>() {
+            if addr.port() == 0 {
+                return Err(ConfigError::InvalidBootstrapNode {
+                    value: raw.to_owned(),
+                    reason: "port must be in 1..=65535".to_owned(),
+                });
+            }
+            return Ok(Self(BootstrapNodeInner::SocketAddr(addr)));
+        }
+
+        // Anything starting with '[' must be a valid bracketed IPv6 SocketAddr (handled above).
+        if raw.starts_with('[') {
+            return Err(ConfigError::InvalidBootstrapNode {
+                value: raw.to_owned(),
+                reason: "malformed bracketed IPv6 socket address".to_owned(),
+            });
+        }
+
+        let Some((host, port_str)) = raw.rsplit_once(':') else {
+            return Err(ConfigError::InvalidBootstrapNode {
+                value: raw.to_owned(),
+                reason: "missing ':port' suffix".to_owned(),
+            });
+        };
+
+        if host.is_empty() {
+            return Err(ConfigError::InvalidBootstrapNode {
+                value: raw.to_owned(),
+                reason: "missing host before ':port'".to_owned(),
+            });
+        }
+        if host.contains(':') || host.contains('[') || host.contains(']') {
+            return Err(ConfigError::InvalidBootstrapNode {
+                value: raw.to_owned(),
+                reason: "IPv6 addresses must use '[addr]:port' bracket syntax".to_owned(),
+            });
+        }
+        if !is_valid_domain_host(host) {
+            return Err(ConfigError::InvalidBootstrapNode {
+                value: raw.to_owned(),
+                reason: format!("invalid domain hostname '{host}'"),
+            });
+        }
+
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ConfigError::InvalidBootstrapNode {
+                value: raw.to_owned(),
+                reason: format!("invalid port '{port_str}'"),
+            });
+        }
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| ConfigError::InvalidBootstrapNode {
+                value: raw.to_owned(),
+                reason: format!("port '{port_str}' out of range 1..=65535"),
+            })?;
+        let port = NonZeroU16::new(port).ok_or_else(|| ConfigError::InvalidBootstrapNode {
+            value: raw.to_owned(),
+            reason: "port must be in 1..=65535".to_owned(),
+        })?;
+
+        Ok(Self(BootstrapNodeInner::Domain {
+            host: host.to_owned(),
+            port,
+        }))
+    }
+
+    /// Returns a borrowed view of the parsed bootstrap node.
+    #[must_use]
+    pub fn kind(&self) -> BootstrapNodeKind<'_> {
+        match &self.0 {
+            BootstrapNodeInner::SocketAddr(addr) => BootstrapNodeKind::SocketAddr(*addr),
+            BootstrapNodeInner::Domain { host, port } => BootstrapNodeKind::Domain {
+                host: host.as_str(),
+                port: *port,
+            },
+        }
+    }
+}
+
+impl fmt::Display for BootstrapNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            BootstrapNodeInner::SocketAddr(addr) => write!(f, "{addr}"),
+            BootstrapNodeInner::Domain { host, port } => write!(f, "{host}:{port}"),
+        }
+    }
+}
+
+fn is_valid_domain_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let mut last_label = "";
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+        last_label = label;
+    }
+    // Reject all-numeric TLDs / malformed dotted-quads (valid IPv4 was already accepted above).
+    !last_label.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Validated Unix domain socket filesystem path (non-empty, no `\0`, no trailing `/`, `<= 107` bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UnixSocketPath(String);
+
+impl UnixSocketPath {
+    /// Parses and validates a Unix domain socket path string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidUnixSocketPath`] if empty, containing `\0`, ending with `/`,
+    /// or exceeding `107` UTF-8 bytes.
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        if raw.trim().is_empty() {
+            return Err(ConfigError::InvalidUnixSocketPath {
+                field: "api.listen_unix",
+                reason: "path must not be empty".to_owned(),
+            });
+        }
+        if raw.contains('\0') {
+            return Err(ConfigError::InvalidUnixSocketPath {
+                field: "api.listen_unix",
+                reason: "path must not contain interior NUL bytes".to_owned(),
+            });
+        }
+        if raw.ends_with('/') {
+            return Err(ConfigError::InvalidUnixSocketPath {
+                field: "api.listen_unix",
+                reason: "path must not end with '/'".to_owned(),
+            });
+        }
+        if raw.len() > MAX_UNIX_SOCKET_PATH_BYTES {
+            return Err(ConfigError::InvalidUnixSocketPath {
+                field: "api.listen_unix",
+                reason: format!(
+                    "path length {} exceeds Linux sockaddr_un limit of {MAX_UNIX_SOCKET_PATH_BYTES} UTF-8 bytes",
+                    raw.len()
+                ),
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Returns the socket path as `&str`.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the socket path as `&Path`.
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        Path::new(&self.0)
+    }
+}
+
+/// Validated Unix socket file permission mode (`0o001..=0o777`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UnixSocketMode(u32);
+
+impl UnixSocketMode {
+    /// Default restrictive mode (`0o600`).
+    pub const DEFAULT: Self = Self(DEFAULT_UNIX_SOCKET_MODE);
+
+    /// Validates a Unix socket permission mode in `0o001..=0o777`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidIntegerField`] if `mode == 0` or `mode > 0o777`.
+    pub fn new(mode: u32) -> Result<Self, ConfigError> {
+        if !(0o001..=0o777).contains(&mode) {
+            return Err(ConfigError::InvalidIntegerField {
+                field: "api.unix_socket_mode",
+                reason: format!("mode {mode:#o} must be in 0o001..=0o777"),
+            });
+        }
+        Ok(Self(mode))
+    }
+
+    /// Returns the permission bits.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// Validated Unix domain socket configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnixSocketConfig {
+    pub path: UnixSocketPath,
+    pub mode: UnixSocketMode,
+}
+
+/// Resolved TCP/Unix API listeners when API is enabled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiListeners {
+    TcpOnly(SocketAddr),
+    UnixOnly(UnixSocketConfig),
+    Both {
+        tcp: SocketAddr,
+        unix: UnixSocketConfig,
+    },
+}
+
+/// Resolved HTTP/IPC query API configuration (`Disabled` or `Enabled`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiConfigResolved {
+    Disabled,
+    Enabled {
+        listeners: ApiListeners,
+        scan_chunk_size: NonZeroUsize,
+        max_concurrent_searches: NonZeroUsize,
+    },
+}
+
+/// TCP metadata peer transport configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpTransportConfig {
+    pub connect_timeout: Duration,
+}
+
+/// uTP metadata peer transport configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UtpTransportConfig {
+    pub connect_timeout: Duration,
+}
+
+/// Enabled peer metadata transport protocols (never both disabled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerTransports {
+    TcpOnly(TcpTransportConfig),
+    UtpOnly(UtpTransportConfig),
+    Both {
+        tcp: TcpTransportConfig,
+        utp: UtpTransportConfig,
+    },
+}
+
+/// Resolved SQLite metadata catalog configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqliteConfigResolved {
+    pub page_size: SqlitePageSize,
+    pub synchronous: SqliteSynchronous,
+    pub persist_batch_size: NonZeroUsize,
+    pub persist_batch_interval: Duration,
+    pub wal_checkpoint_interval: Duration,
+}
+
+/// Resolved Fjall derived-index configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FjallConfigResolved {
+    pub cache_size: MemorySizeMb,
+    pub write_buffer_size: MemorySizeMb,
+    pub compaction_workers: NonZeroUsize,
+    pub stats_flush_interval: Duration,
+}
+
+/// Resolved S3-FIFO triage cache configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriageCacheConfigResolved {
+    pub memory_size: MemorySizeMb,
+}
+
+/// Resolved storage paths and subsystem settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageConfigResolved {
+    pub data_dir: PathBuf,
+    pub metadata_db_path: PathBuf,
+    pub derived_dir: PathBuf,
+    pub sqlite: SqliteConfigResolved,
+    pub fjall: FjallConfigResolved,
+    pub triage_cache: TriageCacheConfigResolved,
+}
+
+/// Resolved `BitTorrent` DHT crawler configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DhtConfigResolved {
+    pub ip_families: IpFamilies,
+    pub virtual_nodes_per_family: NonZeroU16,
+    pub enable_bep42: bool,
+    pub bootstrap_nodes: Vec<BootstrapNode>,
+    pub k_bucket_size: NonZeroUsize,
+    pub max_nodes_per_family: NonZeroUsize,
+    pub query_timeout: Duration,
+    pub outbound_per_ip_limit: RateLimit,
+    pub inbound_global_limit: RateLimit,
+    pub inbound_per_ip_limit: RateLimit,
+    pub bep51_interval_clamp: Duration,
+    pub bep51_zero_yield_backoff: Duration,
+    pub find_node_target_rotate: Duration,
+    pub enable_incoming_announce_harvesting: bool,
+}
+
+/// Resolved BEP 9 / BEP 10 metainfo fetch configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetainfoConfigResolved {
+    pub transports: PeerTransports,
+    pub fetch_timeout: Duration,
+    pub max_metadata_size: MetadataSizeLimit,
+    pub hedged_peers_in_flight: NonZeroUsize,
+    pub max_peers_per_torrent: NonZeroUsize,
+    pub per_ip_limit: RateLimit,
+}
+
+/// Resolved torrent triage filter configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterConfigResolved {
+    pub max_files_per_torrent: usize,
+    pub min_name_length: usize,
+    pub min_total_size_bytes: u64,
+    pub reject_invalid_utf8: bool,
+    pub enable_bep47_padding_filter: bool,
+    pub allow_private: bool,
+}
+
+/// Resolved crawler pipeline concurrency, backoff, and filter configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrawlerConfigResolved {
+    pub find_node_concurrency: NonZeroUsize,
+    pub sample_concurrency: NonZeroUsize,
+    pub get_peers_concurrency: NonZeroUsize,
+    pub metadata_fetch_concurrency: NonZeroUsize,
+    pub channel_capacity: NonZeroUsize,
+    pub triage_batch_size: NonZeroUsize,
+    pub triage_batch_wait: Duration,
+    pub failed_hash_backoff: BackoffPolicy,
+    pub filter: FilterConfigResolved,
+}
+
+/// Resolved logging configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoggingConfigResolved {
+    pub level: LogLevel,
+    pub json_format: bool,
+}
+
+/// Complete validated and auto-tuned configuration with compile-time invariants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedConfig {
+    pub storage: StorageConfigResolved,
+    pub dht: DhtConfigResolved,
+    pub metainfo: MetainfoConfigResolved,
+    pub crawler: CrawlerConfigResolved,
+    pub api: ApiConfigResolved,
+    pub logging: LoggingConfigResolved,
+}
+
+/// Resolves and validates `(metadata_db_path, derived_dir)` from raw protobuf storage fields
+/// without requiring host probing, so the caller can probe the actual target filesystems first.
+///
+/// # Errors
+///
+/// Returns [`ConfigError::InvalidStoragePath`] or [`ConfigError::StoragePathConflict`] if any
+/// storage path is empty, contains interior NUL, or conflicts after lexical normalization.
+pub fn resolve_storage_paths(raw: &proto::Config) -> Result<(PathBuf, PathBuf), ConfigError> {
+    let (_data_dir, metadata_db_path, derived_dir) =
+        validate_and_resolve_storage_paths(raw.storage.as_ref())?;
+    Ok((metadata_db_path, derived_dir))
+}
+
+/// Resolves and validates a raw [`proto::Config`] against probed [`HostResources`].
+///
+/// # Errors
+///
+/// Returns [`ConfigError`] on any invalid field, unknown enum, missing constraint, or conflict.
+pub fn resolve_with_resources(
+    raw: &proto::Config,
+    host: &HostResources,
+) -> Result<ResolvedConfig, ConfigError> {
+    let auto = AutoDefaults::compute(host);
+    let storage = resolve_storage(raw.storage.as_ref(), &auto)?;
+    let dht = resolve_dht(raw.dht.as_ref())?;
+    let metainfo = resolve_metainfo(raw.metainfo.as_ref())?;
+    let crawler = resolve_crawler(raw.crawler.as_ref())?;
+    let api = resolve_api(raw.api.as_ref())?;
+    let logging = resolve_logging(raw.logging.as_ref())?;
+
+    Ok(ResolvedConfig {
+        storage,
+        dht,
+        metainfo,
+        crawler,
+        api,
+        logging,
+    })
+}
+
+impl ResolvedConfig {
+    /// Converts this resolved configuration back into a fully populated [`proto::Config`] where
+    /// every resolved and auto-tuned value is emitted explicitly.
+    #[must_use]
+    pub fn to_proto(&self) -> proto::Config {
+        proto::Config {
+            storage: Some(self.storage.to_proto()),
+            dht: Some(self.dht.to_proto()),
+            metainfo: Some(self.metainfo.to_proto()),
+            crawler: Some(self.crawler.to_proto()),
+            api: Some(self.api.to_proto()),
+            logging: Some(self.logging.to_proto()),
+        }
+    }
+}
+
+impl StorageConfigResolved {
+    fn to_proto(&self) -> proto::StorageConfig {
+        proto::StorageConfig {
+            data_dir: Some(self.data_dir.to_string_lossy().into_owned()),
+            metadata_db_path: Some(self.metadata_db_path.to_string_lossy().into_owned()),
+            derived_dir: Some(self.derived_dir.to_string_lossy().into_owned()),
+            sqlite: Some(proto::SqliteConfig {
+                page_size: Some(self.sqlite.page_size.as_u32()),
+                synchronous: self.sqlite.synchronous.to_proto_i32(),
+                persist_batch_size: Some(usize_to_u32(self.sqlite.persist_batch_size.get())),
+                persist_batch_interval_secs: Some(duration_secs_u32(
+                    self.sqlite.persist_batch_interval,
+                )),
+                wal_checkpoint_interval_secs: Some(duration_secs_u32(
+                    self.sqlite.wal_checkpoint_interval,
+                )),
+            }),
+            fjall: Some(proto::FjallConfig {
+                cache_mb: Some(self.fjall.cache_size.as_mb()),
+                write_buffer_mb: Some(self.fjall.write_buffer_size.as_mb()),
+                compaction_workers: Some(usize_to_u32(self.fjall.compaction_workers.get())),
+                stats_flush_interval_secs: Some(duration_secs_u32(self.fjall.stats_flush_interval)),
+            }),
+            triage_cache: Some(proto::TriageCacheConfig {
+                memory_mb: Some(self.triage_cache.memory_size.as_mb()),
+            }),
+        }
+    }
+}
+
+impl DhtConfigResolved {
+    fn to_proto(&self) -> proto::DhtConfig {
+        let (disable_ipv4, disable_ipv6, listen_ipv4, listen_ipv6) = match self.ip_families {
+            IpFamilies::V4Only(v4) => (false, true, Some(v4.addr().to_string()), None),
+            IpFamilies::V6Only(v6) => (true, false, None, Some(v6.addr().to_string())),
+            IpFamilies::DualStack { v4, v6 } => (
+                false,
+                false,
+                Some(v4.addr().to_string()),
+                Some(v6.addr().to_string()),
+            ),
+        };
+
+        proto::DhtConfig {
+            disable_ipv4,
+            disable_ipv6,
+            listen_ipv4,
+            listen_ipv6,
+            virtual_nodes_per_family: Some(u32::from(self.virtual_nodes_per_family.get())),
+            disable_bep42: !self.enable_bep42,
+            bootstrap_nodes: self
+                .bootstrap_nodes
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            disable_default_bootstrap_nodes: false,
+            k_bucket_size: Some(usize_to_u32(self.k_bucket_size.get())),
+            max_nodes_per_family: Some(usize_to_u32(self.max_nodes_per_family.get())),
+            query_timeout_ms: Some(duration_millis_u32(self.query_timeout)),
+            outbound_per_ip_limit: Some(self.outbound_per_ip_limit.to_proto()),
+            inbound_global_limit: Some(self.inbound_global_limit.to_proto()),
+            inbound_per_ip_limit: Some(self.inbound_per_ip_limit.to_proto()),
+            bep51_interval_clamp_secs: Some(duration_secs_u32(self.bep51_interval_clamp)),
+            bep51_zero_yield_backoff_secs: Some(duration_secs_u32(self.bep51_zero_yield_backoff)),
+            find_node_target_rotate_secs: Some(duration_secs_u32(self.find_node_target_rotate)),
+            disable_incoming_announce_harvesting: !self.enable_incoming_announce_harvesting,
+        }
+    }
+}
+
+impl MetainfoConfigResolved {
+    fn to_proto(&self) -> proto::MetainfoConfig {
+        let (disable_tcp, disable_utp, tcp_connect_timeout_ms, utp_connect_timeout_ms) =
+            match self.transports {
+                PeerTransports::TcpOnly(tcp) => (
+                    false,
+                    true,
+                    Some(duration_millis_u32(tcp.connect_timeout)),
+                    None,
+                ),
+                PeerTransports::UtpOnly(utp) => (
+                    true,
+                    false,
+                    None,
+                    Some(duration_millis_u32(utp.connect_timeout)),
+                ),
+                PeerTransports::Both { tcp, utp } => (
+                    false,
+                    false,
+                    Some(duration_millis_u32(tcp.connect_timeout)),
+                    Some(duration_millis_u32(utp.connect_timeout)),
+                ),
+            };
+
+        proto::MetainfoConfig {
+            disable_tcp,
+            disable_utp,
+            tcp_connect_timeout_ms,
+            utp_connect_timeout_ms,
+            fetch_timeout_ms: Some(duration_millis_u32(self.fetch_timeout)),
+            max_metadata_size_bytes: Some(self.max_metadata_size.as_u32()),
+            hedged_peers_in_flight: Some(usize_to_u32(self.hedged_peers_in_flight.get())),
+            max_peers_per_torrent: Some(usize_to_u32(self.max_peers_per_torrent.get())),
+            per_ip_limit: Some(self.per_ip_limit.to_proto()),
+        }
+    }
+}
+
+impl CrawlerConfigResolved {
+    fn to_proto(&self) -> proto::CrawlerConfig {
+        proto::CrawlerConfig {
+            find_node_concurrency: Some(usize_to_u32(self.find_node_concurrency.get())),
+            sample_concurrency: Some(usize_to_u32(self.sample_concurrency.get())),
+            get_peers_concurrency: Some(usize_to_u32(self.get_peers_concurrency.get())),
+            metadata_fetch_concurrency: Some(usize_to_u32(self.metadata_fetch_concurrency.get())),
+            channel_capacity: Some(usize_to_u32(self.channel_capacity.get())),
+            triage_batch_size: Some(usize_to_u32(self.triage_batch_size.get())),
+            triage_batch_wait_ms: Some(duration_millis_u32(self.triage_batch_wait)),
+            failed_hash_backoff: Some(self.failed_hash_backoff.to_proto()),
+            filter: Some(proto::FilterConfig {
+                max_files_per_torrent: Some(usize_to_u32(self.filter.max_files_per_torrent)),
+                min_name_length: Some(usize_to_u32(self.filter.min_name_length)),
+                min_total_size_bytes: Some(self.filter.min_total_size_bytes),
+                reject_invalid_utf8: self.filter.reject_invalid_utf8,
+                disable_bep47_padding_filter: !self.filter.enable_bep47_padding_filter,
+                allow_private: self.filter.allow_private,
+            }),
+        }
+    }
+}
+
+impl ApiConfigResolved {
+    fn to_proto(&self) -> proto::ApiConfig {
+        match self {
+            Self::Disabled => proto::ApiConfig {
+                disable_api: true,
+                listen_addr: None,
+                listen_unix: None,
+                unix_socket_mode: None,
+                scan_chunk_size: None,
+                max_concurrent_searches: None,
+            },
+            Self::Enabled {
+                listeners,
+                scan_chunk_size,
+                max_concurrent_searches,
+            } => {
+                let (listen_addr, listen_unix, unix_socket_mode) = match listeners {
+                    ApiListeners::TcpOnly(addr) => (Some(addr.to_string()), None, None),
+                    ApiListeners::UnixOnly(unix) => (
+                        None,
+                        Some(unix.path.as_str().to_owned()),
+                        Some(unix.mode.get()),
+                    ),
+                    ApiListeners::Both { tcp, unix } => (
+                        Some(tcp.to_string()),
+                        Some(unix.path.as_str().to_owned()),
+                        Some(unix.mode.get()),
+                    ),
+                };
+                proto::ApiConfig {
+                    disable_api: false,
+                    listen_addr,
+                    listen_unix,
+                    unix_socket_mode,
+                    scan_chunk_size: Some(usize_to_u32(scan_chunk_size.get())),
+                    max_concurrent_searches: Some(usize_to_u32(max_concurrent_searches.get())),
+                }
+            }
+        }
+    }
+}
+
+impl LoggingConfigResolved {
+    const fn to_proto(self) -> proto::LoggingConfig {
+        proto::LoggingConfig {
+            level: self.level.to_proto_i32(),
+            json_format: self.json_format,
+        }
+    }
+}
+
+fn validate_and_resolve_storage_paths(
+    raw: Option<&proto::StorageConfig>,
+) -> Result<(PathBuf, PathBuf, PathBuf), ConfigError> {
+    let data_dir_str = match raw.and_then(|s| s.data_dir.as_deref()) {
+        Some(v) => {
+            validate_storage_path_str(v, "storage.data_dir")?;
+            v
+        }
+        None => DEFAULT_DATA_DIR,
+    };
+    let data_dir = PathBuf::from(data_dir_str);
+
+    let metadata_db_path = match raw.and_then(|s| s.metadata_db_path.as_deref()) {
+        Some(v) => {
+            validate_storage_path_str(v, "storage.metadata_db_path")?;
+            PathBuf::from(v)
+        }
+        None => data_dir.join("metadata.db"),
+    };
+
+    let derived_dir = match raw.and_then(|s| s.derived_dir.as_deref()) {
+        Some(v) => {
+            validate_storage_path_str(v, "storage.derived_dir")?;
+            PathBuf::from(v)
+        }
+        None => data_dir.join("derived"),
+    };
+
+    let norm_data = lexical_normalize(&data_dir);
+    let norm_meta = lexical_normalize(&metadata_db_path);
+    let norm_derived = lexical_normalize(&derived_dir);
+
+    if norm_meta == norm_derived {
+        return Err(ConfigError::StoragePathConflict {
+            reason: format!(
+                "metadata_db_path ('{}') and derived_dir ('{}') resolve to the same path",
+                metadata_db_path.display(),
+                derived_dir.display()
+            ),
+        });
+    }
+    if norm_meta == norm_data {
+        return Err(ConfigError::StoragePathConflict {
+            reason: format!(
+                "metadata_db_path ('{}') must not equal data_dir ('{}')",
+                metadata_db_path.display(),
+                data_dir.display()
+            ),
+        });
+    }
+    if is_same_or_descendant(&norm_meta, &norm_derived) {
+        return Err(ConfigError::StoragePathConflict {
+            reason: format!(
+                "metadata_db_path ('{}') must not reside inside derived_dir ('{}')",
+                metadata_db_path.display(),
+                derived_dir.display()
+            ),
+        });
+    }
+    if is_same_or_descendant(&norm_derived, &norm_meta) {
+        return Err(ConfigError::StoragePathConflict {
+            reason: format!(
+                "derived_dir ('{}') must not reside inside metadata_db_path ('{}')",
+                derived_dir.display(),
+                metadata_db_path.display()
+            ),
+        });
+    }
+
+    Ok((data_dir, metadata_db_path, derived_dir))
+}
+
+fn validate_storage_path_str(raw: &str, field: &'static str) -> Result<(), ConfigError> {
+    if raw.trim().is_empty() {
+        return Err(ConfigError::InvalidStoragePath {
+            field,
+            reason: "path must not be empty or whitespace-only".to_owned(),
+        });
+    }
+    if raw.contains('\0') {
+        return Err(ConfigError::InvalidStoragePath {
+            field,
+            reason: "path must not contain interior NUL bytes".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Pure lexical normalization of `.` and `..` without touching the filesystem.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut is_absolute = false;
+    let mut out: Vec<Component<'_>> = Vec::new();
+
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                is_absolute = true;
+                out.push(comp);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => match out.last() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                _ if !is_absolute => {
+                    out.push(Component::ParentDir);
+                }
+                _ => {}
+            },
+            Component::Normal(_) => out.push(comp),
+        }
+    }
+
+    if out.is_empty() {
+        PathBuf::from(".")
+    } else {
+        out.iter().collect()
+    }
+}
+
+/// Returns `true` if `candidate` equals `ancestor` or lexically sits underneath `ancestor`.
+/// Both inputs must already be passed through [`lexical_normalize`].
+fn is_same_or_descendant(candidate: &Path, ancestor: &Path) -> bool {
+    if candidate == ancestor {
+        return true;
+    }
+    if candidate.is_absolute() != ancestor.is_absolute() {
+        return false;
+    }
+    // Special case: normalized "." represents the current working directory. Any normalized
+    // relative path that does not escape upward via `..` sits inside ".".
+    if ancestor == Path::new(".") {
+        return !matches!(candidate.components().next(), Some(Component::ParentDir));
+    }
+    candidate.starts_with(ancestor)
+}
+
+fn resolve_storage(
+    raw: Option<&proto::StorageConfig>,
+    auto: &AutoDefaults,
+) -> Result<StorageConfigResolved, ConfigError> {
+    let (data_dir, metadata_db_path, derived_dir) = validate_and_resolve_storage_paths(raw)?;
+
+    let raw_sqlite = raw.and_then(|s| s.sqlite.as_ref());
+    let sqlite = SqliteConfigResolved {
+        page_size: SqlitePageSize::from_u32(
+            raw_sqlite
+                .and_then(|s| s.page_size)
+                .unwrap_or(auto.sqlite_page_size),
+        )?,
+        synchronous: SqliteSynchronous::from_proto_i32(raw_sqlite.map_or(0, |s| s.synchronous))?,
+        persist_batch_size: nonzero_usize_from_u32(
+            raw_sqlite
+                .and_then(|s| s.persist_batch_size)
+                .unwrap_or(auto.sqlite_persist_batch_size),
+            "storage.sqlite.persist_batch_size",
+        )?,
+        persist_batch_interval: duration_from_nonzero_secs(
+            raw_sqlite
+                .and_then(|s| s.persist_batch_interval_secs)
+                .unwrap_or(auto.sqlite_persist_batch_interval_secs),
+            "storage.sqlite.persist_batch_interval_secs",
+        )?,
+        wal_checkpoint_interval: duration_from_nonzero_secs(
+            raw_sqlite
+                .and_then(|s| s.wal_checkpoint_interval_secs)
+                .unwrap_or(300),
+            "storage.sqlite.wal_checkpoint_interval_secs",
+        )?,
+    };
+
+    let raw_fjall = raw.and_then(|s| s.fjall.as_ref());
+    let fjall = FjallConfigResolved {
+        cache_size: MemorySizeMb::new(
+            raw_fjall
+                .and_then(|f| f.cache_mb)
+                .unwrap_or(auto.fjall_cache_mb),
+            "storage.fjall.cache_mb",
+        )?,
+        write_buffer_size: MemorySizeMb::new(
+            raw_fjall
+                .and_then(|f| f.write_buffer_mb)
+                .unwrap_or(auto.fjall_write_buffer_mb),
+            "storage.fjall.write_buffer_mb",
+        )?,
+        compaction_workers: nonzero_usize_from_u32(
+            raw_fjall
+                .and_then(|f| f.compaction_workers)
+                .unwrap_or(auto.fjall_compaction_workers),
+            "storage.fjall.compaction_workers",
+        )?,
+        stats_flush_interval: duration_from_nonzero_secs(
+            raw_fjall
+                .and_then(|f| f.stats_flush_interval_secs)
+                .unwrap_or(60),
+            "storage.fjall.stats_flush_interval_secs",
+        )?,
+    };
+
+    let raw_triage = raw.and_then(|s| s.triage_cache.as_ref());
+    let triage_cache = TriageCacheConfigResolved {
+        memory_size: MemorySizeMb::new(
+            raw_triage
+                .and_then(|t| t.memory_mb)
+                .unwrap_or(auto.triage_cache_memory_mb),
+            "storage.triage_cache.memory_mb",
+        )?,
+    };
+
+    Ok(StorageConfigResolved {
+        data_dir,
+        metadata_db_path,
+        derived_dir,
+        sqlite,
+        fjall,
+        triage_cache,
+    })
+}
+
+fn resolve_dht_ip_families(raw: Option<&proto::DhtConfig>) -> Result<IpFamilies, ConfigError> {
+    let disable_ipv4 = raw.is_some_and(|d| d.disable_ipv4);
+    let disable_ipv6 = raw.is_some_and(|d| d.disable_ipv6);
+    if disable_ipv4 && disable_ipv6 {
+        return Err(ConfigError::InvalidConstraint(
+            "dht.disable_ipv4 and dht.disable_ipv6 cannot both be true".to_owned(),
+        ));
+    }
+
+    let parsed_v4 = raw
+        .and_then(|d| d.listen_ipv4.as_deref())
+        .map(Ipv4DhtEndpoint::parse)
+        .transpose()?;
+    let parsed_v6 = raw
+        .and_then(|d| d.listen_ipv6.as_deref())
+        .map(Ipv6DhtEndpoint::parse)
+        .transpose()?;
+
+    match (disable_ipv4, disable_ipv6) {
+        (false, true) => Ok(IpFamilies::V4Only(parsed_v4.unwrap_or_default())),
+        (true, false) => Ok(IpFamilies::V6Only(parsed_v6.unwrap_or_default())),
+        (false, false) => Ok(IpFamilies::DualStack {
+            v4: parsed_v4.unwrap_or_default(),
+            v6: parsed_v6.unwrap_or_default(),
+        }),
+        (true, true) => unreachable!("guarded above"),
+    }
+}
+
+fn resolve_dht_bootstrap_nodes(
+    raw: Option<&proto::DhtConfig>,
+) -> Result<Vec<BootstrapNode>, ConfigError> {
+    let disable_default_bootstrap = raw.is_some_and(|d| d.disable_default_bootstrap_nodes);
+    let raw_nodes = raw.map_or(&[][..], |d| d.bootstrap_nodes.as_slice());
+    if raw_nodes.is_empty() {
+        if disable_default_bootstrap {
+            return Err(ConfigError::InvalidConstraint(
+                "dht.disable_default_bootstrap_nodes is true but dht.bootstrap_nodes is empty"
+                    .to_owned(),
+            ));
+        }
+        DEFAULT_BOOTSTRAP_NODES
+            .iter()
+            .map(|s| BootstrapNode::parse(s))
+            .collect()
+    } else {
+        raw_nodes.iter().map(|s| BootstrapNode::parse(s)).collect()
+    }
+}
+
+fn resolve_dht(raw: Option<&proto::DhtConfig>) -> Result<DhtConfigResolved, ConfigError> {
+    let ip_families = resolve_dht_ip_families(raw)?;
+
+    let vnodes_raw = raw.and_then(|d| d.virtual_nodes_per_family).unwrap_or(1);
+    let vnodes_u16 = u16::try_from(vnodes_raw).map_err(|_| ConfigError::InvalidIntegerField {
+        field: "dht.virtual_nodes_per_family",
+        reason: format!("{vnodes_raw} must be in [1, {MAX_VIRTUAL_NODES_PER_FAMILY}]"),
+    })?;
+    let virtual_nodes_per_family = NonZeroU16::new(vnodes_u16)
+        .filter(|n| n.get() <= MAX_VIRTUAL_NODES_PER_FAMILY)
+        .ok_or_else(|| ConfigError::InvalidIntegerField {
+            field: "dht.virtual_nodes_per_family",
+            reason: format!("{vnodes_raw} must be in [1, {MAX_VIRTUAL_NODES_PER_FAMILY}]"),
+        })?;
+
+    let bootstrap_nodes = resolve_dht_bootstrap_nodes(raw)?;
+
+    let k_bucket_size = nonzero_usize_from_u32(
+        raw.and_then(|d| d.k_bucket_size).unwrap_or(64),
+        "dht.k_bucket_size",
+    )?;
+    let max_nodes_per_family = nonzero_usize_from_u32(
+        raw.and_then(|d| d.max_nodes_per_family).unwrap_or(4000),
+        "dht.max_nodes_per_family",
+    )?;
+    if k_bucket_size > max_nodes_per_family {
+        return Err(ConfigError::InvalidConstraint(format!(
+            "dht.k_bucket_size ({k_bucket_size}) must be <= dht.max_nodes_per_family ({max_nodes_per_family})"
+        )));
+    }
+
+    let query_timeout = duration_from_nonzero_millis(
+        raw.and_then(|d| d.query_timeout_ms).unwrap_or(4000),
+        "dht.query_timeout_ms",
+    )?;
+
+    let outbound_per_ip_limit = resolve_rate_limit(
+        raw.and_then(|d| d.outbound_per_ip_limit.as_ref()),
+        1.0,
+        4,
+        "dht.outbound_per_ip_limit.rps",
+        "dht.outbound_per_ip_limit.burst",
+    )?;
+    let inbound_global_limit = resolve_rate_limit(
+        raw.and_then(|d| d.inbound_global_limit.as_ref()),
+        50.0,
+        20,
+        "dht.inbound_global_limit.rps",
+        "dht.inbound_global_limit.burst",
+    )?;
+    let inbound_per_ip_limit = resolve_rate_limit(
+        raw.and_then(|d| d.inbound_per_ip_limit.as_ref()),
+        1.0,
+        10,
+        "dht.inbound_per_ip_limit.rps",
+        "dht.inbound_per_ip_limit.burst",
+    )?;
+
+    let bep51_interval_clamp = duration_from_nonzero_secs(
+        raw.and_then(|d| d.bep51_interval_clamp_secs).unwrap_or(60),
+        "dht.bep51_interval_clamp_secs",
+    )?;
+    let bep51_zero_yield_backoff = duration_from_nonzero_secs(
+        raw.and_then(|d| d.bep51_zero_yield_backoff_secs)
+            .unwrap_or(300),
+        "dht.bep51_zero_yield_backoff_secs",
+    )?;
+    let find_node_target_rotate = duration_from_nonzero_secs(
+        raw.and_then(|d| d.find_node_target_rotate_secs)
+            .unwrap_or(10),
+        "dht.find_node_target_rotate_secs",
+    )?;
+
+    Ok(DhtConfigResolved {
+        ip_families,
+        virtual_nodes_per_family,
+        enable_bep42: !raw.is_some_and(|d| d.disable_bep42),
+        bootstrap_nodes,
+        k_bucket_size,
+        max_nodes_per_family,
+        query_timeout,
+        outbound_per_ip_limit,
+        inbound_global_limit,
+        inbound_per_ip_limit,
+        bep51_interval_clamp,
+        bep51_zero_yield_backoff,
+        find_node_target_rotate,
+        enable_incoming_announce_harvesting: !raw
+            .is_some_and(|d| d.disable_incoming_announce_harvesting),
+    })
+}
+
+fn resolve_metainfo(
+    raw: Option<&proto::MetainfoConfig>,
+) -> Result<MetainfoConfigResolved, ConfigError> {
+    let disable_tcp = raw.is_some_and(|m| m.disable_tcp);
+    let disable_utp = raw.is_some_and(|m| m.disable_utp);
+    if disable_tcp && disable_utp {
+        return Err(ConfigError::InvalidConstraint(
+            "metainfo.disable_tcp and metainfo.disable_utp cannot both be true".to_owned(),
+        ));
+    }
+
+    let parsed_tcp_timeout = raw
+        .and_then(|m| m.tcp_connect_timeout_ms)
+        .map(|ms| duration_from_nonzero_millis(ms, "metainfo.tcp_connect_timeout_ms"))
+        .transpose()?;
+    let parsed_utp_timeout = raw
+        .and_then(|m| m.utp_connect_timeout_ms)
+        .map(|ms| duration_from_nonzero_millis(ms, "metainfo.utp_connect_timeout_ms"))
+        .transpose()?;
+
+    let default_connect = Duration::from_millis(3000);
+    let transports = match (disable_tcp, disable_utp) {
+        (false, true) => PeerTransports::TcpOnly(TcpTransportConfig {
+            connect_timeout: parsed_tcp_timeout.unwrap_or(default_connect),
+        }),
+        (true, false) => PeerTransports::UtpOnly(UtpTransportConfig {
+            connect_timeout: parsed_utp_timeout.unwrap_or(default_connect),
+        }),
+        (false, false) => PeerTransports::Both {
+            tcp: TcpTransportConfig {
+                connect_timeout: parsed_tcp_timeout.unwrap_or(default_connect),
+            },
+            utp: UtpTransportConfig {
+                connect_timeout: parsed_utp_timeout.unwrap_or(default_connect),
+            },
+        },
+        (true, true) => unreachable!("guarded above"),
+    };
+
+    let fetch_timeout = duration_from_nonzero_millis(
+        raw.and_then(|m| m.fetch_timeout_ms).unwrap_or(6000),
+        "metainfo.fetch_timeout_ms",
+    )?;
+
+    let max_metadata_bytes_raw = raw.and_then(|m| m.max_metadata_size_bytes).map_or(
+        Ok(DEFAULT_METADATA_SIZE_BYTES),
+        |v| {
+            usize::try_from(v).map_err(|_| ConfigError::InvalidIntegerField {
+                field: "metainfo.max_metadata_size_bytes",
+                reason: format!("{v} does not fit in usize"),
+            })
+        },
+    )?;
+    let max_metadata_size = MetadataSizeLimit::new(max_metadata_bytes_raw)?;
+
+    let hedged_peers_in_flight = nonzero_usize_from_u32(
+        raw.and_then(|m| m.hedged_peers_in_flight).unwrap_or(2),
+        "metainfo.hedged_peers_in_flight",
+    )?;
+    let max_peers_per_torrent = nonzero_usize_from_u32(
+        raw.and_then(|m| m.max_peers_per_torrent).unwrap_or(6),
+        "metainfo.max_peers_per_torrent",
+    )?;
+    if hedged_peers_in_flight > max_peers_per_torrent {
+        return Err(ConfigError::InvalidConstraint(format!(
+            "metainfo.hedged_peers_in_flight ({hedged_peers_in_flight}) must be <= metainfo.max_peers_per_torrent ({max_peers_per_torrent})"
+        )));
+    }
+
+    let per_ip_limit = resolve_rate_limit(
+        raw.and_then(|m| m.per_ip_limit.as_ref()),
+        2.0,
+        4,
+        "metainfo.per_ip_limit.rps",
+        "metainfo.per_ip_limit.burst",
+    )?;
+
+    Ok(MetainfoConfigResolved {
+        transports,
+        fetch_timeout,
+        max_metadata_size,
+        hedged_peers_in_flight,
+        max_peers_per_torrent,
+        per_ip_limit,
+    })
+}
+
+fn resolve_crawler(
+    raw: Option<&proto::CrawlerConfig>,
+) -> Result<CrawlerConfigResolved, ConfigError> {
+    let find_node_concurrency = nonzero_usize_from_u32(
+        raw.and_then(|c| c.find_node_concurrency).unwrap_or(64),
+        "crawler.find_node_concurrency",
+    )?;
+    let sample_concurrency = nonzero_usize_from_u32(
+        raw.and_then(|c| c.sample_concurrency).unwrap_or(64),
+        "crawler.sample_concurrency",
+    )?;
+    let get_peers_concurrency = nonzero_usize_from_u32(
+        raw.and_then(|c| c.get_peers_concurrency).unwrap_or(128),
+        "crawler.get_peers_concurrency",
+    )?;
+    let metadata_fetch_concurrency = nonzero_usize_from_u32(
+        raw.and_then(|c| c.metadata_fetch_concurrency)
+            .unwrap_or(256),
+        "crawler.metadata_fetch_concurrency",
+    )?;
+    let channel_capacity = nonzero_usize_from_u32(
+        raw.and_then(|c| c.channel_capacity).unwrap_or(1024),
+        "crawler.channel_capacity",
+    )?;
+    let triage_batch_size = nonzero_usize_from_u32(
+        raw.and_then(|c| c.triage_batch_size).unwrap_or(500),
+        "crawler.triage_batch_size",
+    )?;
+    let triage_batch_wait = duration_from_nonzero_millis(
+        raw.and_then(|c| c.triage_batch_wait_ms).unwrap_or(3000),
+        "crawler.triage_batch_wait_ms",
+    )?;
+
+    let raw_backoff = raw.and_then(|c| c.failed_hash_backoff.as_ref());
+    let initial_delay = duration_from_nonzero_secs(
+        raw_backoff
+            .and_then(|b| b.initial_delay_secs)
+            .unwrap_or(3600),
+        "crawler.failed_hash_backoff.initial_delay_secs",
+    )?;
+    let max_delay = duration_from_nonzero_secs(
+        raw_backoff
+            .and_then(|b| b.max_delay_secs)
+            .unwrap_or(2_592_000),
+        "crawler.failed_hash_backoff.max_delay_secs",
+    )?;
+    let multiplier = BackoffMultiplier::new(
+        raw_backoff.and_then(|b| b.multiplier).unwrap_or(4.0),
+        "crawler.failed_hash_backoff.multiplier",
+    )?;
+    let max_retries = nonzero_u32(
+        raw_backoff.and_then(|b| b.max_retries).unwrap_or(8),
+        "crawler.failed_hash_backoff.max_retries",
+    )?;
+    let failed_hash_backoff =
+        BackoffPolicy::new(initial_delay, max_delay, multiplier, max_retries)?;
+
+    let raw_filter = raw.and_then(|c| c.filter.as_ref());
+    let max_files_raw = raw_filter
+        .and_then(|f| f.max_files_per_torrent)
+        .unwrap_or(50);
+    let max_files_per_torrent =
+        usize::try_from(max_files_raw).map_err(|_| ConfigError::InvalidIntegerField {
+            field: "crawler.filter.max_files_per_torrent",
+            reason: format!("{max_files_raw} does not fit in usize"),
+        })?;
+    if max_files_per_torrent > MAX_FILES_PER_TORRENT_CAP {
+        return Err(ConfigError::InvalidIntegerField {
+            field: "crawler.filter.max_files_per_torrent",
+            reason: format!("{max_files_per_torrent} exceeds maximum {MAX_FILES_PER_TORRENT_CAP}"),
+        });
+    }
+
+    let min_name_raw = raw_filter.and_then(|f| f.min_name_length).unwrap_or(1);
+    let min_name_length =
+        usize::try_from(min_name_raw).map_err(|_| ConfigError::InvalidIntegerField {
+            field: "crawler.filter.min_name_length",
+            reason: format!("{min_name_raw} does not fit in usize"),
+        })?;
+
+    let min_total_size_bytes = raw_filter.and_then(|f| f.min_total_size_bytes).unwrap_or(0);
+
+    let filter = FilterConfigResolved {
+        max_files_per_torrent,
+        min_name_length,
+        min_total_size_bytes,
+        reject_invalid_utf8: raw_filter.is_some_and(|f| f.reject_invalid_utf8),
+        enable_bep47_padding_filter: !raw_filter.is_some_and(|f| f.disable_bep47_padding_filter),
+        allow_private: raw_filter.is_some_and(|f| f.allow_private),
+    };
+
+    Ok(CrawlerConfigResolved {
+        find_node_concurrency,
+        sample_concurrency,
+        get_peers_concurrency,
+        metadata_fetch_concurrency,
+        channel_capacity,
+        triage_batch_size,
+        triage_batch_wait,
+        failed_hash_backoff,
+        filter,
+    })
+}
+
+fn resolve_api(raw: Option<&proto::ApiConfig>) -> Result<ApiConfigResolved, ConfigError> {
+    if let Some(api) = raw
+        && api.disable_api
+    {
+        if api.listen_addr.is_some()
+            || api.listen_unix.is_some()
+            || api.unix_socket_mode.is_some()
+            || api.scan_chunk_size.is_some()
+            || api.max_concurrent_searches.is_some()
+        {
+            return Err(ConfigError::InvalidConstraint(
+                "api.disable_api is true, so api listener/tuning fields must not be set".to_owned(),
+            ));
+        }
+        return Ok(ApiConfigResolved::Disabled);
+    }
+
+    let tcp_addr = match raw.and_then(|a| a.listen_addr.as_deref()) {
+        Some(s) => {
+            if s.trim().is_empty() {
+                return Err(ConfigError::InvalidAddress {
+                    field: "api.listen_addr",
+                    reason: "address must not be empty".to_owned(),
+                });
+            }
+            let addr: SocketAddr = s.parse().map_err(|err| ConfigError::InvalidAddress {
+                field: "api.listen_addr",
+                reason: format!("invalid socket address '{s}': {err}"),
+            })?;
+            Some(addr)
+        }
+        None => None,
+    };
+
+    let unix_path = raw
+        .and_then(|a| a.listen_unix.as_deref())
+        .map(UnixSocketPath::parse)
+        .transpose()?;
+
+    let raw_mode = raw.and_then(|a| a.unix_socket_mode);
+    let unix_cfg = match (unix_path, raw_mode) {
+        (None, Some(_)) => {
+            return Err(ConfigError::InvalidConstraint(
+                "api.unix_socket_mode cannot be set when api.listen_unix is omitted".to_owned(),
+            ));
+        }
+        (None, None) => None,
+        (Some(path), mode_opt) => {
+            let mode = match mode_opt {
+                Some(m) => UnixSocketMode::new(m)?,
+                None => UnixSocketMode::DEFAULT,
+            };
+            Some(UnixSocketConfig { path, mode })
+        }
+    };
+
+    let listeners = match (tcp_addr, unix_cfg) {
+        (None, None) => ApiListeners::TcpOnly(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            DEFAULT_API_PORT,
+        ))),
+        (None, Some(unix)) => ApiListeners::UnixOnly(unix),
+        (Some(tcp), None) => ApiListeners::TcpOnly(tcp),
+        (Some(tcp), Some(unix)) => ApiListeners::Both { tcp, unix },
+    };
+
+    let scan_chunk_size = match raw.and_then(|a| a.scan_chunk_size) {
+        Some(v) => nonzero_usize_from_u32(v, "api.scan_chunk_size")?,
+        None => DEFAULT_SCAN_CHUNK_SIZE,
+    };
+    let max_concurrent_searches = match raw.and_then(|a| a.max_concurrent_searches) {
+        Some(v) => nonzero_usize_from_u32(v, "api.max_concurrent_searches")?,
+        None => DEFAULT_MAX_CONCURRENT_SEARCHES,
+    };
+
+    Ok(ApiConfigResolved::Enabled {
+        listeners,
+        scan_chunk_size,
+        max_concurrent_searches,
+    })
+}
+
+fn resolve_logging(
+    raw: Option<&proto::LoggingConfig>,
+) -> Result<LoggingConfigResolved, ConfigError> {
+    let level = LogLevel::from_proto_i32(raw.map_or(0, |l| l.level))?;
+    let json_format = raw.is_some_and(|l| l.json_format);
+    Ok(LoggingConfigResolved { level, json_format })
+}
+
+fn resolve_rate_limit(
+    raw: Option<&proto::RateLimitConfig>,
+    default_rps: f64,
+    default_burst: u32,
+    rps_field: &'static str,
+    burst_field: &'static str,
+) -> Result<RateLimit, ConfigError> {
+    let rps = PositiveF64::new(raw.and_then(|r| r.rps).unwrap_or(default_rps), rps_field)?;
+    let burst = nonzero_u32(
+        raw.and_then(|r| r.burst).unwrap_or(default_burst),
+        burst_field,
+    )?;
+    Ok(RateLimit::new(rps, burst))
+}
+
+fn nonzero_u32(value: u32, field: &'static str) -> Result<NonZeroU32, ConfigError> {
+    NonZeroU32::new(value).ok_or_else(|| ConfigError::InvalidIntegerField {
+        field,
+        reason: "must be > 0".to_owned(),
+    })
+}
+
+fn nonzero_usize_from_u32(value: u32, field: &'static str) -> Result<NonZeroUsize, ConfigError> {
+    let as_usize = usize::try_from(value).map_err(|_| ConfigError::InvalidIntegerField {
+        field,
+        reason: format!("{value} does not fit in usize"),
+    })?;
+    NonZeroUsize::new(as_usize).ok_or_else(|| ConfigError::InvalidIntegerField {
+        field,
+        reason: "must be > 0".to_owned(),
+    })
+}
+
+fn duration_from_nonzero_secs(secs: u32, field: &'static str) -> Result<Duration, ConfigError> {
+    let nz = nonzero_u32(secs, field)?;
+    Ok(Duration::from_secs(u64::from(nz.get())))
+}
+
+fn duration_from_nonzero_millis(millis: u32, field: &'static str) -> Result<Duration, ConfigError> {
+    let nz = nonzero_u32(millis, field)?;
+    Ok(Duration::from_millis(u64::from(nz.get())))
+}
+
+fn usize_to_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+fn duration_secs_u32(duration: Duration) -> u32 {
+    u32::try_from(duration.as_secs()).unwrap_or(u32::MAX)
+}
+
+fn duration_millis_u32(duration: Duration) -> u32 {
+    u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hardware::StorageKind;
+
+    fn hdd_host() -> HostResources {
+        HostResources {
+            total_ram_bytes: 2 * 1024 * MIB_BYTES,
+            cpu_count: NonZeroUsize::new(4).unwrap(),
+            metadata_storage: StorageKind::Hdd,
+            derived_storage: StorageKind::Hdd,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn ssd_host() -> HostResources {
+        HostResources {
+            total_ram_bytes: 16 * 1024 * MIB_BYTES,
+            cpu_count: NonZeroUsize::new(16).unwrap(),
+            metadata_storage: StorageKind::Ssd,
+            derived_storage: StorageKind::Ssd,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn empty_config_resolves_defaults_and_disable_false_convention() {
+        let host = hdd_host();
+        let resolved = resolve_with_resources(&proto::Config::default(), &host)
+            .expect("empty config must resolve cleanly");
+
+        // All default-enabled features are ON by default
+        assert!(resolved.dht.enable_bep42);
+        assert!(resolved.dht.enable_incoming_announce_harvesting);
+        assert!(resolved.crawler.filter.enable_bep47_padding_filter);
+        assert!(!resolved.crawler.filter.reject_invalid_utf8);
+        assert!(!resolved.crawler.filter.allow_private);
+        assert!(!resolved.logging.json_format);
+
+        assert_eq!(resolved.storage.data_dir, Path::new("./data"));
+        assert_eq!(
+            resolved.storage.metadata_db_path,
+            Path::new("./data/metadata.db")
+        );
+        assert_eq!(resolved.storage.derived_dir, Path::new("./data/derived"));
+        assert_eq!(resolved.storage.sqlite.page_size, SqlitePageSize::B32768);
+        assert_eq!(resolved.storage.sqlite.synchronous, SqliteSynchronous::Full);
+        assert_eq!(resolved.storage.sqlite.persist_batch_size.get(), 1000);
+        assert_eq!(
+            resolved.storage.sqlite.persist_batch_interval,
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            resolved.storage.sqlite.wal_checkpoint_interval,
+            Duration::from_secs(300)
+        );
+        assert_eq!(resolved.storage.fjall.cache_size.as_mb(), 128);
+        assert_eq!(resolved.storage.fjall.write_buffer_size.as_mb(), 64);
+        assert_eq!(resolved.storage.fjall.compaction_workers.get(), 1);
+        assert_eq!(resolved.storage.triage_cache.memory_size.as_mb(), 128);
+
+        assert_eq!(
+            resolved.dht.ip_families,
+            IpFamilies::DualStack {
+                v4: Ipv4DhtEndpoint::default(),
+                v6: Ipv6DhtEndpoint::default(),
+            }
+        );
+        assert_eq!(resolved.dht.bootstrap_nodes.len(), 4);
+        assert_eq!(
+            resolved.metainfo.transports,
+            PeerTransports::Both {
+                tcp: TcpTransportConfig {
+                    connect_timeout: Duration::from_millis(3000)
+                },
+                utp: UtpTransportConfig {
+                    connect_timeout: Duration::from_millis(3000)
+                },
+            }
+        );
+        assert_eq!(
+            resolved.api,
+            ApiConfigResolved::Enabled {
+                listeners: ApiListeners::TcpOnly("127.0.0.1:8080".parse().unwrap()),
+                scan_chunk_size: DEFAULT_SCAN_CHUNK_SIZE,
+                max_concurrent_searches: DEFAULT_MAX_CONCURRENT_SEARCHES,
+            }
+        );
+        assert_eq!(resolved.logging.level, LogLevel::Info);
+
+        // Idempotence and to_proto() round-trip across differing host resources
+        let reparsed = resolve_with_resources(&resolved.to_proto(), &ssd_host())
+            .expect("to_proto round-trip must succeed");
+        assert_eq!(reparsed, resolved);
+    }
+
+    #[test]
+    fn explicit_overrides_take_precedence_over_auto_tuning_and_partial_submessages_preserve_sibling_defaults()
+     {
+        let raw = proto::Config {
+            storage: Some(proto::StorageConfig {
+                sqlite: Some(proto::SqliteConfig {
+                    page_size: Some(16_384),
+                    ..Default::default()
+                }),
+                fjall: Some(proto::FjallConfig {
+                    cache_mb: Some(256),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            crawler: Some(proto::CrawlerConfig {
+                failed_hash_backoff: Some(proto::BackoffConfig {
+                    max_retries: Some(5),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            dht: Some(proto::DhtConfig {
+                outbound_per_ip_limit: Some(proto::RateLimitConfig {
+                    rps: Some(3.5),
+                    burst: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let resolved = resolve_with_resources(&raw, &hdd_host()).unwrap();
+        // Explicit overrides applied
+        assert_eq!(resolved.storage.sqlite.page_size, SqlitePageSize::B16384);
+        assert_eq!(resolved.storage.fjall.cache_size.as_mb(), 256);
+        assert_eq!(resolved.crawler.failed_hash_backoff.max_retries().get(), 5);
+        assert_eq!(resolved.dht.outbound_per_ip_limit.rps().get(), 3.5);
+        // Sibling defaults preserved
+        assert_eq!(resolved.storage.sqlite.persist_batch_size.get(), 1000);
+        assert_eq!(resolved.storage.fjall.compaction_workers.get(), 1);
+        assert_eq!(
+            resolved.crawler.failed_hash_backoff.initial_delay(),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(resolved.crawler.failed_hash_backoff.multiplier().get(), 4.0);
+        assert_eq!(resolved.dht.outbound_per_ip_limit.burst().get(), 4);
+    }
+
+    #[test]
+    fn valid_some_zero_semantics_are_preserved_distinct_from_defaults() {
+        let raw = proto::Config {
+            crawler: Some(proto::CrawlerConfig {
+                filter: Some(proto::FilterConfig {
+                    max_files_per_torrent: Some(0),
+                    min_name_length: Some(0),
+                    min_total_size_bytes: Some(0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let resolved = resolve_with_resources(&raw, &hdd_host()).unwrap();
+        assert_eq!(resolved.crawler.filter.max_files_per_torrent, 0);
+        assert_eq!(resolved.crawler.filter.min_name_length, 0);
+        assert_eq!(resolved.crawler.filter.min_total_size_bytes, 0);
+
+        let rt = resolve_with_resources(&resolved.to_proto(), &hdd_host()).unwrap();
+        assert_eq!(rt.crawler.filter.max_files_per_torrent, 0);
+        assert_eq!(rt.crawler.filter.min_name_length, 0);
+    }
+
+    #[test]
+    fn storage_paths_and_conflict_detection_handle_normalization_and_boundaries() {
+        for bad in ["", "   ", "/tmp/bad\0dir"] {
+            for (field, storage) in [
+                (
+                    "storage.data_dir",
+                    proto::StorageConfig {
+                        data_dir: Some(bad.to_owned()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "storage.metadata_db_path",
+                    proto::StorageConfig {
+                        metadata_db_path: Some(bad.to_owned()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "storage.derived_dir",
+                    proto::StorageConfig {
+                        derived_dir: Some(bad.to_owned()),
+                        ..Default::default()
+                    },
+                ),
+            ] {
+                let raw = proto::Config {
+                    storage: Some(storage),
+                    ..Default::default()
+                };
+                assert!(
+                    matches!(
+                        resolve_storage_paths(&raw),
+                        Err(ConfigError::InvalidStoragePath { field: f, .. }) if f == field
+                    ),
+                    "expected InvalidStoragePath for {field}={bad:?}"
+                );
+            }
+        }
+
+        // Exact equality, nesting both ways, data_dir equality, traversal via .., "." derived_dir
+        let conflicts = [
+            ("./data", Some("./data/dir"), Some("./data/dir")),
+            ("./data", Some("./data/sub/../dir"), Some("./data/dir")),
+            ("./data", Some("./data"), Some("./data/derived")),
+            (
+                "./data",
+                Some("./data/derived/meta.db"),
+                Some("./data/derived"),
+            ),
+            ("./data", Some("./data/meta.db"), Some("./data/meta.db/sub")),
+            ("./data", Some("./data/meta.db"), Some("./data/derived/..")),
+            (".", Some("metadata.db"), Some(".")),
+        ];
+        for (data, meta, derived) in conflicts {
+            let raw = proto::Config {
+                storage: Some(proto::StorageConfig {
+                    data_dir: Some(data.to_owned()),
+                    metadata_db_path: meta.map(str::to_owned),
+                    derived_dir: derived.map(str::to_owned),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_storage_paths(&raw),
+                    Err(ConfigError::StoragePathConflict { .. })
+                ),
+                "expected conflict for data={data}, meta={meta:?}, derived={derived:?}"
+            );
+        }
+
+        // Disjoint sibling paths succeed
+        let ok_raw = proto::Config {
+            storage: Some(proto::StorageConfig {
+                data_dir: Some("./data".to_owned()),
+                metadata_db_path: Some("/mnt/hdd/bt/metadata.db".to_owned()),
+                derived_dir: Some("/mnt/ssd/bt/derived".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (meta_p, derived_p) = resolve_storage_paths(&ok_raw).unwrap();
+        assert_eq!(meta_p, Path::new("/mnt/hdd/bt/metadata.db"));
+        assert_eq!(derived_p, Path::new("/mnt/ssd/bt/derived"));
+    }
+
+    #[test]
+    fn storage_page_size_and_enum_validation_fail_fast() {
+        let host = hdd_host();
+
+        for (ps, valid) in [
+            (256, false),
+            (512, true),
+            (1000, false),
+            (65_536, true),
+            (131_072, false),
+        ] {
+            let raw = proto::Config {
+                storage: Some(proto::StorageConfig {
+                    sqlite: Some(proto::SqliteConfig {
+                        page_size: Some(ps),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_with_resources(&raw, &host).is_ok(),
+                valid,
+                "page_size={ps}"
+            );
+        }
+
+        let bad_sync = proto::Config {
+            storage: Some(proto::StorageConfig {
+                sqlite: Some(proto::SqliteConfig {
+                    synchronous: 99,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve_with_resources(&bad_sync, &host),
+            Err(ConfigError::InvalidEnumValue {
+                field: "storage.sqlite.synchronous",
+                value: 99
+            })
+        ));
+
+        let bad_lvl = proto::Config {
+            logging: Some(proto::LoggingConfig {
+                level: 99,
+                json_format: false,
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve_with_resources(&bad_lvl, &host),
+            Err(ConfigError::InvalidEnumValue {
+                field: "logging.level",
+                value: 99
+            })
+        ));
+    }
+
+    #[test]
+    fn storage_memory_bounds_and_zero_intervals_fail_fast() {
+        let host = hdd_host();
+
+        for (mb, valid) in [
+            (0, false),
+            (1, true),
+            (MAX_MEMORY_MB, true),
+            (MAX_MEMORY_MB + 1, false),
+        ] {
+            let raw = proto::Config {
+                storage: Some(proto::StorageConfig {
+                    fjall: Some(proto::FjallConfig {
+                        cache_mb: Some(mb),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_with_resources(&raw, &host).is_ok(),
+                valid,
+                "cache_mb={mb}"
+            );
+        }
+        let max_mem = MemorySizeMb::new(MAX_MEMORY_MB, "test").unwrap();
+        assert_eq!(max_mem.as_bytes(), 1024 * 1024 * 1024 * 1024);
+
+        for cfg in [
+            proto::Config {
+                storage: Some(proto::StorageConfig {
+                    sqlite: Some(proto::SqliteConfig {
+                        persist_batch_size: Some(0),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            proto::Config {
+                storage: Some(proto::StorageConfig {
+                    sqlite: Some(proto::SqliteConfig {
+                        persist_batch_interval_secs: Some(0),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            proto::Config {
+                storage: Some(proto::StorageConfig {
+                    sqlite: Some(proto::SqliteConfig {
+                        wal_checkpoint_interval_secs: Some(0),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            proto::Config {
+                storage: Some(proto::StorageConfig {
+                    fjall: Some(proto::FjallConfig {
+                        write_buffer_mb: Some(0),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            proto::Config {
+                storage: Some(proto::StorageConfig {
+                    fjall: Some(proto::FjallConfig {
+                        compaction_workers: Some(0),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            proto::Config {
+                storage: Some(proto::StorageConfig {
+                    fjall: Some(proto::FjallConfig {
+                        stats_flush_interval_secs: Some(0),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            proto::Config {
+                storage: Some(proto::StorageConfig {
+                    triage_cache: Some(proto::TriageCacheConfig { memory_mb: Some(0) }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ] {
+            assert!(resolve_with_resources(&cfg, &host).is_err());
+        }
+    }
+
+    #[test]
+    fn dht_ip_families_and_listen_endpoints_validate() {
+        let host = hdd_host();
+
+        let both_disabled = proto::Config {
+            dht: Some(proto::DhtConfig {
+                disable_ipv4: true,
+                disable_ipv6: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(resolve_with_resources(&both_disabled, &host).is_err());
+
+        let v4_only = resolve_with_resources(
+            &proto::Config {
+                dht: Some(proto::DhtConfig {
+                    disable_ipv6: true,
+                    listen_ipv4: Some("192.0.2.1:6882".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &host,
+        )
+        .unwrap();
+        assert!(matches!(v4_only.dht.ip_families, IpFamilies::V4Only(_)));
+        assert_eq!(
+            resolve_with_resources(&v4_only.to_proto(), &host).unwrap(),
+            v4_only
+        );
+
+        let v6_only = resolve_with_resources(
+            &proto::Config {
+                dht: Some(proto::DhtConfig {
+                    disable_ipv4: true,
+                    listen_ipv6: Some("[2001:db8::1]:6883".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &host,
+        )
+        .unwrap();
+        assert!(matches!(v6_only.dht.ip_families, IpFamilies::V6Only(_)));
+        assert_eq!(
+            resolve_with_resources(&v6_only.to_proto(), &host).unwrap(),
+            v6_only
+        );
+
+        for bad_v4 in ["", "0.0.0.0:0", "not-an-ip:6881", "[::]:6881"] {
+            let raw = proto::Config {
+                dht: Some(proto::DhtConfig {
+                    listen_ipv4: Some(bad_v4.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                resolve_with_resources(&raw, &host).is_err(),
+                "bad_v4={bad_v4}"
+            );
+        }
+        for bad_v6 in [
+            "",
+            "[::]:0",
+            "[::ffff:1.2.3.4]:6881",
+            "127.0.0.1:6881",
+            ":::6881",
+        ] {
+            let raw = proto::Config {
+                dht: Some(proto::DhtConfig {
+                    listen_ipv6: Some(bad_v6.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                resolve_with_resources(&raw, &host).is_err(),
+                "bad_v6={bad_v6}"
+            );
+        }
+    }
+
+    #[test]
+    fn dht_limits_and_rate_limits_validate() {
+        let host = hdd_host();
+
+        for (vn, ok) in [(0, false), (1, true), (256, true), (257, false)] {
+            let raw = proto::Config {
+                dht: Some(proto::DhtConfig {
+                    virtual_nodes_per_family: Some(vn),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(resolve_with_resources(&raw, &host).is_ok(), ok);
+        }
+
+        assert!(
+            resolve_with_resources(
+                &proto::Config {
+                    dht: Some(proto::DhtConfig {
+                        k_bucket_size: Some(64),
+                        max_nodes_per_family: Some(64),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                &host
+            )
+            .is_ok()
+        );
+        assert!(
+            resolve_with_resources(
+                &proto::Config {
+                    dht: Some(proto::DhtConfig {
+                        k_bucket_size: Some(65),
+                        max_nodes_per_family: Some(64),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                &host
+            )
+            .is_err()
+        );
+
+        for bad_rps in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let raw = proto::Config {
+                dht: Some(proto::DhtConfig {
+                    inbound_global_limit: Some(proto::RateLimitConfig {
+                        rps: Some(bad_rps),
+                        burst: Some(10),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(resolve_with_resources(&raw, &host).is_err());
+        }
+        assert!(
+            resolve_with_resources(
+                &proto::Config {
+                    dht: Some(proto::DhtConfig {
+                        inbound_per_ip_limit: Some(proto::RateLimitConfig {
+                            rps: Some(1.0),
+                            burst: Some(0),
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                &host
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bootstrap_node_parsing_and_default_disable_validate() {
+        let host = hdd_host();
+
+        assert!(
+            resolve_with_resources(
+                &proto::Config {
+                    dht: Some(proto::DhtConfig {
+                        disable_default_bootstrap_nodes: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                &host
+            )
+            .is_err()
+        );
+
+        assert!(matches!(
+            BootstrapNode::parse("1.2.3.4:6881").unwrap().kind(),
+            BootstrapNodeKind::SocketAddr(_)
+        ));
+        assert!(matches!(
+            BootstrapNode::parse("[2001:db8::1]:6881").unwrap().kind(),
+            BootstrapNodeKind::SocketAddr(_)
+        ));
+        assert!(matches!(
+            BootstrapNode::parse("router.bittorrent.com:6881")
+                .unwrap()
+                .kind(),
+            BootstrapNodeKind::Domain {
+                host: "router.bittorrent.com",
+                ..
+            }
+        ));
+        for bad_boot in [
+            "",
+            ":6881",
+            "router.bittorrent.com",
+            "router.bittorrent.com:0",
+            "router.bittorrent.com:65536",
+            "router.bittorrent.com:+6881",
+            "1.2.3.4:0",
+            "999.999.999.999:6881",
+            "[2001:db8::1:6881",
+            "2001:db8::1:6881",
+            "[router.bittorrent.com]:6881",
+            "router.bittorrent.com:6881 ",
+            "bad\nhost:6881",
+        ] {
+            assert!(
+                BootstrapNode::parse(bad_boot).is_err(),
+                "expected invalid bootstrap node: {bad_boot:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn metainfo_transports_size_and_hedging_validate() {
+        let host = hdd_host();
+
+        assert!(
+            resolve_with_resources(
+                &proto::Config {
+                    metainfo: Some(proto::MetainfoConfig {
+                        disable_tcp: true,
+                        disable_utp: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                &host
+            )
+            .is_err()
+        );
+
+        for (sz, ok) in [
+            (16_383, false),
+            (16_384, true),
+            (67_108_864, true),
+            (67_108_865, false),
+        ] {
+            let raw = proto::Config {
+                metainfo: Some(proto::MetainfoConfig {
+                    max_metadata_size_bytes: Some(sz),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(resolve_with_resources(&raw, &host).is_ok(), ok);
+        }
+
+        assert!(
+            resolve_with_resources(
+                &proto::Config {
+                    metainfo: Some(proto::MetainfoConfig {
+                        hedged_peers_in_flight: Some(6),
+                        max_peers_per_torrent: Some(6),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                &host
+            )
+            .is_ok()
+        );
+        assert!(
+            resolve_with_resources(
+                &proto::Config {
+                    metainfo: Some(proto::MetainfoConfig {
+                        hedged_peers_in_flight: Some(7),
+                        max_peers_per_torrent: Some(6),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                &host
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn crawler_backoff_and_filter_bounds_validate() {
+        let host = hdd_host();
+
+        for bad_backoff in [
+            proto::BackoffConfig {
+                initial_delay_secs: Some(0),
+                ..Default::default()
+            },
+            proto::BackoffConfig {
+                initial_delay_secs: Some(100),
+                max_delay_secs: Some(99),
+                ..Default::default()
+            },
+            proto::BackoffConfig {
+                multiplier: Some(0.99),
+                ..Default::default()
+            },
+            proto::BackoffConfig {
+                multiplier: Some(f64::NAN),
+                ..Default::default()
+            },
+            proto::BackoffConfig {
+                multiplier: Some(f64::INFINITY),
+                ..Default::default()
+            },
+            proto::BackoffConfig {
+                multiplier: Some(f64::NEG_INFINITY),
+                ..Default::default()
+            },
+            proto::BackoffConfig {
+                max_retries: Some(0),
+                ..Default::default()
+            },
+        ] {
+            let raw = proto::Config {
+                crawler: Some(proto::CrawlerConfig {
+                    failed_hash_backoff: Some(bad_backoff),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(resolve_with_resources(&raw, &host).is_err());
+        }
+
+        assert!(
+            resolve_with_resources(
+                &proto::Config {
+                    crawler: Some(proto::CrawlerConfig {
+                        filter: Some(proto::FilterConfig {
+                            max_files_per_torrent: Some(10_000),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                &host
+            )
+            .is_ok()
+        );
+        assert!(
+            resolve_with_resources(
+                &proto::Config {
+                    crawler: Some(proto::CrawlerConfig {
+                        filter: Some(proto::FilterConfig {
+                            max_files_per_torrent: Some(10_001),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                &host
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn api_listener_truth_table_covers_all_combinations() {
+        let host = hdd_host();
+
+        let default_api = resolve_with_resources(&proto::Config::default(), &host).unwrap();
+        assert!(matches!(
+            default_api.api,
+            ApiConfigResolved::Enabled {
+                listeners: ApiListeners::TcpOnly(addr),
+                ..
+            } if addr == "127.0.0.1:8080".parse::<SocketAddr>().unwrap()
+        ));
+
+        let unix_only = resolve_with_resources(
+            &proto::Config {
+                api: Some(proto::ApiConfig {
+                    listen_unix: Some("/run/btindexer/api.sock".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &host,
+        )
+        .unwrap();
+        assert!(matches!(
+            unix_only.api,
+            ApiConfigResolved::Enabled {
+                listeners: ApiListeners::UnixOnly(ref u),
+                ..
+            } if u.path.as_str() == "/run/btindexer/api.sock" && u.mode.get() == 0o600
+        ));
+        assert_eq!(
+            resolve_with_resources(&unix_only.to_proto(), &host).unwrap(),
+            unix_only
+        );
+
+        let tcp_only = resolve_with_resources(
+            &proto::Config {
+                api: Some(proto::ApiConfig {
+                    listen_addr: Some("127.0.0.1:9090".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &host,
+        )
+        .unwrap();
+        assert!(matches!(
+            tcp_only.api,
+            ApiConfigResolved::Enabled {
+                listeners: ApiListeners::TcpOnly(addr),
+                ..
+            } if addr == "127.0.0.1:9090".parse::<SocketAddr>().unwrap()
+        ));
+
+        let both = resolve_with_resources(
+            &proto::Config {
+                api: Some(proto::ApiConfig {
+                    listen_addr: Some("127.0.0.1:9090".to_owned()),
+                    listen_unix: Some("/run/btindexer/api.sock".to_owned()),
+                    unix_socket_mode: Some(0o660),
+                    scan_chunk_size: Some(8192),
+                    max_concurrent_searches: Some(16),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &host,
+        )
+        .unwrap();
+        assert!(matches!(
+            both.api,
+            ApiConfigResolved::Enabled {
+                listeners: ApiListeners::Both { .. },
+                ..
+            }
+        ));
+        assert_eq!(
+            resolve_with_resources(&both.to_proto(), &host).unwrap(),
+            both
+        );
+    }
+
+    #[test]
+    fn api_disable_contradictions_and_uds_boundaries_fail_fast() {
+        let host = hdd_host();
+
+        let disabled_ok = resolve_with_resources(
+            &proto::Config {
+                api: Some(proto::ApiConfig {
+                    disable_api: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &host,
+        )
+        .unwrap();
+        assert_eq!(disabled_ok.api, ApiConfigResolved::Disabled);
+        assert_eq!(
+            resolve_with_resources(&disabled_ok.to_proto(), &host).unwrap(),
+            disabled_ok
+        );
+
+        for bad_disabled in [
+            proto::ApiConfig {
+                disable_api: true,
+                listen_addr: Some("127.0.0.1:8080".to_owned()),
+                ..Default::default()
+            },
+            proto::ApiConfig {
+                disable_api: true,
+                listen_unix: Some("/tmp/api.sock".to_owned()),
+                ..Default::default()
+            },
+            proto::ApiConfig {
+                disable_api: true,
+                unix_socket_mode: Some(0o600),
+                ..Default::default()
+            },
+            proto::ApiConfig {
+                disable_api: true,
+                scan_chunk_size: Some(4096),
+                ..Default::default()
+            },
+            proto::ApiConfig {
+                disable_api: true,
+                max_concurrent_searches: Some(8),
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                resolve_with_resources(
+                    &proto::Config {
+                        api: Some(bad_disabled),
+                        ..Default::default()
+                    },
+                    &host
+                )
+                .is_err()
+            );
+        }
+
+        let len_107 = format!("/{}", "a".repeat(106));
+        let len_108 = format!("/{}", "a".repeat(107));
+        assert!(UnixSocketPath::parse(&len_107).is_ok());
+        assert!(UnixSocketPath::parse(&len_108).is_err());
+        assert!(UnixSocketPath::parse("/tmp/dir/").is_err());
+        assert!(UnixSocketPath::parse("\0abstract").is_err());
+        assert!(UnixSocketPath::parse("/tmp/a\0b").is_err());
+        assert!(UnixSocketPath::parse("").is_err());
+
+        assert!(UnixSocketMode::new(0).is_err());
+        assert!(UnixSocketMode::new(0o001).is_ok());
+        assert!(UnixSocketMode::new(0o600).is_ok());
+        assert!(UnixSocketMode::new(0o777).is_ok());
+        assert!(UnixSocketMode::new(0o1000).is_err());
+
+        assert!(
+            resolve_with_resources(
+                &proto::Config {
+                    api: Some(proto::ApiConfig {
+                        unix_socket_mode: Some(0o600),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                &host
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn peer_transports_single_protocol_variants_and_round_trip() {
+        let host = hdd_host();
+
+        let tcp_only = resolve_with_resources(
+            &proto::Config {
+                metainfo: Some(proto::MetainfoConfig {
+                    disable_utp: true,
+                    tcp_connect_timeout_ms: Some(4500),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &host,
+        )
+        .unwrap();
+        assert_eq!(
+            tcp_only.metainfo.transports,
+            PeerTransports::TcpOnly(TcpTransportConfig {
+                connect_timeout: Duration::from_millis(4500),
+            })
+        );
+        assert_eq!(
+            resolve_with_resources(&tcp_only.to_proto(), &host).unwrap(),
+            tcp_only
+        );
+
+        let utp_only = resolve_with_resources(
+            &proto::Config {
+                metainfo: Some(proto::MetainfoConfig {
+                    disable_tcp: true,
+                    utp_connect_timeout_ms: Some(5500),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &host,
+        )
+        .unwrap();
+        assert_eq!(
+            utp_only.metainfo.transports,
+            PeerTransports::UtpOnly(UtpTransportConfig {
+                connect_timeout: Duration::from_millis(5500),
+            })
+        );
+        assert_eq!(
+            resolve_with_resources(&utp_only.to_proto(), &host).unwrap(),
+            utp_only
+        );
+    }
+
+    #[test]
+    fn api_listen_addr_and_tuning_zero_values_fail_fast() {
+        let host = hdd_host();
+
+        let cases = [
+            (
+                "empty listen_addr",
+                proto::ApiConfig {
+                    listen_addr: Some(String::new()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "whitespace listen_addr",
+                proto::ApiConfig {
+                    listen_addr: Some("   ".to_owned()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "malformed listen_addr",
+                proto::ApiConfig {
+                    listen_addr: Some("not-an-ip:8080".to_owned()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "scan_chunk_size == 0",
+                proto::ApiConfig {
+                    scan_chunk_size: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "max_concurrent_searches == 0",
+                proto::ApiConfig {
+                    max_concurrent_searches: Some(0),
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (label, api) in cases {
+            let raw = proto::Config {
+                api: Some(api),
+                ..Default::default()
+            };
+            assert!(
+                resolve_with_resources(&raw, &host).is_err(),
+                "expected error for {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn dht_zero_numeric_fields_fail_fast() {
+        let host = hdd_host();
+
+        let cases = [
+            (
+                "dht.k_bucket_size",
+                proto::DhtConfig {
+                    k_bucket_size: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "dht.max_nodes_per_family",
+                proto::DhtConfig {
+                    max_nodes_per_family: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "dht.query_timeout_ms",
+                proto::DhtConfig {
+                    query_timeout_ms: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "dht.bep51_interval_clamp_secs",
+                proto::DhtConfig {
+                    bep51_interval_clamp_secs: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "dht.bep51_zero_yield_backoff_secs",
+                proto::DhtConfig {
+                    bep51_zero_yield_backoff_secs: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "dht.find_node_target_rotate_secs",
+                proto::DhtConfig {
+                    find_node_target_rotate_secs: Some(0),
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (field, dht) in cases {
+            let raw = proto::Config {
+                dht: Some(dht),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_with_resources(&raw, &host),
+                    Err(ConfigError::InvalidIntegerField { field: f, .. }) if f == field
+                ),
+                "expected InvalidIntegerField for {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn metainfo_zero_numeric_fields_fail_fast() {
+        let host = hdd_host();
+
+        let metainfo_cases = [
+            (
+                "metainfo.tcp_connect_timeout_ms",
+                proto::MetainfoConfig {
+                    tcp_connect_timeout_ms: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "metainfo.utp_connect_timeout_ms",
+                proto::MetainfoConfig {
+                    utp_connect_timeout_ms: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "metainfo.fetch_timeout_ms",
+                proto::MetainfoConfig {
+                    fetch_timeout_ms: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "metainfo.hedged_peers_in_flight",
+                proto::MetainfoConfig {
+                    hedged_peers_in_flight: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "metainfo.max_peers_per_torrent",
+                proto::MetainfoConfig {
+                    max_peers_per_torrent: Some(0),
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (field, metainfo) in metainfo_cases {
+            let raw = proto::Config {
+                metainfo: Some(metainfo),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_with_resources(&raw, &host),
+                    Err(ConfigError::InvalidIntegerField { field: f, .. }) if f == field
+                ),
+                "expected InvalidIntegerField for {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn crawler_zero_numeric_fields_fail_fast() {
+        let host = hdd_host();
+
+        let crawler_cases = [
+            (
+                "crawler.find_node_concurrency",
+                proto::CrawlerConfig {
+                    find_node_concurrency: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "crawler.sample_concurrency",
+                proto::CrawlerConfig {
+                    sample_concurrency: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "crawler.get_peers_concurrency",
+                proto::CrawlerConfig {
+                    get_peers_concurrency: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "crawler.metadata_fetch_concurrency",
+                proto::CrawlerConfig {
+                    metadata_fetch_concurrency: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "crawler.channel_capacity",
+                proto::CrawlerConfig {
+                    channel_capacity: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "crawler.triage_batch_size",
+                proto::CrawlerConfig {
+                    triage_batch_size: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "crawler.triage_batch_wait_ms",
+                proto::CrawlerConfig {
+                    triage_batch_wait_ms: Some(0),
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (field, crawler) in crawler_cases {
+            let raw = proto::Config {
+                crawler: Some(crawler),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_with_resources(&raw, &host),
+                    Err(ConfigError::InvalidIntegerField { field: f, .. }) if f == field
+                ),
+                "expected InvalidIntegerField for {field}"
+            );
+        }
+    }
+}

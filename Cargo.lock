@@ -33,6 +33,7 @@ dependencies = [
  "prost-types",
  "protox",
  "tempfile",
+ "thiserror",
 ]
 
 [[package]]
