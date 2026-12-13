@@ -131,6 +131,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bt-search"
+version = "0.1.0"
+dependencies = [
+ "bt-protocol",
+ "thiserror",
+]
+
+[[package]]
 name = "bt-store"
 version = "0.1.0"
 dependencies = [

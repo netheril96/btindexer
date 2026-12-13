@@ -1,0 +1,848 @@
+//! Query lexer, recursive-descent parser, AST, and substring matcher.
+
+use std::iter::Peekable;
+use std::vec::IntoIter;
+
+use crate::error::QueryError;
+
+/// Maximum permitted raw query byte length (`4 KiB`).
+pub const MAX_QUERY_BYTES: usize = 4_096;
+
+/// Maximum permitted nesting depth across `(` and `NOT` operators.
+pub const MAX_QUERY_DEPTH: usize = 32;
+
+/// Maximum permitted number of leaf search terms in a single parsed query.
+pub const MAX_QUERY_TERMS: usize = 64;
+
+/// Parsed, validated boolean substring query ready for evaluation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedQuery {
+    pub(crate) root: QueryExpr,
+}
+
+impl ParsedQuery {
+    /// Parses a boolean substring search query into a validated [`ParsedQuery`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`QueryError`] if the query exceeds [`MAX_QUERY_BYTES`],
+    /// [`MAX_QUERY_DEPTH`], or [`MAX_QUERY_TERMS`], is empty/whitespace-only,
+    /// contains disallowed control characters, violates quote/escape rules,
+    /// or is syntactically invalid.
+    pub fn parse(input: &str) -> Result<Self, QueryError> {
+        if input.len() > MAX_QUERY_BYTES {
+            return Err(QueryError::QueryTooLong {
+                len: input.len(),
+                max: MAX_QUERY_BYTES,
+            });
+        }
+
+        let tokens = lex(input)?;
+        if tokens.is_empty() {
+            return Err(QueryError::EmptyQuery);
+        }
+
+        let mut parser = Parser::new(tokens);
+        let root = parser.parse_or_expr()?;
+        if let Some(trailing) = parser.peek() {
+            return Err(QueryError::UnexpectedToken {
+                found: trailing.kind.describe().to_owned(),
+                offset: trailing.offset,
+            });
+        }
+
+        Ok(Self { root })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QueryExpr {
+    Term(CompiledTerm),
+    Not(Box<QueryExpr>),
+    And(Vec<QueryExpr>),
+    Or(Vec<QueryExpr>),
+}
+
+/// Pre-lowercased, non-empty search term compiled for fast matching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompiledTerm {
+    needle_lower: String,
+    is_ascii: bool,
+}
+
+impl CompiledTerm {
+    fn new(raw: &str) -> Self {
+        let needle_lower = raw.to_lowercase();
+        debug_assert_ne!(needle_lower, "");
+        let is_ascii = needle_lower.is_ascii();
+        Self {
+            needle_lower,
+            is_ascii,
+        }
+    }
+
+    /// Returns `true` if `haystack` contains this term under `str::to_lowercase()` semantics.
+    #[must_use]
+    pub(crate) fn matches(&self, haystack: &Haystack<'_>) -> bool {
+        match (self.is_ascii, haystack) {
+            (true, Haystack::Ascii(h)) => {
+                let needle = self.needle_lower.as_bytes();
+                if needle.is_empty() {
+                    return true;
+                }
+                h.windows(needle.len())
+                    .any(|window| window.eq_ignore_ascii_case(needle))
+            }
+            (false, Haystack::Ascii(_)) => false,
+            (_, Haystack::Lowered(h)) => h.contains(&self.needle_lower),
+        }
+    }
+}
+
+/// Borrowed-or-lowercased target string avoiding allocations on ASCII haystacks
+/// and avoiding repeated lowercasing across terms on non-ASCII haystacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Haystack<'a> {
+    Ascii(&'a [u8]),
+    Lowered(String),
+}
+
+impl<'a> Haystack<'a> {
+    #[must_use]
+    pub(crate) fn new(raw: &'a str) -> Self {
+        if raw.is_ascii() {
+            Self::Ascii(raw.as_bytes())
+        } else {
+            Self::Lowered(raw.to_lowercase())
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    Term(String),
+    And,
+    Or,
+    Not,
+    LParen,
+    RParen,
+}
+
+impl Token {
+    const fn describe(&self) -> &'static str {
+        match self {
+            Self::Term(_) => "term",
+            Self::And => "AND",
+            Self::Or => "OR",
+            Self::Not => "NOT",
+            Self::LParen => "(",
+            Self::RParen => ")",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpannedToken {
+    kind: Token,
+    offset: usize,
+}
+
+fn lex(input: &str) -> Result<Vec<SpannedToken>, QueryError> {
+    let mut tokens = Vec::new();
+    let mut chars = input.char_indices().peekable();
+    let mut can_start_quote = true;
+
+    while let Some(&(offset, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            can_start_quote = true;
+            continue;
+        }
+        if ch.is_ascii_control() {
+            return Err(QueryError::InvalidCharacter { ch, offset });
+        }
+
+        match ch {
+            '(' => {
+                chars.next();
+                tokens.push(SpannedToken {
+                    kind: Token::LParen,
+                    offset,
+                });
+                can_start_quote = true;
+            }
+            ')' => {
+                chars.next();
+                tokens.push(SpannedToken {
+                    kind: Token::RParen,
+                    offset,
+                });
+                can_start_quote = false;
+            }
+            '"' => {
+                if !can_start_quote {
+                    return Err(QueryError::UnexpectedQuote { offset });
+                }
+                let phrase = lex_quoted(&mut chars, offset)?;
+                tokens.push(SpannedToken {
+                    kind: Token::Term(phrase),
+                    offset,
+                });
+                can_start_quote = false;
+            }
+            _ => {
+                let token = lex_unquoted(&mut chars)?;
+                tokens.push(SpannedToken {
+                    kind: token,
+                    offset,
+                });
+                can_start_quote = false;
+            }
+        }
+    }
+
+    Ok(tokens)
+}
+
+fn lex_quoted(
+    chars: &mut Peekable<std::str::CharIndices<'_>>,
+    open_offset: usize,
+) -> Result<String, QueryError> {
+    // Consume opening quote.
+    let _ = chars.next();
+    let mut buf = String::new();
+
+    loop {
+        let Some((offset, ch)) = chars.next() else {
+            return Err(QueryError::UnclosedQuote {
+                offset: open_offset,
+            });
+        };
+
+        match ch {
+            '"' => {
+                if buf.is_empty() {
+                    return Err(QueryError::EmptyQuotedTerm {
+                        offset: open_offset,
+                    });
+                }
+                if let Some(&(next_offset, next_ch)) = chars.peek()
+                    && !next_ch.is_whitespace()
+                    && next_ch != ')'
+                {
+                    if next_ch.is_ascii_control() {
+                        return Err(QueryError::InvalidCharacter {
+                            ch: next_ch,
+                            offset: next_offset,
+                        });
+                    }
+                    return Err(QueryError::UnexpectedQuote {
+                        offset: next_offset,
+                    });
+                }
+                return Ok(buf);
+            }
+            '\\' => match chars.next() {
+                None => {
+                    return Err(QueryError::InvalidEscape {
+                        escape: None,
+                        offset,
+                    });
+                }
+                Some((_, '"')) => buf.push('"'),
+                Some((_, '\\')) => buf.push('\\'),
+                Some((next_offset, next_ch)) if next_ch.is_ascii_control() => {
+                    return Err(QueryError::InvalidCharacter {
+                        ch: next_ch,
+                        offset: next_offset,
+                    });
+                }
+                Some((_, next_ch)) => {
+                    return Err(QueryError::InvalidEscape {
+                        escape: Some(next_ch),
+                        offset,
+                    });
+                }
+            },
+            c if c.is_ascii_control() => {
+                return Err(QueryError::InvalidCharacter { ch: c, offset });
+            }
+            c => buf.push(c),
+        }
+    }
+}
+
+fn lex_unquoted(chars: &mut Peekable<std::str::CharIndices<'_>>) -> Result<Token, QueryError> {
+    let mut word = String::new();
+
+    while let Some(&(offset, ch)) = chars.peek() {
+        if ch.is_whitespace() || ch == '(' || ch == ')' {
+            break;
+        }
+        if ch == '"' {
+            return Err(QueryError::UnexpectedQuote { offset });
+        }
+        if ch.is_ascii_control() {
+            return Err(QueryError::InvalidCharacter { ch, offset });
+        }
+        chars.next();
+        word.push(ch);
+    }
+
+    Ok(match word.as_str() {
+        "AND" => Token::And,
+        "OR" => Token::Or,
+        "NOT" => Token::Not,
+        _ => Token::Term(word),
+    })
+}
+
+struct Parser {
+    tokens: Peekable<IntoIter<SpannedToken>>,
+    depth: usize,
+    term_count: usize,
+}
+
+impl Parser {
+    fn new(tokens: Vec<SpannedToken>) -> Self {
+        Self {
+            tokens: tokens.into_iter().peekable(),
+            depth: 0,
+            term_count: 0,
+        }
+    }
+
+    fn peek(&mut self) -> Option<&SpannedToken> {
+        self.tokens.peek()
+    }
+
+    fn enter_depth(&mut self) -> Result<(), QueryError> {
+        self.depth += 1;
+        if self.depth > MAX_QUERY_DEPTH {
+            return Err(QueryError::NestingTooDeep {
+                max: MAX_QUERY_DEPTH,
+            });
+        }
+        Ok(())
+    }
+
+    fn exit_depth(&mut self) {
+        debug_assert!(self.depth > 0);
+        self.depth -= 1;
+    }
+
+    fn record_term(&mut self) -> Result<(), QueryError> {
+        self.term_count += 1;
+        if self.term_count > MAX_QUERY_TERMS {
+            return Err(QueryError::TooManyTerms {
+                max: MAX_QUERY_TERMS,
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_or_expr(&mut self) -> Result<QueryExpr, QueryError> {
+        let first = self.parse_and_expr()?;
+        if !matches!(self.peek().map(|t| &t.kind), Some(Token::Or)) {
+            return Ok(first);
+        }
+
+        let mut items = vec![first];
+        while matches!(self.peek().map(|t| &t.kind), Some(Token::Or)) {
+            let _ = self.tokens.next();
+            items.push(self.parse_and_expr()?);
+        }
+        Ok(QueryExpr::Or(items))
+    }
+
+    fn parse_and_expr(&mut self) -> Result<QueryExpr, QueryError> {
+        let first = self.parse_not_expr()?;
+        if !self.peek_continues_and() {
+            return Ok(first);
+        }
+
+        let mut items = vec![first];
+        loop {
+            match self.peek().map(|t| &t.kind) {
+                Some(Token::And) => {
+                    let _ = self.tokens.next();
+                    items.push(self.parse_not_expr()?);
+                }
+                Some(Token::Not | Token::Term(_) | Token::LParen) => {
+                    items.push(self.parse_not_expr()?);
+                }
+                _ => break,
+            }
+        }
+        Ok(QueryExpr::And(items))
+    }
+
+    fn peek_continues_and(&mut self) -> bool {
+        matches!(
+            self.peek().map(|t| &t.kind),
+            Some(Token::And | Token::Not | Token::Term(_) | Token::LParen)
+        )
+    }
+
+    fn parse_not_expr(&mut self) -> Result<QueryExpr, QueryError> {
+        if matches!(self.peek().map(|t| &t.kind), Some(Token::Not)) {
+            let _ = self.tokens.next();
+            self.enter_depth()?;
+            let inner = self.parse_not_expr()?;
+            self.exit_depth();
+            return Ok(QueryExpr::Not(Box::new(inner)));
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Result<QueryExpr, QueryError> {
+        let Some(token) = self.tokens.next() else {
+            return Err(QueryError::UnexpectedEof);
+        };
+
+        match token.kind {
+            Token::Term(raw) => {
+                self.record_term()?;
+                Ok(QueryExpr::Term(CompiledTerm::new(&raw)))
+            }
+            Token::LParen => {
+                self.enter_depth()?;
+                if matches!(self.peek().map(|t| &t.kind), Some(Token::RParen)) {
+                    return Err(QueryError::EmptyParens {
+                        offset: token.offset,
+                    });
+                }
+                let inner = self.parse_or_expr()?;
+                match self.tokens.next() {
+                    Some(SpannedToken {
+                        kind: Token::RParen,
+                        ..
+                    }) => {
+                        self.exit_depth();
+                        Ok(inner)
+                    }
+                    Some(other) => Err(QueryError::UnexpectedToken {
+                        found: other.kind.describe().to_owned(),
+                        offset: other.offset,
+                    }),
+                    None => Err(QueryError::UnexpectedEof),
+                }
+            }
+            other @ (Token::And | Token::Or | Token::RParen) => Err(QueryError::UnexpectedToken {
+                found: other.describe().to_owned(),
+                offset: token.offset,
+            }),
+            Token::Not => unreachable!("NOT is handled in parse_not_expr"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn term(s: &str) -> QueryExpr {
+        QueryExpr::Term(CompiledTerm::new(s))
+    }
+
+    #[test]
+    fn parse_happy_paths() {
+        assert_eq!(ParsedQuery::parse("ubuntu").unwrap().root, term("ubuntu"));
+
+        assert_eq!(
+            ParsedQuery::parse("ubuntu 24.04").unwrap().root,
+            QueryExpr::And(vec![term("ubuntu"), term("24.04")])
+        );
+
+        assert_eq!(
+            ParsedQuery::parse("a OR b AND c").unwrap().root,
+            QueryExpr::Or(vec![term("a"), QueryExpr::And(vec![term("b"), term("c")]),])
+        );
+
+        assert_eq!(
+            ParsedQuery::parse("NOT a AND b").unwrap().root,
+            QueryExpr::And(vec![QueryExpr::Not(Box::new(term("a"))), term("b"),])
+        );
+
+        assert_eq!(
+            ParsedQuery::parse("((a OR b) AND (c OR d))").unwrap().root,
+            QueryExpr::And(vec![
+                QueryExpr::Or(vec![term("a"), term("b")]),
+                QueryExpr::Or(vec![term("c"), term("d")]),
+            ])
+        );
+
+        assert_eq!(
+            ParsedQuery::parse("NOT NOT a").unwrap().root,
+            QueryExpr::Not(Box::new(QueryExpr::Not(Box::new(term("a")))))
+        );
+
+        // Adjacent parens without whitespace.
+        assert_eq!(
+            ParsedQuery::parse("(a)(b)").unwrap().root,
+            QueryExpr::And(vec![term("a"), term("b")])
+        );
+        assert_eq!(
+            ParsedQuery::parse("NOT(a)").unwrap().root,
+            QueryExpr::Not(Box::new(term("a")))
+        );
+        assert_eq!(
+            ParsedQuery::parse("foo(bar)").unwrap().root,
+            QueryExpr::And(vec![term("foo"), term("bar")])
+        );
+        assert_eq!(
+            ParsedQuery::parse("(\"a\")(\"b\")").unwrap().root,
+            QueryExpr::And(vec![term("a"), term("b")])
+        );
+
+        // Quoted phrases & escapes.
+        assert_eq!(
+            ParsedQuery::parse("\"foo bar\"").unwrap().root,
+            term("foo bar")
+        );
+        assert_eq!(ParsedQuery::parse("\" 4k \"").unwrap().root, term(" 4k "));
+        assert_eq!(ParsedQuery::parse("\"   \"").unwrap().root, term("   "));
+        assert_eq!(
+            ParsedQuery::parse("\"a \\\"quoted\\\" \\\\ slash\"")
+                .unwrap()
+                .root,
+            term("a \"quoted\" \\ slash")
+        );
+
+        // Quoted operators and parentheses are literals.
+        assert_eq!(
+            ParsedQuery::parse("\"AND\" \"OR\" \"NOT\" \"(a)\"")
+                .unwrap()
+                .root,
+            QueryExpr::And(vec![term("AND"), term("OR"), term("NOT"), term("(a)")])
+        );
+
+        // Lowercase keywords are literals.
+        assert_eq!(
+            ParsedQuery::parse("dungeons and dragons or not")
+                .unwrap()
+                .root,
+            QueryExpr::And(vec![
+                term("dungeons"),
+                term("and"),
+                term("dragons"),
+                term("or"),
+                term("not"),
+            ])
+        );
+
+        // CJK + ideographic space U+3000.
+        assert_eq!(
+            ParsedQuery::parse("\u{3000}東京\u{3000}AND\u{3000}映画\u{3000}")
+                .unwrap()
+                .root,
+            QueryExpr::And(vec![term("東京"), term("映画")])
+        );
+    }
+
+    #[test]
+    fn parse_length_and_empty_boundaries() {
+        assert_eq!(ParsedQuery::parse(""), Err(QueryError::EmptyQuery));
+        assert_eq!(
+            ParsedQuery::parse("   \t\r\n\u{3000} "),
+            Err(QueryError::EmptyQuery)
+        );
+
+        // O(1) pre-lex cap: 5000 spaces must return QueryTooLong, not EmptyQuery.
+        assert_eq!(
+            ParsedQuery::parse(&" ".repeat(5_000)),
+            Err(QueryError::QueryTooLong {
+                len: 5_000,
+                max: MAX_QUERY_BYTES,
+            })
+        );
+
+        // Exact ASCII boundary: 4096 ok, 4097 err.
+        let exact_ascii = "a".repeat(MAX_QUERY_BYTES);
+        assert!(ParsedQuery::parse(&exact_ascii).is_ok());
+        let over_ascii = "a".repeat(MAX_QUERY_BYTES + 1);
+        assert_eq!(
+            ParsedQuery::parse(&over_ascii),
+            Err(QueryError::QueryTooLong {
+                len: MAX_QUERY_BYTES + 1,
+                max: MAX_QUERY_BYTES,
+            })
+        );
+
+        // Multi-byte UTF-8 boundary: 'あ' is 3 bytes (1365 * 3 = 4095).
+        let exact_utf8 = format!("{}a", "あ".repeat(1_365));
+        assert_eq!(exact_utf8.len(), MAX_QUERY_BYTES);
+        assert!(ParsedQuery::parse(&exact_utf8).is_ok());
+
+        let over_utf8 = format!("{}ab", "あ".repeat(1_365));
+        assert_eq!(over_utf8.len(), MAX_QUERY_BYTES + 1);
+        assert_eq!(
+            ParsedQuery::parse(&over_utf8),
+            Err(QueryError::QueryTooLong {
+                len: MAX_QUERY_BYTES + 1,
+                max: MAX_QUERY_BYTES,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_depth_and_term_boundaries() {
+        // 32 nested parens ok, 33 err.
+        let parens_32 = format!("{}a{}", "(".repeat(32), ")".repeat(32));
+        assert!(ParsedQuery::parse(&parens_32).is_ok());
+        let parens_33 = format!("{}a{}", "(".repeat(33), ")".repeat(33));
+        assert_eq!(
+            ParsedQuery::parse(&parens_33),
+            Err(QueryError::NestingTooDeep {
+                max: MAX_QUERY_DEPTH,
+            })
+        );
+
+        // 32 chained NOTs ok, 33 err.
+        let not_32 = format!("{}a", "NOT ".repeat(32));
+        assert!(ParsedQuery::parse(&not_32).is_ok());
+        let not_33 = format!("{}a", "NOT ".repeat(33));
+        assert_eq!(
+            ParsedQuery::parse(&not_33),
+            Err(QueryError::NestingTooDeep {
+                max: MAX_QUERY_DEPTH,
+            })
+        );
+
+        // Mixed NOT (NOT (...)) depth 32 ok vs 33 err.
+        let mixed_32 = format!("{}a{}", "NOT (".repeat(16), ")".repeat(16));
+        assert!(ParsedQuery::parse(&mixed_32).is_ok());
+        let mixed_33 = format!("{}NOT a{}", "NOT (".repeat(16), ")".repeat(16));
+        assert_eq!(
+            ParsedQuery::parse(&mixed_33),
+            Err(QueryError::NestingTooDeep {
+                max: MAX_QUERY_DEPTH,
+            })
+        );
+
+        // 64 sibling (a) groups stay at max depth 1 and 64 terms -> ok.
+        let sibling_64 = vec!["(a)"; 64].join(" ");
+        assert!(ParsedQuery::parse(&sibling_64).is_ok());
+        let sibling_65 = vec!["(a)"; 65].join(" ");
+        assert_eq!(
+            ParsedQuery::parse(&sibling_65),
+            Err(QueryError::TooManyTerms {
+                max: MAX_QUERY_TERMS,
+            })
+        );
+
+        // Flat 64 terms ok, 65 err.
+        let terms_64 = vec!["t"; 64].join(" ");
+        assert!(ParsedQuery::parse(&terms_64).is_ok());
+        let terms_65 = vec!["t"; 65].join(" ");
+        assert_eq!(
+            ParsedQuery::parse(&terms_65),
+            Err(QueryError::TooManyTerms {
+                max: MAX_QUERY_TERMS,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_quotes_escapes_and_control_chars() {
+        for bad_quote in [
+            r#"foo"bar""#,
+            r#""foo"bar"#,
+            r#""foo""bar""#,
+            r#"NOT"foo""#,
+            r#"("a")"b""#,
+            r#""foo"(bar)"#,
+        ] {
+            assert!(
+                matches!(
+                    ParsedQuery::parse(bad_quote),
+                    Err(QueryError::UnexpectedQuote { .. })
+                ),
+                "expected UnexpectedQuote for {bad_quote}"
+            );
+        }
+
+        assert!(matches!(
+            ParsedQuery::parse(r#""unclosed"#),
+            Err(QueryError::UnclosedQuote { .. })
+        ));
+        assert!(matches!(
+            ParsedQuery::parse(r#""""#),
+            Err(QueryError::EmptyQuotedTerm { .. })
+        ));
+        assert!(matches!(
+            ParsedQuery::parse(r#""bad\xescape""#),
+            Err(QueryError::InvalidEscape {
+                escape: Some('x'),
+                ..
+            })
+        ));
+        assert!(matches!(
+            ParsedQuery::parse(r#""trailing\"#),
+            Err(QueryError::InvalidEscape { escape: None, .. })
+        ));
+
+        // Control chars outside quotes (non-whitespace).
+        for bad_ctrl in ["foo\0bar", "foo\x07bar", "foo\x1fbar", "foo\x7fbar"] {
+            assert!(
+                matches!(
+                    ParsedQuery::parse(bad_ctrl),
+                    Err(QueryError::InvalidCharacter { .. })
+                ),
+                "expected InvalidCharacter for {bad_ctrl:?}"
+            );
+        }
+
+        // Any ASCII control char inside quotes (including \n, \r, \t, \0, \x7f).
+        for bad_quoted_ctrl in [
+            "\"foo\nbar\"",
+            "\"foo\rbar\"",
+            "\"foo\tbar\"",
+            "\"foo\0bar\"",
+            "\"foo\x1fbar\"",
+            "\"foo\x7fbar\"",
+        ] {
+            assert!(
+                matches!(
+                    ParsedQuery::parse(bad_quoted_ctrl),
+                    Err(QueryError::InvalidCharacter { .. })
+                ),
+                "expected InvalidCharacter for {bad_quoted_ctrl:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_syntax_errors() {
+        assert!(matches!(
+            ParsedQuery::parse("()"),
+            Err(QueryError::EmptyParens { .. })
+        ));
+        assert!(matches!(
+            ParsedQuery::parse("(a"),
+            Err(QueryError::UnexpectedEof)
+        ));
+        assert!(matches!(
+            ParsedQuery::parse("a)"),
+            Err(QueryError::UnexpectedToken { .. })
+        ));
+        assert!(matches!(
+            ParsedQuery::parse("AND a"),
+            Err(QueryError::UnexpectedToken { .. })
+        ));
+        assert!(matches!(
+            ParsedQuery::parse("OR a"),
+            Err(QueryError::UnexpectedToken { .. })
+        ));
+        assert!(matches!(
+            ParsedQuery::parse("a OR"),
+            Err(QueryError::UnexpectedEof)
+        ));
+        assert!(matches!(
+            ParsedQuery::parse("a AND"),
+            Err(QueryError::UnexpectedEof)
+        ));
+        assert!(matches!(
+            ParsedQuery::parse("a AND OR b"),
+            Err(QueryError::UnexpectedToken { .. })
+        ));
+        assert!(matches!(
+            ParsedQuery::parse("NOT"),
+            Err(QueryError::UnexpectedEof)
+        ));
+        assert!(matches!(
+            ParsedQuery::parse("NOT )"),
+            Err(QueryError::UnexpectedToken { .. })
+        ));
+    }
+
+    #[test]
+    fn matcher_unicode_edge_cases() {
+        let cases = [
+            ("\u{212A}", "Kelvin"),    // U+212A Kelvin sign -> 'k'
+            ("k", "\u{212A}elvin"),    // ASCII 'k' matches U+212A in non-ASCII haystack
+            ("\u{1E9E}", "straße"),    // U+1E9E ẞ -> 'ß'
+            ("ß", "STRASSE"),          // 'ß' does not fold to 'ss' under to_lowercase()
+            ("\u{0130}", "İstanbul"),  // Turkish İ -> "i\u{307}"
+            ("\u{0130}", "istanbul"),  // "i\u{307}" does not match plain ASCII "i"
+            ("映画", "2026 東京映画"), // CJK
+            ("4K", "Ubuntu.24.04.4k"), // ASCII fast path
+        ];
+
+        for (needle, haystack) in cases {
+            let term = CompiledTerm::new(needle);
+            let compiled_haystack = Haystack::new(haystack);
+            let expected = haystack.to_lowercase().contains(&needle.to_lowercase());
+            assert_eq!(
+                term.matches(&compiled_haystack),
+                expected,
+                "mismatch for needle={needle:?} haystack={haystack:?}"
+            );
+        }
+    }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn gen_range(&mut self, upper: usize) -> usize {
+            usize::try_from(self.next_u64() % (upper as u64)).expect("fits in usize")
+        }
+    }
+
+    #[test]
+    fn matcher_seeded_unicode_differential_parity() {
+        const ALPHABET: &[&str] = &[
+            "a", "A", "b", "Z", "k", "K", " ", "-", ".", "0", "9",
+            "\u{212A}", // Kelvin sign K
+            "\u{1E9E}", // Capital sharp S ẞ
+            "ß", "\u{0130}", // Turkish İ
+            "i", "I", "\u{0307}", // Combining dot above
+            "é", "É", "東", "京", "語",
+        ];
+
+        let mut rng = SplitMix64(0x5EED_CAFE_1234_5678);
+        let mut ascii_hits = 0usize;
+        let mut unicode_hits = 0usize;
+
+        for _ in 0..2_000 {
+            let needle_len = 1 + rng.gen_range(5);
+            let haystack_len = rng.gen_range(24);
+            let mut needle = String::new();
+            for _ in 0..needle_len {
+                needle.push_str(ALPHABET[rng.gen_range(ALPHABET.len())]);
+            }
+            let mut haystack = String::new();
+            for _ in 0..haystack_len {
+                haystack.push_str(ALPHABET[rng.gen_range(ALPHABET.len())]);
+            }
+
+            let compiled = CompiledTerm::new(&needle);
+            let compiled_haystack = Haystack::new(&haystack);
+            let actual = compiled.matches(&compiled_haystack);
+            let expected = haystack.to_lowercase().contains(&needle.to_lowercase());
+            assert_eq!(
+                actual, expected,
+                "parity failure for needle={needle:?} haystack={haystack:?}"
+            );
+
+            if actual {
+                if haystack.is_ascii() {
+                    ascii_hits += 1;
+                } else {
+                    unicode_hits += 1;
+                }
+            }
+        }
+
+        assert!(ascii_hits > 0 || unicode_hits > 0);
+        assert!(unicode_hits > 0);
+    }
+}
