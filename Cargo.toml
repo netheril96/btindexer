@@ -17,6 +17,7 @@ pedantic = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
 crc32c = "0.6"
+futures-util = "0.3"
 librqbit-dualstack-sockets = "0.7"
 librqbit-utp = "0.7"
 prost = "0.14"

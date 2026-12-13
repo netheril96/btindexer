@@ -89,8 +89,10 @@ version = "0.1.0"
 dependencies = [
  "bt-config",
  "bt-protocol",
+ "futures-util",
  "librqbit-dualstack-sockets",
  "librqbit-utp",
+ "rand",
  "sha1",
  "sha2",
  "socket2",

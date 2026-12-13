@@ -11,8 +11,10 @@ workspace = true
 [dependencies]
 bt-config = { path = "../bt-config" }
 bt-protocol = { path = "../bt-protocol" }
+futures-util.workspace = true
 librqbit-dualstack-sockets.workspace = true
 librqbit-utp.workspace = true
+rand.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
