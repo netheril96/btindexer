@@ -151,7 +151,7 @@ impl TransformOptions {
 }
 
 /// Deterministic reason a source row was skipped during transformation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkipReason {
     /// `info_hash` was not exactly 20 bytes.

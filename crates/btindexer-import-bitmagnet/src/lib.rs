@@ -3,6 +3,7 @@
 
 pub mod cli;
 pub mod error;
+pub mod importer;
 pub mod pg_config;
 pub mod transform;
 
@@ -12,6 +13,10 @@ pub use cli::{
     ReportFormat, RequestedStrategy, StrategyArg, ValidatedCli,
 };
 pub use error::ImportError;
+pub use importer::{
+    BitmagnetSource, DryRunSink, ImportCursor, ImportReport, ImportRunError, ImportRunOptions,
+    ImportSink, LiveImportSink, SourceBatch, report_exit_code, run_import, write_report,
+};
 pub use pg_config::{
     PgConnConfig, PgConnTarget, PgSslMode, SecretString, redact_dsn, resolve_pg_config,
 };

@@ -47,15 +47,28 @@ pub enum ImportError {
     /// General filesystem or stream I/O error (maps to exit `1`).
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
+
+    /// Blocking storage task panicked or was cancelled (maps to exit `1`).
+    #[error("blocking storage task failed: {0}")]
+    TaskJoin(#[from] tokio::task::JoinError),
+
+    /// Failed to serialize JSON report output (maps to exit `1`).
+    #[error("failed to serialize JSON report: {0}")]
+    SerializeJson(#[from] serde_json::Error),
+
+    /// Downstream stdout consumer closed the pipe early (maps to exit `0`, or `130` if interrupted).
+    #[error("broken pipe")]
+    BrokenPipe,
 }
 
 impl ImportError {
     /// Returns the numeric process exit code for this error:
-    /// `2` for CLI/config/`sslmode`/client-cert/DSN/port usage errors,
-    /// and `1` for runtime/store/I/O errors.
+    /// `0` for stdout [`Self::BrokenPipe`], `2` for CLI/config/`sslmode`/client-cert/DSN/port
+    /// usage errors, and `1` for runtime/store/I/O errors (including non-stdout `Io(BrokenPipe)`).
     #[must_use]
     pub const fn exit_code_u8(&self) -> u8 {
         match self {
+            Self::BrokenPipe => 0,
             Self::Usage(_)
             | Self::Config(_)
             | Self::InvalidResumeHash(_)
@@ -63,7 +76,7 @@ impl ImportError {
             | Self::UnsupportedSslMode(_)
             | Self::UnsupportedClientCert(_)
             | Self::InvalidDsn(_) => 2,
-            Self::Store(_) | Self::Io(_) => 1,
+            Self::Store(_) | Self::Io(_) | Self::TaskJoin(_) | Self::SerializeJson(_) => 1,
         }
     }
 
@@ -103,10 +116,18 @@ mod tests {
         let runtime_errors = [
             ImportError::Store(StoreError::InvalidRecord("bad")),
             ImportError::Io(io::Error::other("disk error")),
+            ImportError::SerializeJson(serde_json::from_str::<u32>("bad").unwrap_err()),
         ];
         for err in runtime_errors {
             assert_eq!(err.exit_code_u8(), 1, "expected exit code 1 for {err}");
             assert_eq!(err.exit_code(), ExitCode::from(1));
         }
+
+        assert_eq!(ImportError::BrokenPipe.exit_code_u8(), 0);
+        assert_eq!(
+            ImportError::Io(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"))
+                .exit_code_u8(),
+            1
+        );
     }
 }

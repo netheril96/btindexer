@@ -316,7 +316,11 @@ dependencies = [
  "bt-store",
  "clap",
  "serde",
+ "serde_json",
+ "tempfile",
  "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
