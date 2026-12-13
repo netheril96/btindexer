@@ -1,0 +1,18 @@
+[package]
+name = "bt-crawler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bt-config = { path = "../bt-config" }
+bt-protocol = { path = "../bt-protocol" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

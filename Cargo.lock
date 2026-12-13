@@ -84,6 +84,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bt-crawler"
+version = "0.1.0"
+dependencies = [
+ "bt-config",
+ "bt-protocol",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "bt-dht"
 version = "0.1.0"
 dependencies = [
