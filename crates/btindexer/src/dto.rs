@@ -1,0 +1,691 @@
+//! Self-contained JSON-serializable DTOs and pure human-readable text formatters.
+
+use std::fmt::Write as _;
+
+use serde::Serialize;
+
+/// Individual file entry inside a torrent payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FileDto {
+    /// Relative path inside the torrent (components joined by `/`).
+    pub path: String,
+    /// File byte length.
+    pub size: u64,
+}
+
+/// Swarm discovery and passive DHT activity metrics for a torrent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SwarmStatsDto {
+    /// Unix timestamp (seconds) of the most recent observation.
+    pub last_seen_at: u64,
+    /// Number of unique peers observed at initial discovery.
+    pub discovery_peers: u32,
+    /// Cumulative passive DHT hit count.
+    pub passive_hits_total: u64,
+    /// Time-decayed recent activity score in milli-hits (`1` passive hit = `1000`).
+    pub recent_activity_milli: u32,
+}
+
+/// JSON/NDJSON representation of an indexed torrent record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TorrentDto {
+    /// Permanent SQLite row identifier.
+    pub id: u64,
+    /// Lowercase 40-hex `BitTorrent` v1 info-hash, if present.
+    pub v1_hash: Option<String>,
+    /// Lowercase 64-hex `BitTorrent` v2 info-hash, if present.
+    pub v2_hash: Option<String>,
+    /// BEP 9 / BEP 52 magnet URI.
+    pub magnet: String,
+    /// Torrent display name.
+    pub name: String,
+    /// Total torrent payload size in bytes.
+    pub total_size: u64,
+    /// Total number of files in the torrent.
+    pub file_count: u64,
+    /// Optional discovery/import source tag.
+    pub source: Option<String>,
+    /// Whether BEP 27 `private = 1` was set.
+    pub private: bool,
+    /// Whether the stored file list was truncated to top-N largest files.
+    pub files_truncated: bool,
+    /// Whether the file list is unknown (e.g. `no_info` import).
+    pub files_unknown: bool,
+    /// Unix timestamp (seconds) when the torrent was discovered.
+    pub discovered_at: u64,
+    /// Optional file listing (omitted from JSON when `None`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<FileDto>>,
+    /// Optional swarm statistics (omitted from JSON when `None`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stats: Option<SwarmStatsDto>,
+}
+
+/// Structured JSON error payload returned by all HTTP error handlers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApiErrorDto {
+    /// Sanitized human-readable error message.
+    pub error: String,
+    /// Stable machine-readable error code.
+    pub code: &'static str,
+}
+
+/// Operating mode of the `btindexer` HTTP server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerMode {
+    /// Full crawler + storage + HTTP API daemon.
+    Daemon,
+    /// Read-only search/stats/health mode against `metadata.db`.
+    SearchOnly,
+}
+
+/// Permanent SQLite and derived Fjall storage metrics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoreStatsDto {
+    /// Highest persisted torrent ID (`0` when empty).
+    pub max_id: u64,
+    /// Total rows in `metadata.db`.
+    pub torrent_count: u64,
+    /// Main SQLite database file size on disk in bytes.
+    pub db_size_bytes: u64,
+    /// Derived Fjall `last_indexed_id` watermark, if available.
+    pub last_indexed_id: Option<u64>,
+    /// Whether `<derived_dir>.lock` is held by another live process.
+    pub derived_locked: bool,
+    /// Number of dirty swarm-stats entries pending in memory (daemon mode only).
+    pub dirty_stats_entries: Option<usize>,
+    /// Cumulative swarm-stats updates dropped due to buffer capacity (daemon mode only).
+    pub dropped_stats_updates: Option<u64>,
+    /// Number of entries held in the triage cache (daemon mode only).
+    pub triage_cache_len: Option<usize>,
+    /// Number of hashes currently tracked as in-flight (daemon mode only).
+    pub in_flight_count: Option<usize>,
+}
+
+/// Point-in-time snapshot of DHT transport and KRPC metrics (mirrors `bt_dht::DhtMetricsSnapshot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct DhtStatsDto {
+    /// Total UDP packets successfully transmitted.
+    pub packets_sent: u64,
+    /// Total UDP datagrams received from the transport.
+    pub packets_received: u64,
+    /// Inbound packets silently dropped due to malformed bencode/KRPC encoding.
+    pub malformed_dropped: u64,
+    /// Inbound queries silently dropped due to global or per-IP rate limiting.
+    pub rate_limited_dropped: u64,
+    /// Valid passive `announce_peer` events emitted to the downstream consumer.
+    pub passive_announces_emitted: u64,
+    /// Valid passive `announce_peer` events dropped because the consumer channel was full/closed.
+    pub passive_announces_dropped: u64,
+    /// Outbound KRPC queries that expired without a matching response.
+    pub outbound_timeouts: u64,
+    /// Number of BEP 42 origin `NodeId` rekey operations performed on external-IP consensus.
+    pub bep42_rekeys: u64,
+}
+
+/// Point-in-time snapshot of metadata fetcher metrics (mirrors `bt_metainfo::MetainfoMetricsSnapshot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct MetainfoStatsDto {
+    /// Total TCP dial attempts initiated.
+    pub tcp_attempts: u64,
+    /// Total uTP dial attempts initiated.
+    pub utp_attempts: u64,
+    /// Total metadata fetches succeeded over TCP.
+    pub tcp_success: u64,
+    /// Total metadata fetches succeeded over uTP.
+    pub utp_success: u64,
+    /// Total candidate peer attempts skipped due to per-IP rate limiting.
+    pub rate_limited: u64,
+    /// Total transport connect or session exchange timeouts observed.
+    pub timeouts: u64,
+    /// Total `ut_metadata` `Reject` responses observed.
+    pub peer_rejects: u64,
+    /// Total cryptographic hash verification mismatches observed.
+    pub hash_mismatches: u64,
+    /// Total hash-verified structurally invalid metainfo rejections observed.
+    pub invalid_metainfo: u64,
+}
+
+/// Point-in-time snapshot of crawler pipeline metrics (mirrors `bt_crawler::CrawlerMetricsSnapshot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct CrawlerStatsDto {
+    /// Total bootstrap resolution runs initiated.
+    pub bootstrap_runs: u64,
+    /// Total bootstrap resolution runs that returned an error.
+    pub bootstrap_errors: u64,
+    /// Total discovered node addresses dropped due to bounded queue saturation.
+    pub discovered_nodes_dropped: u64,
+    /// Total sampled info-hashes received from BEP 51 responses.
+    pub samples_received: u64,
+    /// Total passive `announce_peer` info-hashes received from DHT nodes.
+    pub passive_announces_received: u64,
+    /// Total hashes claimed for fetching (`TriageDecision::Fetch`).
+    pub triaged_new: u64,
+    /// Total hashes skipped as already known (`TriageDecision::SkipKnown`).
+    pub triaged_known: u64,
+    /// Total hashes skipped due to in-flight, banned, or cooldown state.
+    pub triaged_skipped: u64,
+    /// Total `triage_batch` store errors.
+    pub triage_errors: u64,
+    /// Total single-hop `get_peers` responses yielding at least one peer address.
+    pub get_peers_ok: u64,
+    /// Total single-hop `get_peers` responses yielding zero peers.
+    pub get_peers_empty: u64,
+    /// Total metadata fetches succeeding with verified metainfo.
+    pub metadata_fetched: u64,
+    /// Total metadata fetches failing due to invalid metainfo, no usable peers, or peer errors.
+    pub metadata_failed: u64,
+    /// Total metadata fetches skipped due to per-IP rate limiting.
+    pub metadata_rate_limited: u64,
+    /// Total fetched torrents rejected by policy filter due to `private = 1`.
+    pub filter_rejected_private: u64,
+    /// Total fetched torrents rejected by policy filter due to short trimmed name.
+    pub filter_rejected_name_short: u64,
+    /// Total fetched torrents rejected by policy filter due to small total size.
+    pub filter_rejected_size_small: u64,
+    /// Total fetched torrents failing `NewTorrentRecord` domain validation.
+    pub invalid_record_errors: u64,
+    /// Total newly persisted torrents committed to permanent storage.
+    pub torrents_persisted: u64,
+    /// Total `persist_batch` store errors.
+    pub persist_errors: u64,
+    /// Total `record_fetch_failed_batch` store errors.
+    pub failed_batch_errors: u64,
+    /// Total `record_banned_batch` store errors.
+    pub banned_batch_errors: u64,
+    /// Total dirty swarm-stats entries flushed to derived storage.
+    pub stats_flushed: u64,
+    /// Total `flush_stats` store errors.
+    pub stats_flush_errors: u64,
+    /// Total `wal_checkpoint_passive` store errors.
+    pub wal_checkpoint_errors: u64,
+}
+
+/// Combined store, DHT, metainfo, and crawler statistics response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StatsDto {
+    /// Active server or inspection mode.
+    pub mode: ServerMode,
+    /// Permanent SQLite and derived Fjall store metrics.
+    pub store: StoreStatsDto,
+    /// Live DHT metrics (daemon mode only; omitted when `None`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dht: Option<DhtStatsDto>,
+    /// Live metadata fetcher metrics (daemon mode only; omitted when `None`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metainfo: Option<MetainfoStatsDto>,
+    /// Live crawler pipeline metrics (daemon mode only; omitted when `None`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crawler: Option<CrawlerStatsDto>,
+}
+
+/// Response body returned by `GET /healthz`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HealthDto {
+    /// Readiness status string (e.g. `"ok"`).
+    pub status: &'static str,
+}
+
+/// Formats a [`TorrentDto`] into a deterministic human-readable text block.
+#[must_use]
+pub fn format_torrent_text(torrent: &TorrentDto) -> String {
+    let mut out = String::with_capacity(256);
+    let _ = writeln!(out, "Name: {}", torrent.name);
+    let _ = writeln!(out, "ID: {}", torrent.id);
+    if let Some(v1) = &torrent.v1_hash {
+        let _ = writeln!(out, "V1 Hash: {v1}");
+    }
+    if let Some(v2) = &torrent.v2_hash {
+        let _ = writeln!(out, "V2 Hash: {v2}");
+    }
+    let _ = writeln!(out, "Size: {} bytes", torrent.total_size);
+    let _ = writeln!(out, "Files Count: {}", torrent.file_count);
+    let _ = writeln!(out, "Discovered At: {}", torrent.discovered_at);
+    if let Some(source) = &torrent.source {
+        let _ = writeln!(out, "Source: {source}");
+    }
+    if torrent.private || torrent.files_truncated || torrent.files_unknown {
+        let _ = writeln!(
+            out,
+            "Flags: private={} files_truncated={} files_unknown={}",
+            torrent.private, torrent.files_truncated, torrent.files_unknown
+        );
+    }
+    let _ = writeln!(out, "Magnet: {}", torrent.magnet);
+
+    if let Some(stats) = &torrent.stats {
+        let _ = writeln!(
+            out,
+            "Stats: last_seen_at={} discovery_peers={} passive_hits_total={} recent_activity_milli={}",
+            stats.last_seen_at,
+            stats.discovery_peers,
+            stats.passive_hits_total,
+            stats.recent_activity_milli
+        );
+    }
+
+    if let Some(files) = &torrent.files {
+        let _ = writeln!(out, "Files ({}):", files.len());
+        for file in files {
+            let _ = writeln!(out, "  {} ({} bytes)", file.path, file.size);
+        }
+        if torrent.files_truncated {
+            let _ = writeln!(
+                out,
+                "  ... (truncated; total file count: {})",
+                torrent.file_count
+            );
+        }
+    }
+
+    out
+}
+
+fn write_opt_metric<T: std::fmt::Display>(out: &mut String, label: &str, value: Option<T>) {
+    if let Some(val) = value {
+        let _ = writeln!(out, "  {label}: {val}");
+    }
+}
+
+fn write_store_stats(out: &mut String, store: &StoreStatsDto) {
+    let _ = writeln!(out, "Store:");
+    let _ = writeln!(out, "  max_id: {}", store.max_id);
+    let _ = writeln!(out, "  torrent_count: {}", store.torrent_count);
+    let _ = writeln!(out, "  db_size_bytes: {}", store.db_size_bytes);
+    match store.last_indexed_id {
+        Some(id) => {
+            let _ = writeln!(out, "  last_indexed_id: {id}");
+        }
+        None => {
+            let _ = writeln!(out, "  last_indexed_id: unavailable");
+        }
+    }
+    let _ = writeln!(out, "  derived_locked: {}", store.derived_locked);
+    write_opt_metric(out, "dirty_stats_entries", store.dirty_stats_entries);
+    write_opt_metric(out, "dropped_stats_updates", store.dropped_stats_updates);
+    write_opt_metric(out, "triage_cache_len", store.triage_cache_len);
+    write_opt_metric(out, "in_flight_count", store.in_flight_count);
+}
+
+fn write_dht_stats(out: &mut String, dht: DhtStatsDto) {
+    let _ = writeln!(out, "DHT:");
+    let _ = writeln!(out, "  packets_sent: {}", dht.packets_sent);
+    let _ = writeln!(out, "  packets_received: {}", dht.packets_received);
+    let _ = writeln!(out, "  malformed_dropped: {}", dht.malformed_dropped);
+    let _ = writeln!(out, "  rate_limited_dropped: {}", dht.rate_limited_dropped);
+    let _ = writeln!(
+        out,
+        "  passive_announces_emitted: {}",
+        dht.passive_announces_emitted
+    );
+    let _ = writeln!(
+        out,
+        "  passive_announces_dropped: {}",
+        dht.passive_announces_dropped
+    );
+    let _ = writeln!(out, "  outbound_timeouts: {}", dht.outbound_timeouts);
+    let _ = writeln!(out, "  bep42_rekeys: {}", dht.bep42_rekeys);
+}
+
+fn write_metainfo_stats(out: &mut String, metainfo: MetainfoStatsDto) {
+    let _ = writeln!(out, "Metainfo:");
+    let _ = writeln!(out, "  tcp_attempts: {}", metainfo.tcp_attempts);
+    let _ = writeln!(out, "  utp_attempts: {}", metainfo.utp_attempts);
+    let _ = writeln!(out, "  tcp_success: {}", metainfo.tcp_success);
+    let _ = writeln!(out, "  utp_success: {}", metainfo.utp_success);
+    let _ = writeln!(out, "  rate_limited: {}", metainfo.rate_limited);
+    let _ = writeln!(out, "  timeouts: {}", metainfo.timeouts);
+    let _ = writeln!(out, "  peer_rejects: {}", metainfo.peer_rejects);
+    let _ = writeln!(out, "  hash_mismatches: {}", metainfo.hash_mismatches);
+    let _ = writeln!(out, "  invalid_metainfo: {}", metainfo.invalid_metainfo);
+}
+
+fn write_crawler_stats(out: &mut String, crawler: CrawlerStatsDto) {
+    let _ = writeln!(out, "Crawler:");
+    let _ = writeln!(out, "  bootstrap_runs: {}", crawler.bootstrap_runs);
+    let _ = writeln!(out, "  bootstrap_errors: {}", crawler.bootstrap_errors);
+    let _ = writeln!(
+        out,
+        "  discovered_nodes_dropped: {}",
+        crawler.discovered_nodes_dropped
+    );
+    let _ = writeln!(out, "  samples_received: {}", crawler.samples_received);
+    let _ = writeln!(
+        out,
+        "  passive_announces_received: {}",
+        crawler.passive_announces_received
+    );
+    let _ = writeln!(out, "  triaged_new: {}", crawler.triaged_new);
+    let _ = writeln!(out, "  triaged_known: {}", crawler.triaged_known);
+    let _ = writeln!(out, "  triaged_skipped: {}", crawler.triaged_skipped);
+    let _ = writeln!(out, "  triage_errors: {}", crawler.triage_errors);
+    let _ = writeln!(out, "  get_peers_ok: {}", crawler.get_peers_ok);
+    let _ = writeln!(out, "  get_peers_empty: {}", crawler.get_peers_empty);
+    let _ = writeln!(out, "  metadata_fetched: {}", crawler.metadata_fetched);
+    let _ = writeln!(out, "  metadata_failed: {}", crawler.metadata_failed);
+    let _ = writeln!(
+        out,
+        "  metadata_rate_limited: {}",
+        crawler.metadata_rate_limited
+    );
+    let _ = writeln!(
+        out,
+        "  filter_rejected_private: {}",
+        crawler.filter_rejected_private
+    );
+    let _ = writeln!(
+        out,
+        "  filter_rejected_name_short: {}",
+        crawler.filter_rejected_name_short
+    );
+    let _ = writeln!(
+        out,
+        "  filter_rejected_size_small: {}",
+        crawler.filter_rejected_size_small
+    );
+    let _ = writeln!(
+        out,
+        "  invalid_record_errors: {}",
+        crawler.invalid_record_errors
+    );
+    let _ = writeln!(out, "  torrents_persisted: {}", crawler.torrents_persisted);
+    let _ = writeln!(out, "  persist_errors: {}", crawler.persist_errors);
+    let _ = writeln!(
+        out,
+        "  failed_batch_errors: {}",
+        crawler.failed_batch_errors
+    );
+    let _ = writeln!(
+        out,
+        "  banned_batch_errors: {}",
+        crawler.banned_batch_errors
+    );
+    let _ = writeln!(out, "  stats_flushed: {}", crawler.stats_flushed);
+    let _ = writeln!(out, "  stats_flush_errors: {}", crawler.stats_flush_errors);
+    let _ = writeln!(
+        out,
+        "  wal_checkpoint_errors: {}",
+        crawler.wal_checkpoint_errors
+    );
+}
+
+/// Formats a [`StatsDto`] into a deterministic human-readable text report.
+#[must_use]
+pub fn format_stats_text(stats: &StatsDto) -> String {
+    let mut out = String::with_capacity(512);
+    let mode_label = match stats.mode {
+        ServerMode::Daemon => "daemon",
+        ServerMode::SearchOnly => "search_only",
+    };
+    let _ = writeln!(out, "Mode: {mode_label}");
+    write_store_stats(&mut out, &stats.store);
+
+    if let Some(dht) = stats.dht {
+        write_dht_stats(&mut out, dht);
+    }
+    if let Some(metainfo) = stats.metainfo {
+        write_metainfo_stats(&mut out, metainfo);
+    }
+    if let Some(crawler) = stats.crawler {
+        write_crawler_stats(&mut out, crawler);
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use bt_protocol::infohash::{InfoHash, InfoHashV1, InfoHashV2};
+
+    use super::*;
+
+    fn sample_hybrid_torrent(include_files: bool, include_stats: bool) -> TorrentDto {
+        let v1 = "0123456789abcdef0123456789abcdef01234567"
+            .parse::<InfoHashV1>()
+            .expect("valid v1");
+        let v2 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+            .parse::<InfoHashV2>()
+            .expect("valid v2");
+        let info_hash = InfoHash::Hybrid { v1, v2 };
+        let name = "Ubuntu 24.04 LTS".to_owned();
+
+        TorrentDto {
+            id: 42,
+            v1_hash: Some(v1.to_string()),
+            v2_hash: Some(v2.to_string()),
+            magnet: info_hash.to_magnet_uri(Some(&name)),
+            name,
+            total_size: 4_800_000_000,
+            file_count: 2,
+            source: Some("dht".to_owned()),
+            private: false,
+            files_truncated: false,
+            files_unknown: false,
+            discovered_at: 1_700_000_000,
+            files: include_files.then(|| {
+                vec![
+                    FileDto {
+                        path: "ubuntu-24.04.iso".to_owned(),
+                        size: 4_799_999_000,
+                    },
+                    FileDto {
+                        path: "SHA256SUMS".to_owned(),
+                        size: 1_000,
+                    },
+                ]
+            }),
+            stats: include_stats.then_some(SwarmStatsDto {
+                last_seen_at: 1_700_001_000,
+                discovery_peers: 12,
+                passive_hits_total: 88,
+                recent_activity_milli: 4_500,
+            }),
+        }
+    }
+
+    #[test]
+    fn torrent_dto_omits_optional_files_and_stats_when_none() {
+        let dto = sample_hybrid_torrent(false, false);
+        let value = serde_json::to_value(&dto).expect("serialize torrent");
+        let obj = value.as_object().expect("json object");
+
+        assert!(!obj.contains_key("files"));
+        assert!(!obj.contains_key("stats"));
+        assert_eq!(obj["id"], 42);
+        assert_eq!(obj["v1_hash"], "0123456789abcdef0123456789abcdef01234567");
+        assert_eq!(
+            obj["v2_hash"],
+            "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        );
+        let magnet = obj["magnet"].as_str().expect("magnet string");
+        assert!(magnet.contains("xt=urn:btih:0123456789abcdef0123456789abcdef01234567"));
+        assert!(magnet.contains(
+            "xt=urn:btmh:1220abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        ));
+        assert!(magnet.contains("dn=Ubuntu%2024.04%20LTS"));
+    }
+
+    #[test]
+    fn torrent_dto_includes_files_and_stats_when_some() {
+        let dto = sample_hybrid_torrent(true, true);
+        let value = serde_json::to_value(&dto).expect("serialize torrent");
+        let obj = value.as_object().expect("json object");
+
+        assert_eq!(obj["files"].as_array().expect("files array").len(), 2);
+        assert_eq!(obj["files"][0]["path"], "ubuntu-24.04.iso");
+        assert_eq!(obj["stats"]["discovery_peers"], 12);
+        assert_eq!(obj["stats"]["passive_hits_total"], 88);
+    }
+
+    #[test]
+    fn stats_dto_serializes_mode_snake_case_and_omits_absent_sections() {
+        let search_only = StatsDto {
+            mode: ServerMode::SearchOnly,
+            store: StoreStatsDto {
+                max_id: 100,
+                torrent_count: 95,
+                db_size_bytes: 65_536,
+                last_indexed_id: None,
+                derived_locked: true,
+                dirty_stats_entries: None,
+                dropped_stats_updates: None,
+                triage_cache_len: None,
+                in_flight_count: None,
+            },
+            dht: None,
+            metainfo: None,
+            crawler: None,
+        };
+        let value = serde_json::to_value(&search_only).expect("serialize stats");
+        let obj = value.as_object().expect("json object");
+        assert_eq!(obj["mode"], "search_only");
+        assert_eq!(obj["store"]["derived_locked"], true);
+        assert!(obj["store"]["last_indexed_id"].is_null());
+        assert!(!obj.contains_key("dht"));
+        assert!(!obj.contains_key("metainfo"));
+        assert!(!obj.contains_key("crawler"));
+
+        let daemon = StatsDto {
+            mode: ServerMode::Daemon,
+            store: StoreStatsDto {
+                max_id: 100,
+                torrent_count: 95,
+                db_size_bytes: 65_536,
+                last_indexed_id: Some(100),
+                derived_locked: false,
+                dirty_stats_entries: Some(3),
+                dropped_stats_updates: Some(1),
+                triage_cache_len: Some(50),
+                in_flight_count: Some(4),
+            },
+            dht: Some(DhtStatsDto {
+                packets_sent: 10,
+                ..DhtStatsDto::default()
+            }),
+            metainfo: Some(MetainfoStatsDto {
+                tcp_success: 7,
+                ..MetainfoStatsDto::default()
+            }),
+            crawler: Some(CrawlerStatsDto {
+                torrents_persisted: 95,
+                ..CrawlerStatsDto::default()
+            }),
+        };
+        let daemon_value = serde_json::to_value(&daemon).expect("serialize daemon stats");
+        assert_eq!(daemon_value["mode"], "daemon");
+        assert_eq!(daemon_value["dht"]["packets_sent"], 10);
+        assert_eq!(daemon_value["metainfo"]["tcp_success"], 7);
+        assert_eq!(daemon_value["crawler"]["torrents_persisted"], 95);
+    }
+
+    #[test]
+    fn api_error_and_health_dtos_serialize_expected_fields() {
+        let err = ApiErrorDto {
+            error: "invalid hash".to_owned(),
+            code: "invalid_infohash",
+        };
+        let err_val = serde_json::to_value(&err).expect("serialize error");
+        assert_eq!(
+            err_val,
+            serde_json::json!({
+                "error": "invalid hash",
+                "code": "invalid_infohash"
+            })
+        );
+
+        let health = HealthDto { status: "ok" };
+        let health_val = serde_json::to_value(&health).expect("serialize health");
+        assert_eq!(health_val, serde_json::json!({ "status": "ok" }));
+    }
+
+    #[test]
+    fn format_torrent_text_renders_core_fields_stats_and_files() {
+        let mut dto = sample_hybrid_torrent(true, true);
+        dto.files_truncated = true;
+        dto.file_count = 50;
+
+        let text = format_torrent_text(&dto);
+        assert!(text.contains("Name: Ubuntu 24.04 LTS"));
+        assert!(text.contains("ID: 42"));
+        assert!(text.contains("V1 Hash: 0123456789abcdef0123456789abcdef01234567"));
+        assert!(
+            text.contains(
+                "V2 Hash: abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+            )
+        );
+        assert!(text.contains("Size: 4800000000 bytes"));
+        assert!(text.contains("Files Count: 50"));
+        assert!(text.contains("Source: dht"));
+        assert!(text.contains("Flags: private=false files_truncated=true files_unknown=false"));
+        assert!(text.contains("Magnet: magnet:?xt=urn:btih:"));
+        assert!(text.contains("Stats: last_seen_at=1700001000 discovery_peers=12 passive_hits_total=88 recent_activity_milli=4500"));
+        assert!(text.contains("ubuntu-24.04.iso (4799999000 bytes)"));
+        assert!(text.contains("truncated; total file count: 50"));
+    }
+
+    #[test]
+    fn format_torrent_text_omits_optional_sections_when_absent() {
+        let mut dto = sample_hybrid_torrent(false, false);
+        dto.source = None;
+
+        let text = format_torrent_text(&dto);
+        assert!(text.contains("Name: Ubuntu 24.04 LTS"));
+        assert!(text.contains("ID: 42"));
+        assert!(text.contains("Magnet: magnet:?xt=urn:btih:"));
+        assert!(!text.contains("Source:"));
+        assert!(!text.contains("Flags:"));
+        assert!(!text.contains("Stats:"));
+        assert!(!text.contains("Files ("));
+    }
+
+    #[test]
+    fn format_stats_text_renders_search_only_and_daemon_sections() {
+        let search_only = StatsDto {
+            mode: ServerMode::SearchOnly,
+            store: StoreStatsDto {
+                max_id: 10,
+                torrent_count: 10,
+                db_size_bytes: 4096,
+                last_indexed_id: None,
+                derived_locked: false,
+                dirty_stats_entries: None,
+                dropped_stats_updates: None,
+                triage_cache_len: None,
+                in_flight_count: None,
+            },
+            dht: None,
+            metainfo: None,
+            crawler: None,
+        };
+        let search_only_text = format_stats_text(&search_only);
+        assert!(search_only_text.contains("Mode: search_only"));
+        assert!(search_only_text.contains("last_indexed_id: unavailable"));
+        assert!(!search_only_text.contains("DHT:"));
+
+        let daemon = StatsDto {
+            mode: ServerMode::Daemon,
+            store: StoreStatsDto {
+                max_id: 10,
+                torrent_count: 10,
+                db_size_bytes: 4096,
+                last_indexed_id: Some(10),
+                derived_locked: true,
+                dirty_stats_entries: Some(2),
+                dropped_stats_updates: Some(0),
+                triage_cache_len: Some(20),
+                in_flight_count: Some(1),
+            },
+            dht: Some(DhtStatsDto::default()),
+            metainfo: Some(MetainfoStatsDto::default()),
+            crawler: Some(CrawlerStatsDto::default()),
+        };
+        let daemon_text = format_stats_text(&daemon);
+        assert!(daemon_text.contains("Mode: daemon"));
+        assert!(daemon_text.contains("last_indexed_id: 10"));
+        assert!(daemon_text.contains("dirty_stats_entries: 2"));
+        assert!(daemon_text.contains("DHT:"));
+        assert!(daemon_text.contains("Metainfo:"));
+        assert!(daemon_text.contains("Crawler:"));
+    }
+}
