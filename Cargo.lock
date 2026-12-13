@@ -134,8 +134,13 @@ dependencies = [
 name = "bt-search"
 version = "0.1.0"
 dependencies = [
+ "bt-config",
  "bt-protocol",
+ "bt-store",
+ "tempfile",
  "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

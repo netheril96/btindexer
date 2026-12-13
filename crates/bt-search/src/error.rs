@@ -1,4 +1,6 @@
-//! Error types for `bt-search` query parsing and validation.
+//! Error types for `bt-search` query parsing and search execution.
+
+use bt_store::{StoreError, TorrentId};
 
 /// Structured error returned when parsing a boolean substring search query fails.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -88,4 +90,38 @@ pub enum QueryError {
         /// Byte offset of the opening `(`.
         offset: usize,
     },
+}
+
+/// Structured error returned while starting or streaming a search over stored torrents.
+#[derive(Debug, thiserror::Error)]
+pub enum SearchError {
+    /// Concurrent search limit (`max_concurrent_searches`) was reached.
+    #[error("too many concurrent searches")]
+    TooManyConcurrentSearches,
+
+    /// Configured `max_concurrent_searches` exceeds `tokio::sync::Semaphore::MAX_PERMITS`.
+    #[error("invalid max_concurrent_searches {requested} (maximum supported: {max})")]
+    InvalidConcurrency {
+        /// Requested maximum concurrent searches.
+        requested: usize,
+        /// Maximum supported permits on this target.
+        max: usize,
+    },
+
+    /// Underlying chunk source returned non-increasing [`TorrentId`] values.
+    #[error("non-monotonic scan order: previous id {previous}, current id {current}")]
+    NonMonotonicScan {
+        /// Previous row's [`TorrentId`].
+        previous: TorrentId,
+        /// Current row's [`TorrentId`] (`current <= previous`).
+        current: TorrentId,
+    },
+
+    /// Blocking worker task panicked or failed to join.
+    #[error("search worker task failed to join")]
+    TaskJoin,
+
+    /// Underlying metadata or stats storage returned an error.
+    #[error("store error during search: {0}")]
+    Store(#[from] StoreError),
 }
