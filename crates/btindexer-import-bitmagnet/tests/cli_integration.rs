@@ -1,0 +1,153 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::Command;
+
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_btindexer-import-bitmagnet");
+
+fn temp_dir_with_spaces(prefix: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .expect("create tempdir with spaces")
+}
+
+fn write_config(dir: &Path, data_dir: &Path) -> std::path::PathBuf {
+    let cfg_path = dir.join("importer config.textproto");
+    let data_dir_str = data_dir.to_string_lossy();
+    let text = format!("storage {{\n  data_dir: {data_dir_str:?}\n}}\n");
+    fs::write(&cfg_path, text).expect("write config");
+    cfg_path
+}
+
+#[test]
+fn bin_contradictory_flags_exit_2() {
+    let cases: &[&[&str]] = &[
+        &[
+            "--resume-from-page",
+            "10",
+            "--resume-from-hash",
+            "0123456789abcdef0123456789abcdef01234567",
+        ],
+        &["--strategy", "keyset", "--resume-from-page", "5"],
+        &[
+            "--strategy",
+            "ctid",
+            "--resume-from-hash",
+            "0123456789abcdef0123456789abcdef01234567",
+        ],
+        &["--dsn", "postgres://localhost/bitmagnet", "--pg-host", "db"],
+        &["--pg-port", "0"],
+        &[
+            "--dsn",
+            "postgres://alice:secret_xyz@127.0.0.1:badport/bitmagnet",
+        ],
+    ];
+
+    for args in cases {
+        let out = Command::new(BIN).args(*args).output().expect("run bin");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}, stderr: {stderr}"
+        );
+        assert!(
+            !stderr.contains("secret_xyz"),
+            "CLI stderr must never leak DSN secret: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn bin_invalid_and_missing_config_in_path_with_spaces_exit_2_without_creating_store() {
+    let dir = temp_dir_with_spaces("btindexer import cfg spaces ");
+    let data_dir = dir.path().join("store dir");
+    fs::create_dir_all(&data_dir).expect("mkdir");
+
+    let bad_cfg = dir.path().join("bad config.textproto");
+    fs::write(&bad_cfg, "unknown_field: 123\n").expect("write bad config");
+
+    let out_bad = Command::new(BIN)
+        .arg("--config")
+        .arg(&bad_cfg)
+        .output()
+        .expect("run bin");
+    assert_eq!(out_bad.status.code(), Some(2));
+    assert!(!data_dir.join("metadata.db").exists());
+    assert!(!data_dir.join("derived").exists());
+
+    let missing_cfg = dir.path().join("missing config.textproto");
+    let out_missing = Command::new(BIN)
+        .arg("--config")
+        .arg(&missing_cfg)
+        .output()
+        .expect("run bin");
+    assert_eq!(out_missing.status.code(), Some(2));
+}
+
+#[test]
+fn bin_unreachable_postgres_exits_1_without_creating_store_files() {
+    let dir = temp_dir_with_spaces("btindexer import pg fail ");
+    let data_dir = dir.path().join("store data");
+    fs::create_dir_all(&data_dir).expect("mkdir");
+    let cfg_path = write_config(dir.path(), &data_dir);
+
+    // Bind an ephemeral port and immediately drop it so connection refuses quickly.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().expect("local addr").port();
+    drop(listener);
+
+    let out = Command::new(BIN)
+        .arg("--config")
+        .arg(&cfg_path)
+        .args([
+            "--pg-host",
+            "127.0.0.1",
+            "--pg-port",
+            &port.to_string(),
+            "--pg-ssl-mode",
+            "disable",
+        ])
+        .output()
+        .expect("run bin");
+
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected exit 1 on unreachable PG, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !data_dir.join("metadata.db").exists(),
+        "metadata.db must not be created when PostgreSQL pre-check fails"
+    );
+    assert!(
+        !data_dir.join("derived").exists(),
+        "derived/ must not be created when PostgreSQL pre-check fails"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must remain empty on startup failure"
+    );
+}
+
+#[test]
+fn bin_help_and_version_exit_0() {
+    let help = Command::new(BIN).arg("--help").output().expect("help");
+    assert_eq!(help.status.code(), Some(0));
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("--strategy"));
+    assert!(help_text.contains("--resume-from-page"));
+    assert!(help_text.contains("--resume-from-hash"));
+
+    let ver = Command::new(BIN)
+        .arg("--version")
+        .output()
+        .expect("version");
+    assert_eq!(ver.status.code(), Some(0));
+}

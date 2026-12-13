@@ -59,6 +59,38 @@ pub enum ImportError {
     /// Downstream stdout consumer closed the pipe early (maps to exit `0`, or `130` if interrupted).
     #[error("broken pipe")]
     BrokenPipe,
+
+    /// Underlying PostgreSQL client/query error (maps to exit `1`).
+    #[error("PostgreSQL error: {0}")]
+    Postgres(#[from] tokio_postgres::Error),
+
+    /// TLS configuration, root certificate loading, or handshake error (maps to exit `1`).
+    #[error("PostgreSQL TLS error: {0}")]
+    Tls(String),
+
+    /// `ctid` scan strategy or `--resume-from-page` was requested against PostgreSQL < 14 (maps to exit `1`).
+    #[error(
+        "ctid scan strategy requires PostgreSQL >= 14 (found server_version_num={version_num}); omit --resume-from-page or pass --strategy keyset"
+    )]
+    CtidRequiresPg14 {
+        /// Numeric PostgreSQL server version from `SHOW server_version_num`.
+        version_num: u32,
+    },
+
+    /// Required bitmagnet table was not found in PostgreSQL `search_path` (maps to exit `1`).
+    #[error("required bitmagnet table `{table}` was not found in PostgreSQL search_path")]
+    MissingBitmagnetTable {
+        /// Name of the missing table.
+        table: &'static str,
+    },
+
+    /// Encountered an unrecognized `torrents.files_status` enum label in PostgreSQL (maps to exit `1`).
+    #[error("unknown bitmagnet files_status enum label `{0}`")]
+    UnknownFilesStatus(String),
+
+    /// PostgreSQL returned an unexpected or unparseable server metadata response (maps to exit `1`).
+    #[error("invalid PostgreSQL server response: {0}")]
+    InvalidServerResponse(String),
 }
 
 impl ImportError {
@@ -76,7 +108,16 @@ impl ImportError {
             | Self::UnsupportedSslMode(_)
             | Self::UnsupportedClientCert(_)
             | Self::InvalidDsn(_) => 2,
-            Self::Store(_) | Self::Io(_) | Self::TaskJoin(_) | Self::SerializeJson(_) => 1,
+            Self::Store(_)
+            | Self::Io(_)
+            | Self::TaskJoin(_)
+            | Self::SerializeJson(_)
+            | Self::Postgres(_)
+            | Self::Tls(_)
+            | Self::CtidRequiresPg14 { .. }
+            | Self::MissingBitmagnetTable { .. }
+            | Self::UnknownFilesStatus(_)
+            | Self::InvalidServerResponse(_) => 1,
         }
     }
 
@@ -117,6 +158,13 @@ mod tests {
             ImportError::Store(StoreError::InvalidRecord("bad")),
             ImportError::Io(io::Error::other("disk error")),
             ImportError::SerializeJson(serde_json::from_str::<u32>("bad").unwrap_err()),
+            ImportError::Tls("bad cert".to_owned()),
+            ImportError::CtidRequiresPg14 {
+                version_num: 139_999,
+            },
+            ImportError::MissingBitmagnetTable { table: "torrents" },
+            ImportError::UnknownFilesStatus("bogus".to_owned()),
+            ImportError::InvalidServerResponse("bad server_version_num".to_owned()),
         ];
         for err in runtime_errors {
             assert_eq!(err.exit_code_u8(), 1, "expected exit code 1 for {err}");

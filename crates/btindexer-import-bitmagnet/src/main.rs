@@ -1,0 +1,225 @@
+#![forbid(unsafe_code)]
+//! CLI entrypoint for `btindexer-import-bitmagnet`.
+
+use std::io::{self, Write as _};
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use bt_config::{LoadOutcome, LogLevel, LoggingConfigResolved, StorageConfigResolved};
+use bt_store::TorrentStore;
+use btindexer_import_bitmagnet::{
+    Cli, DryRunSink, ImportError, ImportRunOptions, ImportSink, LiveImportSink, PgConnConfig,
+    PgConnTarget, PostgresBitmagnetSource, TransformOptions, redact_dsn, report_exit_code,
+    resolve_pg_config, run_import, write_report,
+};
+use clap::Parser as _;
+use tokio::sync::watch;
+use tracing::Level;
+
+const fn to_tracing_level(level: LogLevel) -> Level {
+    match level {
+        LogLevel::Error => Level::ERROR,
+        LogLevel::Warn => Level::WARN,
+        LogLevel::Info => Level::INFO,
+        LogLevel::Debug => Level::DEBUG,
+        LogLevel::Trace => Level::TRACE,
+    }
+}
+
+fn init_logging(cfg: LoggingConfigResolved) {
+    let builder = tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_max_level(to_tracing_level(cfg.level));
+
+    if cfg.json_format {
+        let _ = builder.json().try_init();
+    } else {
+        let _ = builder.try_init();
+    }
+}
+
+fn load_config(config_path: Option<&Path>) -> Result<LoadOutcome, ImportError> {
+    match config_path {
+        Some(path) => bt_config::load_from_file(path).map_err(ImportError::from),
+        None => bt_config::load_from_str("").map_err(ImportError::from),
+    }
+}
+
+struct ShutdownSignal {
+    #[cfg(unix)]
+    sigint: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sigterm: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignal {
+    fn register() -> Result<Self, ImportError> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let sigint = signal(SignalKind::interrupt())?;
+            let sigterm = signal(SignalKind::terminate())?;
+            Ok(Self { sigint, sigterm })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    async fn wait_next(&mut self) -> &'static str {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.sigint.recv() => "SIGINT",
+                _ = self.sigterm.recv() => "SIGTERM",
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            "SIGINT"
+        }
+    }
+}
+
+fn log_pg_target(pg_cfg: &PgConnConfig) {
+    match pg_cfg.target() {
+        PgConnTarget::Dsn(dsn) => {
+            tracing::info!(
+                dsn = %redact_dsn(dsn.expose_secret()),
+                ssl_mode = pg_cfg.ssl_mode().as_str(),
+                "connecting to PostgreSQL bitmagnet source"
+            );
+        }
+        PgConnTarget::Params {
+            host,
+            port,
+            dbname,
+            user,
+            ..
+        } => {
+            tracing::info!(
+                host = %host,
+                port = port.get(),
+                dbname = %dbname,
+                user = %user,
+                ssl_mode = pg_cfg.ssl_mode().as_str(),
+                "connecting to PostgreSQL bitmagnet source"
+            );
+        }
+    }
+}
+
+async fn open_sink(
+    dry_run: bool,
+    storage_cfg: StorageConfigResolved,
+) -> Result<Box<dyn ImportSink>, ImportError> {
+    if dry_run {
+        return Ok(Box::new(DryRunSink));
+    }
+    let (store, open_report) =
+        tokio::task::spawn_blocking(move || TorrentStore::open(&storage_cfg)).await??;
+    tracing::info!(
+        replayed_rows = open_report.replayed_rows,
+        sqlite_max_id = open_report.sqlite_max_id,
+        derived_last_indexed_id = open_report.derived_last_indexed_id,
+        "opened target TorrentStore"
+    );
+    Ok(Box::new(LiveImportSink::new(Arc::new(store))))
+}
+
+async fn run_inner() -> Result<ExitCode, ImportError> {
+    let validated = Cli::parse().validate()?;
+    let load_outcome = load_config(validated.cli().config.as_deref())?;
+    let cfg = load_outcome.config;
+
+    init_logging(cfg.logging);
+    for warning in &load_outcome.host.warnings {
+        tracing::warn!(warning = %warning, "host probe warning while loading config");
+    }
+
+    let pg_cfg = resolve_pg_config(validated.cli(), &|key| std::env::var(key).ok())?;
+    log_pg_target(&pg_cfg);
+
+    let (mut source, plan, server_version_num) =
+        PostgresBitmagnetSource::connect(&pg_cfg, &validated).await?;
+    tracing::info!(server_version_num, plan = ?plan, "resolved PostgreSQL import plan");
+
+    let cli_ref = validated.cli();
+    let mut sink = open_sink(cli_ref.dry_run, cfg.storage.clone()).await?;
+    let mut signals = ShutdownSignal::register()?;
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let signal_task = tokio::spawn(async move {
+        let sig = signals.wait_next().await;
+        tracing::warn!(
+            signal = sig,
+            "shutdown signal received; stopping import cleanly"
+        );
+        let _ = shutdown_tx.send(true);
+        loop {
+            let next_sig = signals.wait_next().await;
+            tracing::warn!(
+                signal = next_sig,
+                "received additional signal during import finalization"
+            );
+        }
+    });
+
+    let run_opts = ImportRunOptions {
+        batch_size: cli_ref
+            .batch_size
+            .unwrap_or(cfg.storage.sqlite.persist_batch_size),
+        limit: cli_ref.limit,
+        dry_run: cli_ref.dry_run,
+        transform: TransformOptions::from_filter_config(
+            &cfg.crawler.filter,
+            cli_ref.include_no_info,
+            cli_ref.no_filter,
+        ),
+    };
+
+    let run_res = run_import(&mut source, sink.as_mut(), run_opts, &mut shutdown_rx).await;
+    signal_task.abort();
+
+    match run_res {
+        Ok(report) => {
+            if report.interrupted
+                && let Some(cursor) = report.resume_cursor
+            {
+                let _ = writeln!(io::stderr(), "interrupted; resume with: {cursor}");
+            }
+            let write_res = write_report(&report, cli_ref.format, &mut io::stdout());
+            if let Err(ref err) = write_res
+                && !matches!(err, ImportError::BrokenPipe)
+            {
+                let _ = writeln!(io::stderr(), "error: {err}");
+            }
+            Ok(report_exit_code(&report, write_res))
+        }
+        Err(run_err) => {
+            let _ = writeln!(io::stderr(), "error: {}", run_err.error);
+            if let Some(cursor) = run_err.partial_report.resume_cursor {
+                let _ = writeln!(io::stderr(), "safe resume cursor: {cursor}");
+            }
+            Ok(run_err.error.exit_code())
+        }
+    }
+}
+
+async fn run() -> ExitCode {
+    match run_inner().await {
+        Ok(code) => code,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "error: {err}");
+            err.exit_code()
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    run().await
+}

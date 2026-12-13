@@ -259,13 +259,14 @@ fn redact_uri_dsn(dsn: &str, after_scheme: usize) -> String {
 }
 
 #[derive(Debug)]
-struct KvToken {
-    key: String,
-    value_span: (usize, usize),
-    unescaped_value: String,
+pub(crate) struct KvToken {
+    pub(crate) key: String,
+    pub(crate) key_start: usize,
+    pub(crate) value_span: (usize, usize),
+    pub(crate) unescaped_value: String,
 }
 
-fn scan_kv_tokens(dsn: &str) -> Vec<KvToken> {
+pub(crate) fn scan_kv_tokens(dsn: &str) -> Vec<KvToken> {
     let bytes = dsn.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -321,15 +322,23 @@ fn scan_kv_tokens(dsn: &str) -> Vec<KvToken> {
             }
         } else {
             while i < len && !bytes[i].is_ascii_whitespace() {
-                let ch = dsn[i..].chars().next().unwrap_or('\0');
-                unescaped.push(ch);
-                i += ch.len_utf8();
+                if bytes[i] == b'\\' && i + 1 < len {
+                    let next_start = i + 1;
+                    let ch = dsn[next_start..].chars().next().unwrap_or('\\');
+                    unescaped.push(ch);
+                    i = next_start + ch.len_utf8();
+                } else {
+                    let ch = dsn[i..].chars().next().unwrap_or('\0');
+                    unescaped.push(ch);
+                    i += ch.len_utf8();
+                }
             }
         }
         let val_end = i;
 
         tokens.push(KvToken {
             key,
+            key_start,
             value_span: (val_start, val_end),
             unescaped_value: unescaped,
         });
@@ -355,6 +364,38 @@ fn redact_kv_dsn(dsn: &str) -> String {
     out
 }
 
+pub(crate) fn is_uri_dsn_pub(dsn: &str) -> Option<usize> {
+    is_uri_dsn(dsn)
+}
+
+pub(crate) fn percent_decode_uri_value(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn inspect_dsn_params(dsn: &str) -> Result<DsnSslParams, ImportError> {
     let mut params = DsnSslParams::default();
 
@@ -371,10 +412,10 @@ fn inspect_dsn_params(dsn: &str) -> Result<DsnSslParams, ImportError> {
                     continue;
                 }
                 let (key, val) = match item.split_once('=') {
-                    Some((k, v)) => (k, v),
-                    None => (item, ""),
+                    Some((k, v)) => (k, percent_decode_uri_value(v)),
+                    None => (item, String::new()),
                 };
-                apply_dsn_ssl_param(key, val, &mut params)?;
+                apply_dsn_ssl_param(key, &val, &mut params)?;
             }
         }
     } else {
@@ -785,5 +826,32 @@ mod tests {
         let kv_debug = format!("{kv_cfg:?}");
         assert!(!kv_debug.contains("ecret"));
         assert!(kv_debug.contains("[REDACTED]"));
+
+        // Percent-decoded URI query value and unquoted backslash-escaped space in kv DSN.
+        let uri_pct = resolve_pg_config(
+            &parse_cli(&[
+                "--dsn",
+                "postgres://user@localhost/bitmagnet?sslrootcert=%2Fetc%2Fssl%2Fmy%20ca.pem",
+            ]),
+            &env_from(&[]),
+        )
+        .expect("uri percent-decoded sslrootcert");
+        assert_eq!(
+            uri_pct.ssl_root_cert(),
+            Some(Path::new("/etc/ssl/my ca.pem"))
+        );
+
+        let kv_escaped =
+            r"host=localhost sslrootcert=/etc/ssl/my\ ca.pem password=my\ secret user=postgres";
+        let kv_esc_cfg = resolve_pg_config(&parse_cli(&["--dsn", kv_escaped]), &env_from(&[]))
+            .expect("kv escaped spaces");
+        assert_eq!(
+            kv_esc_cfg.ssl_root_cert(),
+            Some(Path::new("/etc/ssl/my ca.pem"))
+        );
+        assert_eq!(
+            redact_dsn(kv_escaped),
+            r"host=localhost sslrootcert=/etc/ssl/my\ ca.pem password=[REDACTED] user=postgres"
+        );
     }
 }

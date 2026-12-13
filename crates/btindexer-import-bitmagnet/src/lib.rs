@@ -5,6 +5,7 @@ pub mod cli;
 pub mod error;
 pub mod importer;
 pub mod pg_config;
+pub mod source;
 pub mod transform;
 
 pub use cli::{
@@ -19,6 +20,10 @@ pub use importer::{
 };
 pub use pg_config::{
     PgConnConfig, PgConnTarget, PgSslMode, SecretString, redact_dsn, resolve_pg_config,
+};
+pub use source::{
+    CtidPageRange, MIN_CTID_PG_VERSION_NUM, PostgresBitmagnetSource, build_rustls_config,
+    plan_ctid_ranges, resolve_execution_plan, rewrite_dsn_sslmode_for_tokio_postgres,
 };
 pub use transform::{
     BitmagnetFilesStatus, MIN_VALID_PUBLISHED_AT, RawBitmagnetBundle, RawBitmagnetFile,
