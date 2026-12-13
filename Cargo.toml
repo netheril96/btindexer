@@ -44,4 +44,5 @@ tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt", "rt-mu
 tokio-util = "0.7"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "json"] }
 zstd = "0.13"

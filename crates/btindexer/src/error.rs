@@ -5,7 +5,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use bt_config::ConfigError;
+use bt_crawler::CrawlerError;
+use bt_dht::DhtError;
+use bt_metainfo::TransportError;
 use bt_protocol::id::HexParseError;
+use bt_search::SearchError;
 use bt_store::StoreError;
 
 /// Error returned when parsing a CLI or HTTP info-hash argument fails.
@@ -60,6 +64,34 @@ pub enum AppError {
     /// General I/O error (maps to exit `1`, or `0` if `BrokenPipe`).
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
+
+    /// Storage error (maps to exit `1`).
+    #[error(transparent)]
+    Store(#[from] StoreError),
+
+    /// Search execution error (maps to exit `1`).
+    #[error(transparent)]
+    Search(#[from] SearchError),
+
+    /// DHT service error (maps to exit `1`).
+    #[error(transparent)]
+    Dht(#[from] DhtError),
+
+    /// Metadata fetcher transport error (maps to exit `1`).
+    #[error(transparent)]
+    Transport(#[from] TransportError),
+
+    /// Crawler pipeline startup/validation error (maps to exit `1`).
+    #[error(transparent)]
+    Crawler(#[from] CrawlerError),
+
+    /// HTTP/UDS API server error (maps to exit `1`).
+    #[error(transparent)]
+    Api(#[from] ApiError),
+
+    /// One or more durability operations failed during graceful daemon shutdown (maps to exit `1`).
+    #[error("shutdown durability failed: {0}")]
+    ShutdownDurability(String),
 }
 
 impl AppError {
@@ -75,7 +107,14 @@ impl AppError {
             Self::NotFound(_)
             | Self::SerializeJson(_)
             | Self::SerializeTextproto(_)
-            | Self::Io(_) => 1,
+            | Self::Io(_)
+            | Self::Store(_)
+            | Self::Search(_)
+            | Self::Dht(_)
+            | Self::Transport(_)
+            | Self::Crawler(_)
+            | Self::Api(_)
+            | Self::ShutdownDurability(_) => 1,
         }
     }
 

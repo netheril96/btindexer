@@ -1,0 +1,446 @@
+#![forbid(unsafe_code)]
+
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::num::NonZeroU64;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use bt_protocol::infohash::{InfoHash, InfoHashV1, InfoHashV2};
+use bt_protocol::metainfo::TorrentFile;
+use bt_store::{NewTorrentRecord, StoredFilesLayout, TorrentStore};
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_btindexer");
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn id(&self) -> u32 {
+        self.0.as_ref().expect("child active").id()
+    }
+
+    fn wait_status(&mut self) -> std::process::ExitStatus {
+        self.0.take().expect("child active").wait().expect("wait")
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn temp_dir_with_spaces(prefix: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .expect("create tempdir")
+}
+
+fn write_config(
+    dir: &Path,
+    data_dir: &Path,
+    listen_addr: Option<SocketAddr>,
+    listen_unix: Option<&Path>,
+    disable_api: bool,
+) -> PathBuf {
+    let cfg_path = dir.join("btindexer config.textproto");
+    let mut api_lines = format!("  disable_api: {disable_api}\n");
+    if let Some(addr) = listen_addr {
+        let _ = writeln!(api_lines, "  listen_addr: \"{addr}\"");
+    }
+    if let Some(unix) = listen_unix {
+        let _ = writeln!(api_lines, "  listen_unix: \"{}\"", unix.display());
+    }
+    let text = format!(
+        "storage {{\n  data_dir: \"{}\"\n}}\napi {{\n{api_lines}}}\n",
+        data_dir.display()
+    );
+    fs::write(&cfg_path, text).expect("write config");
+    cfg_path
+}
+
+fn sample_v1() -> InfoHashV1 {
+    "0123456789abcdef0123456789abcdef01234567"
+        .parse()
+        .expect("v1")
+}
+
+fn sample_v2() -> InfoHashV2 {
+    "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        .parse()
+        .expect("v2")
+}
+
+fn missing_v1() -> InfoHashV1 {
+    "ffffffffffffffffffffffffffffffffffffffff"
+        .parse()
+        .expect("missing v1")
+}
+
+fn populate_store(cfg_path: &Path) -> TorrentStore {
+    let outcome = bt_config::load_from_file(cfg_path).expect("load config");
+    let (store, _) = TorrentStore::open(&outcome.config.storage).expect("open store");
+
+    let ubuntu = NewTorrentRecord::new(
+        InfoHash::V1(sample_v1()),
+        "Ubuntu 24.04 LTS".to_owned(),
+        4_500_000_000,
+        StoredFilesLayout::MultiFile {
+            total_files: NonZeroU64::new(2).expect("non-zero"),
+            top_files: vec![
+                TorrentFile {
+                    path: "ubuntu-24.04.iso".to_owned(),
+                    size: 4_499_999_000,
+                },
+                TorrentFile {
+                    path: "SHA256SUMS".to_owned(),
+                    size: 1_000,
+                },
+            ],
+        },
+        false,
+        Some("dht".to_owned()),
+        1_700_000_001,
+        12,
+    )
+    .expect("ubuntu record");
+
+    let ubuntu_beta = NewTorrentRecord::new(
+        InfoHash::V2(sample_v2()),
+        "Ubuntu 24.10 beta".to_owned(),
+        2_000_000_000,
+        StoredFilesLayout::SingleFile,
+        false,
+        None,
+        1_700_000_002,
+        3,
+    )
+    .expect("beta record");
+
+    store
+        .persist_batch(&[ubuntu, ubuntu_beta])
+        .expect("persist batch");
+    store.sync().expect("sync store");
+    store
+}
+
+#[test]
+fn bin_config_dump_emits_valid_reparseable_textproto() {
+    let dir = temp_dir_with_spaces("btindexer bin dump ");
+    let data_dir = dir.path().join("store data");
+    let cfg_path = write_config(dir.path(), &data_dir, None, None, false);
+
+    let output = Command::new(BIN)
+        .args([
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+            "config",
+            "dump",
+        ])
+        .output()
+        .expect("run config dump");
+    assert_eq!(output.status.code(), Some(0));
+
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let reparsed = bt_config::load_from_str(&stdout).expect("stdout must parse as textproto");
+    assert_eq!(reparsed.config.storage.data_dir, data_dir);
+}
+
+#[test]
+fn bin_populated_store_search_lookup_stats_and_rebuild_with_lock_contention() {
+    let dir = temp_dir_with_spaces("btindexer bin store ");
+    let data_dir = dir.path().join("data with spaces");
+    let cfg_path = write_config(dir.path(), &data_dir, None, None, true);
+    let cfg_str = cfg_path.to_str().expect("utf8 cfg");
+
+    // Hold `<derived_dir>.lock` live while running concurrent search & stats!
+    let live_store = populate_store(&cfg_path);
+
+    // 1. Concurrent `search "ubuntu NOT beta" --format ndjson`
+    let search_out = Command::new(BIN)
+        .args([
+            "--config",
+            cfg_str,
+            "search",
+            "ubuntu NOT beta",
+            "--include-files",
+            "--format",
+            "ndjson",
+        ])
+        .output()
+        .expect("run search");
+    assert_eq!(search_out.status.code(), Some(0));
+    let search_stdout = String::from_utf8(search_out.stdout).expect("utf8");
+    let lines: Vec<&str> = search_stdout.lines().collect();
+    assert_eq!(lines.len(), 1);
+    let hit: serde_json::Value = serde_json::from_str(lines[0]).expect("hit json");
+    assert_eq!(hit["name"], "Ubuntu 24.04 LTS");
+    assert_eq!(hit["files"].as_array().expect("files").len(), 2);
+
+    // 2. Concurrent `stats --format json` reports derived_locked=true
+    let stats_out = Command::new(BIN)
+        .args(["--config", cfg_str, "stats", "--format", "json"])
+        .output()
+        .expect("run stats");
+    assert_eq!(stats_out.status.code(), Some(0));
+    let stats_json: serde_json::Value =
+        serde_json::from_slice(&stats_out.stdout).expect("stats json");
+    assert_eq!(stats_json["mode"], "search_only");
+    assert_eq!(stats_json["store"]["torrent_count"], 2);
+    assert_eq!(stats_json["store"]["derived_locked"], true);
+
+    // 3. `rebuild-derived` and `lookup` fail with exit 1 while live_store holds lock
+    let rebuild_locked = Command::new(BIN)
+        .args(["--config", cfg_str, "rebuild-derived"])
+        .output()
+        .expect("run rebuild locked");
+    assert_eq!(rebuild_locked.status.code(), Some(1));
+    assert_eq!(rebuild_locked.stdout, [] as [u8; 0]);
+    let locked_stderr = String::from_utf8_lossy(&rebuild_locked.stderr);
+    assert!(locked_stderr.contains("store lock"));
+
+    let lookup_locked = Command::new(BIN)
+        .args(["--config", cfg_str, "lookup", &sample_v1().to_string()])
+        .output()
+        .expect("run lookup locked");
+    assert_eq!(lookup_locked.status.code(), Some(1));
+    assert_eq!(lookup_locked.stdout, [] as [u8; 0]);
+    let lookup_locked_stderr = String::from_utf8_lossy(&lookup_locked.stderr);
+    assert!(lookup_locked_stderr.contains("GET /v1/torrents/"));
+
+    // Release live store lock for offline commands.
+    drop(live_store);
+
+    // 4. `lookup` v1, v2, and missing hash
+    let v1_out = Command::new(BIN)
+        .args([
+            "--config",
+            cfg_str,
+            "lookup",
+            &sample_v1().to_string(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run lookup v1");
+    assert_eq!(v1_out.status.code(), Some(0));
+    let v1_json: serde_json::Value = serde_json::from_slice(&v1_out.stdout).expect("v1 json");
+    assert_eq!(v1_json["name"], "Ubuntu 24.04 LTS");
+
+    let v2_out = Command::new(BIN)
+        .args([
+            "--config",
+            cfg_str,
+            "lookup",
+            &sample_v2().to_string(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run lookup v2");
+    assert_eq!(v2_out.status.code(), Some(0));
+    let v2_json: serde_json::Value = serde_json::from_slice(&v2_out.stdout).expect("v2 json");
+    assert_eq!(v2_json["name"], "Ubuntu 24.10 beta");
+
+    let missing_out = Command::new(BIN)
+        .args(["--config", cfg_str, "lookup", &missing_v1().to_string()])
+        .output()
+        .expect("run lookup missing");
+    assert_eq!(missing_out.status.code(), Some(1));
+    assert_eq!(missing_out.stdout, [] as [u8; 0]);
+    assert_ne!(missing_out.stderr, [] as [u8; 0]);
+
+    // 5. Offline `rebuild-derived` succeeds
+    let rebuild_ok = Command::new(BIN)
+        .args(["--config", cfg_str, "rebuild-derived"])
+        .output()
+        .expect("run rebuild ok");
+    assert_eq!(rebuild_ok.status.code(), Some(0));
+    let rebuild_stdout = String::from_utf8(rebuild_ok.stdout).expect("utf8");
+    assert!(rebuild_stdout.contains("scanned_rows: 2"));
+    assert!(rebuild_stdout.contains("indexed_hashes: 2"));
+}
+
+#[test]
+fn bin_non_creating_offline_and_validation_before_io_exit_codes() {
+    let dir = temp_dir_with_spaces("btindexer bin val ");
+    let data_dir = dir.path().join("never_created");
+    let cfg_path = write_config(dir.path(), &data_dir, None, None, true);
+    let cfg_str = cfg_path.to_str().expect("utf8 cfg");
+
+    // 1. Missing --config -> exit 2
+    let missing_cfg = Command::new(BIN)
+        .args([
+            "--config",
+            dir.path().join("missing.textproto").to_str().expect("utf8"),
+            "stats",
+        ])
+        .output()
+        .expect("run missing cfg");
+    assert_eq!(missing_cfg.status.code(), Some(2));
+
+    // 2. serve --search-only with disable_api: true -> exit 2
+    let search_only_disabled = Command::new(BIN)
+        .args(["--config", cfg_str, "serve", "--search-only"])
+        .output()
+        .expect("run serve search-only disabled");
+    assert_eq!(search_only_disabled.status.code(), Some(2));
+
+    // 3. Invalid query / invalid hash on missing DB -> exit 2 & zero created files
+    let bad_search = Command::new(BIN)
+        .args(["--config", cfg_str, "search", "\"unclosed"])
+        .output()
+        .expect("run bad search");
+    assert_eq!(bad_search.status.code(), Some(2));
+    assert!(!data_dir.exists());
+
+    let bad_hash = Command::new(BIN)
+        .args(["--config", cfg_str, "lookup", "not_hex"])
+        .output()
+        .expect("run bad lookup");
+    assert_eq!(bad_hash.status.code(), Some(2));
+    assert!(!data_dir.exists());
+
+    // 4. Valid lookup / stats on missing DB -> exit 1 & zero created files
+    let missing_db_lookup = Command::new(BIN)
+        .args(["--config", cfg_str, "lookup", &sample_v1().to_string()])
+        .output()
+        .expect("run missing db lookup");
+    assert_eq!(missing_db_lookup.status.code(), Some(1));
+    assert!(!data_dir.exists());
+
+    let missing_db_stats = Command::new(BIN)
+        .args(["--config", cfg_str, "stats"])
+        .output()
+        .expect("run missing db stats");
+    assert_eq!(missing_db_stats.status.code(), Some(1));
+    assert!(!data_dir.exists());
+}
+
+#[cfg(unix)]
+fn send_http_request_tcp(addr: SocketAddr, req: &str) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.write_all(req.as_bytes())?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp)?;
+    Ok(resp)
+}
+
+#[cfg(unix)]
+fn send_http_request_uds(path: &Path, req: &str) -> std::io::Result<String> {
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.write_all(req.as_bytes())?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp)?;
+    Ok(resp)
+}
+
+#[cfg(unix)]
+#[test]
+fn bin_live_serve_search_only_tcp_and_uds_handles_sigterm_cleanly() {
+    let dir = temp_dir_with_spaces("btindexer live ");
+    let data_dir = dir.path().join("data");
+
+    // Pick a free ephemeral TCP port for api.listen_addr.
+    let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let tcp_addr = probe.local_addr().expect("local addr");
+    drop(probe);
+
+    // Keep UDS path safely under Linux 107B sun_path limit (temp_dir + .bti.xxxxxxxx <= 107B).
+    let uds_dir = tempfile::Builder::new()
+        .prefix("bti_")
+        .tempdir_in("/tmp")
+        .expect("short /tmp dir");
+    let uds_path = uds_dir.path().join("s.sock");
+    assert!(uds_path.as_os_str().len() <= 90);
+
+    let cfg_path = write_config(
+        dir.path(),
+        &data_dir,
+        Some(tcp_addr),
+        Some(&uds_path),
+        false,
+    );
+    let live_store = populate_store(&cfg_path);
+    drop(live_store);
+
+    let child = Command::new(BIN)
+        .args([
+            "--config",
+            cfg_path.to_str().expect("utf8 cfg"),
+            "serve",
+            "--search-only",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve --search-only");
+    let mut child_guard = ChildGuard::new(child);
+
+    // Poll /healthz over TCP until server is ready.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(resp) = send_http_request_tcp(
+            tcp_addr,
+            "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        ) && resp.starts_with("HTTP/1.1 200 OK")
+            && resp.contains(r#"{"status":"ok"}"#)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for btindexer serve --search-only /healthz"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Query /v1/search over TCP.
+    let search_resp = send_http_request_tcp(
+        tcp_addr,
+        "GET /v1/search?q=ubuntu%20NOT%20beta HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .expect("TCP /v1/search");
+    assert!(search_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(search_resp.contains("Ubuntu 24.04 LTS"));
+    assert!(!search_resp.contains("Ubuntu 24.10 beta"));
+
+    // Query /v1/torrents/{hash} over UDS -> 501 Not Implemented JSON.
+    let v1 = sample_v1();
+    let lookup_req =
+        format!("GET /v1/torrents/{v1} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let uds_resp = send_http_request_uds(&uds_path, &lookup_req).expect("UDS /v1/torrents");
+    assert!(uds_resp.starts_with("HTTP/1.1 501 Not Implemented"));
+    assert!(uds_resp.contains("lookup_unavailable"));
+
+    // Send real SIGTERM without unsafe code.
+    let pid_str = child_guard.id().to_string();
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &pid_str])
+        .status()
+        .expect("send SIGTERM");
+    assert!(kill_status.success());
+
+    let exit_status = child_guard.wait_status();
+    assert_eq!(exit_status.code(), Some(0));
+    assert!(
+        !uds_path.exists(),
+        "UDS socket must be unlinked after SIGTERM shutdown"
+    );
+}

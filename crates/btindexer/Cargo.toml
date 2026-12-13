@@ -11,6 +11,9 @@ workspace = true
 [dependencies]
 axum.workspace = true
 bt-config = { path = "../bt-config" }
+bt-crawler = { path = "../bt-crawler" }
+bt-dht = { path = "../bt-dht" }
+bt-metainfo = { path = "../bt-metainfo" }
 bt-protocol = { path = "../bt-protocol" }
 bt-search = { path = "../bt-search" }
 bt-store = { path = "../bt-store" }
@@ -20,8 +23,9 @@ rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true

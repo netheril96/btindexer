@@ -2,6 +2,9 @@
 
 use std::fmt::Write as _;
 
+use bt_crawler::CrawlerMetricsSnapshot;
+use bt_dht::DhtMetricsSnapshot;
+use bt_metainfo::MetainfoMetricsSnapshot;
 use bt_protocol::infohash::InfoHash;
 use bt_protocol::metainfo::TorrentFile;
 use bt_search::SearchHit;
@@ -336,6 +339,69 @@ impl From<StoreStats> for StoreStatsDto {
             dropped_stats_updates: Some(stats.dropped_stats_updates),
             triage_cache_len: Some(stats.triage_cache_len),
             in_flight_count: Some(stats.in_flight_count),
+        }
+    }
+}
+
+impl From<DhtMetricsSnapshot> for DhtStatsDto {
+    fn from(m: DhtMetricsSnapshot) -> Self {
+        Self {
+            packets_sent: m.packets_sent,
+            packets_received: m.packets_received,
+            malformed_dropped: m.malformed_dropped,
+            rate_limited_dropped: m.rate_limited_dropped,
+            passive_announces_emitted: m.passive_announces_emitted,
+            passive_announces_dropped: m.passive_announces_dropped,
+            outbound_timeouts: m.outbound_timeouts,
+            bep42_rekeys: m.bep42_rekeys,
+        }
+    }
+}
+
+impl From<MetainfoMetricsSnapshot> for MetainfoStatsDto {
+    fn from(m: MetainfoMetricsSnapshot) -> Self {
+        Self {
+            tcp_attempts: m.tcp_attempts,
+            utp_attempts: m.utp_attempts,
+            tcp_success: m.tcp_success,
+            utp_success: m.utp_success,
+            rate_limited: m.rate_limited,
+            timeouts: m.timeouts,
+            peer_rejects: m.peer_rejects,
+            hash_mismatches: m.hash_mismatches,
+            invalid_metainfo: m.invalid_metainfo,
+        }
+    }
+}
+
+impl From<CrawlerMetricsSnapshot> for CrawlerStatsDto {
+    fn from(m: CrawlerMetricsSnapshot) -> Self {
+        Self {
+            bootstrap_runs: m.bootstrap_runs,
+            bootstrap_errors: m.bootstrap_errors,
+            discovered_nodes_dropped: m.discovered_nodes_dropped,
+            samples_received: m.samples_received,
+            passive_announces_received: m.passive_announces_received,
+            triaged_new: m.triaged_new,
+            triaged_known: m.triaged_known,
+            triaged_skipped: m.triaged_skipped,
+            triage_errors: m.triage_errors,
+            get_peers_ok: m.get_peers_ok,
+            get_peers_empty: m.get_peers_empty,
+            metadata_fetched: m.metadata_fetched,
+            metadata_failed: m.metadata_failed,
+            metadata_rate_limited: m.metadata_rate_limited,
+            filter_rejected_private: m.filter_rejected_private,
+            filter_rejected_name_short: m.filter_rejected_name_short,
+            filter_rejected_size_small: m.filter_rejected_size_small,
+            invalid_record_errors: m.invalid_record_errors,
+            torrents_persisted: m.torrents_persisted,
+            persist_errors: m.persist_errors,
+            failed_batch_errors: m.failed_batch_errors,
+            banned_batch_errors: m.banned_batch_errors,
+            stats_flushed: m.stats_flushed,
+            stats_flush_errors: m.stats_flush_errors,
+            wal_checkpoint_errors: m.wal_checkpoint_errors,
         }
     }
 }
@@ -879,5 +945,66 @@ mod tests {
         assert!(!store_dto.derived_locked);
         assert_eq!(store_dto.dirty_stats_entries, Some(3));
         assert_eq!(store_dto.in_flight_count, Some(2));
+    }
+
+    #[test]
+    fn dto_from_live_metric_snapshots_copies_every_field() {
+        let dht = DhtStatsDto::from(DhtMetricsSnapshot {
+            packets_sent: 1,
+            packets_received: 2,
+            malformed_dropped: 3,
+            rate_limited_dropped: 4,
+            passive_announces_emitted: 5,
+            passive_announces_dropped: 6,
+            outbound_timeouts: 7,
+            bep42_rekeys: 8,
+        });
+        assert_eq!(dht.packets_sent, 1);
+        assert_eq!(dht.bep42_rekeys, 8);
+
+        let metainfo = MetainfoStatsDto::from(MetainfoMetricsSnapshot {
+            tcp_attempts: 10,
+            utp_attempts: 11,
+            tcp_success: 12,
+            utp_success: 13,
+            rate_limited: 14,
+            timeouts: 15,
+            peer_rejects: 16,
+            hash_mismatches: 17,
+            invalid_metainfo: 18,
+        });
+        assert_eq!(metainfo.tcp_attempts, 10);
+        assert_eq!(metainfo.invalid_metainfo, 18);
+
+        let crawler = CrawlerStatsDto::from(CrawlerMetricsSnapshot {
+            bootstrap_runs: 1,
+            bootstrap_errors: 2,
+            discovered_nodes_dropped: 3,
+            samples_received: 4,
+            passive_announces_received: 5,
+            triaged_new: 6,
+            triaged_known: 7,
+            triaged_skipped: 8,
+            triage_errors: 9,
+            get_peers_ok: 10,
+            get_peers_empty: 11,
+            metadata_fetched: 12,
+            metadata_failed: 13,
+            metadata_rate_limited: 14,
+            filter_rejected_private: 15,
+            filter_rejected_name_short: 16,
+            filter_rejected_size_small: 17,
+            invalid_record_errors: 18,
+            torrents_persisted: 19,
+            persist_errors: 20,
+            failed_batch_errors: 21,
+            banned_batch_errors: 22,
+            stats_flushed: 23,
+            stats_flush_errors: 24,
+            wal_checkpoint_errors: 25,
+        });
+        assert_eq!(crawler.bootstrap_runs, 1);
+        assert_eq!(crawler.torrents_persisted, 19);
+        assert_eq!(crawler.wal_checkpoint_errors, 25);
     }
 }
