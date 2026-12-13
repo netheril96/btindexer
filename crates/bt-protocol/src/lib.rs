@@ -6,5 +6,6 @@ pub mod bep42;
 pub mod id;
 pub mod infohash;
 pub mod krpc;
+pub mod wire;
 
 pub use id::SliceLengthError;
