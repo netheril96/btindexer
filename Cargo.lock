@@ -92,6 +92,7 @@ dependencies = [
  "bt-metainfo",
  "bt-protocol",
  "bt-store",
+ "rand",
  "tempfile",
  "thiserror",
  "tokio",

@@ -1,0 +1,3108 @@
+//! Bounded-channel async DHT crawling pipeline and 4-phase graceful shutdown.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bt_config::{BackoffPolicy, FilterConfigResolved, ResolvedConfig};
+use bt_dht::{
+    Bep51Outcome, CanonicalAddr, IpFamily, PassiveEvent, RoutedNode, RpcError, VirtualNodeId,
+};
+use bt_metainfo::FetchOutcome;
+use bt_protocol::id::{DhtHash, NodeId};
+use bt_protocol::krpc::{KrpcErrorCode, KrpcResponse};
+use bt_store::{NewTorrentRecord, StoreError, TriageDecision, WalCheckpointStats};
+use rand::RngCore as _;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{Instant, MissedTickBehavior};
+
+use crate::batcher::{next_batch, next_batch_until_shutdown};
+use crate::error::CrawlerError;
+use crate::filter::{FilterOutcome, FilterRejectReason, evaluate_filter};
+use crate::metrics::{CrawlerMetrics, CrawlerMetricsSnapshot};
+use crate::ticket::InFlightTicket;
+use crate::traits::{Clock, CrawlerDht, CrawlerFetcher, CrawlerStore};
+
+/// Hard upper bound on bounded channel capacity (`1_048_576`) preventing OOM/Tokio panics.
+pub const MAX_CHANNEL_CAPACITY: usize = 1_048_576;
+
+/// Default bounded drain window for Phase 2 of graceful shutdown (`10s`).
+pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+const BOOTSTRAP_INTERVAL: Duration = Duration::from_mins(10);
+const BOOTSTRAP_RETRY_ON_ERR: Duration = Duration::from_secs(15);
+const PING_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(10);
+const EMPTY_CANDIDATE_BACKOFF: Duration = Duration::from_millis(100);
+const TRANSIENT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
+const SHUTDOWN_OUTER_GRACE: Duration = Duration::from_millis(250);
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+trait StoreFinalizer: Send + Sync {
+    fn flush_stats(&self) -> BoxFuture<'_, Result<usize, StoreError>>;
+    fn wal_checkpoint_passive(&self) -> BoxFuture<'_, Result<WalCheckpointStats, StoreError>>;
+    fn sync(&self) -> BoxFuture<'_, Result<(), StoreError>>;
+}
+
+impl<S: CrawlerStore> StoreFinalizer for S {
+    fn flush_stats(&self) -> BoxFuture<'_, Result<usize, StoreError>> {
+        Box::pin(CrawlerStore::flush_stats(self))
+    }
+
+    fn wal_checkpoint_passive(&self) -> BoxFuture<'_, Result<WalCheckpointStats, StoreError>> {
+        Box::pin(CrawlerStore::wal_checkpoint_passive(self))
+    }
+
+    fn sync(&self) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(CrawlerStore::sync(self))
+    }
+}
+
+/// Structured report returned by [`CrawlerHandle::shutdown`].
+#[derive(Debug)]
+pub struct CrawlerShutdownReport {
+    /// Final point-in-time snapshot of all crawler counters after full sink drain and durability steps.
+    pub metrics: CrawlerMetricsSnapshot,
+    /// Number of stalled Phase-2 tasks or child tasks forcibly aborted after `drain_timeout`.
+    pub aborted_tasks: usize,
+    /// Result of final `flush_stats` in Phase 4.
+    pub final_stats_flush: Result<usize, StoreError>,
+    /// Result of final `wal_checkpoint_passive` in Phase 4.
+    pub final_wal_checkpoint: Result<WalCheckpointStats, StoreError>,
+    /// Result of final `sync` in Phase 4.
+    pub final_sync: Result<(), StoreError>,
+}
+
+/// Entrypoint for launching the async DHT crawling pipeline.
+#[derive(Debug, Clone, Copy)]
+pub struct Crawler;
+
+/// Running crawler pipeline handle providing live metrics and consuming 4-phase graceful shutdown.
+pub struct CrawlerHandle {
+    shutdown_tx: watch::Sender<bool>,
+    drain_timeout: Duration,
+    metrics: Arc<CrawlerMetrics>,
+    phase2_tasks: Vec<JoinHandle<usize>>,
+    sink_tasks: Vec<JoinHandle<()>>,
+    store_finalizer: Arc<dyn StoreFinalizer>,
+}
+
+impl std::fmt::Debug for CrawlerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrawlerHandle")
+            .field("drain_timeout", &self.drain_timeout)
+            .field("phase2_tasks", &self.phase2_tasks.len())
+            .field("sink_tasks", &self.sink_tasks.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CrawlerHandle {
+    /// Returns a relaxed point-in-time snapshot of crawler metrics.
+    #[must_use]
+    pub fn metrics(&self) -> CrawlerMetricsSnapshot {
+        self.metrics.snapshot()
+    }
+
+    /// Returns a shared handle to the live [`CrawlerMetrics`] counters.
+    #[must_use]
+    pub fn metrics_handle(&self) -> Arc<CrawlerMetrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    /// Executes bounded 4-phase graceful shutdown:
+    /// 1. Signals all discovery, triage, `get_peers`, `metadata_fetch`, and housekeeping tasks to stop.
+    /// 2. Awaits Phase-2 tasks up to `drain_timeout`, aborting stragglers (`aborted_tasks`).
+    /// 3. Awaits `persist`, `failed`, and `banned` sink stages to drain completely to EOF.
+    /// 4. Runs final `flush_stats`, `wal_checkpoint_passive`, and `sync`, returning [`CrawlerShutdownReport`].
+    pub async fn shutdown(self) -> CrawlerShutdownReport {
+        let _ = self.shutdown_tx.send(true);
+        let outer_deadline = Instant::now() + self.drain_timeout + SHUTDOWN_OUTER_GRACE;
+
+        let mut aborted_tasks: usize = 0;
+        let mut phase2 = self.phase2_tasks;
+        for handle in &mut phase2 {
+            match tokio::time::timeout_at(outer_deadline, &mut *handle).await {
+                Ok(Ok(child_aborted)) => {
+                    aborted_tasks = aborted_tasks.saturating_add(child_aborted);
+                }
+                Ok(Err(_join_err)) => {
+                    aborted_tasks = aborted_tasks.saturating_add(1);
+                }
+                Err(_elapsed) => {
+                    handle.abort();
+                    let _ = handle.await;
+                    aborted_tasks = aborted_tasks.saturating_add(1);
+                }
+            }
+        }
+
+        for sink_handle in self.sink_tasks {
+            let _ = sink_handle.await;
+        }
+
+        let final_stats_flush = self.store_finalizer.flush_stats().await;
+        match final_stats_flush {
+            Ok(flushed) => self
+                .metrics
+                .add_stats_flushed(u64::try_from(flushed).unwrap_or(u64::MAX)),
+            Err(_) => self.metrics.inc_stats_flush_errors(),
+        }
+
+        let final_wal_checkpoint = self.store_finalizer.wal_checkpoint_passive().await;
+        if final_wal_checkpoint.is_err() {
+            self.metrics.inc_wal_checkpoint_errors();
+        }
+
+        let final_sync = self.store_finalizer.sync().await;
+
+        CrawlerShutdownReport {
+            metrics: self.metrics.snapshot(),
+            aborted_tasks,
+            final_stats_flush,
+            final_wal_checkpoint,
+            final_sync,
+        }
+    }
+}
+
+impl Crawler {
+    /// Validates configuration and DHT state, spawns all bounded pipeline stages, and returns a
+    /// [`CrawlerHandle`] configured with [`DEFAULT_SHUTDOWN_DRAIN_TIMEOUT`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrawlerError::NoVirtualNodes`] when `dht.vnodes()` is empty,
+    /// [`CrawlerError::InvalidConcurrency`] if any stage concurrency exceeds
+    /// [`Semaphore::MAX_PERMITS`], or [`CrawlerError::InvalidChannelCapacity`] if
+    /// `cfg.crawler.channel_capacity` exceeds [`MAX_CHANNEL_CAPACITY`].
+    pub fn start<D, F, S, C>(
+        cfg: &ResolvedConfig,
+        dht: Arc<D>,
+        passive_rx: mpsc::Receiver<PassiveEvent>,
+        fetcher: Arc<F>,
+        store: Arc<S>,
+        clock: Arc<C>,
+    ) -> Result<CrawlerHandle, CrawlerError>
+    where
+        D: CrawlerDht,
+        F: CrawlerFetcher,
+        S: CrawlerStore,
+        C: Clock,
+    {
+        Self::start_with_drain_timeout(
+            cfg,
+            dht,
+            passive_rx,
+            fetcher,
+            store,
+            clock,
+            DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
+        )
+    }
+
+    /// Starts the pipeline with an explicit Phase-2 `drain_timeout` (useful for deterministic
+    /// shutdown tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation errors as [`Crawler::start`].
+    pub fn start_with_drain_timeout<D, F, S, C>(
+        cfg: &ResolvedConfig,
+        dht: Arc<D>,
+        passive_rx: mpsc::Receiver<PassiveEvent>,
+        fetcher: Arc<F>,
+        store: Arc<S>,
+        clock: Arc<C>,
+        drain_timeout: Duration,
+    ) -> Result<CrawlerHandle, CrawlerError>
+    where
+        D: CrawlerDht,
+        F: CrawlerFetcher,
+        S: CrawlerStore,
+        C: Clock,
+    {
+        let vnodes = dht.vnodes();
+        if vnodes.is_empty() {
+            return Err(CrawlerError::NoVirtualNodes);
+        }
+
+        validate_concurrency(
+            "find_node_concurrency",
+            cfg.crawler.find_node_concurrency.get(),
+        )?;
+        validate_concurrency("sample_concurrency", cfg.crawler.sample_concurrency.get())?;
+        validate_concurrency(
+            "get_peers_concurrency",
+            cfg.crawler.get_peers_concurrency.get(),
+        )?;
+        validate_concurrency(
+            "metadata_fetch_concurrency",
+            cfg.crawler.metadata_fetch_concurrency.get(),
+        )?;
+
+        let channel_cap = cfg.crawler.channel_capacity.get();
+        if channel_cap > MAX_CHANNEL_CAPACITY {
+            return Err(CrawlerError::InvalidChannelCapacity {
+                requested: channel_cap,
+                max: MAX_CHANNEL_CAPACITY,
+            });
+        }
+
+        let ctx = PipelineCtx {
+            dht,
+            fetcher,
+            store: Arc::clone(&store),
+            clock,
+            metrics: Arc::new(CrawlerMetrics::default()),
+            drain_timeout,
+        };
+
+        Ok(spawn_pipeline(cfg, ctx, &vnodes, passive_rx, store))
+    }
+}
+
+fn spawn_pipeline<D, F, S, C>(
+    cfg: &ResolvedConfig,
+    ctx: PipelineCtx<D, F, S, C>,
+    vnodes: &[VirtualNodeId],
+    passive_rx: mpsc::Receiver<PassiveEvent>,
+    store_finalizer: Arc<S>,
+) -> CrawlerHandle
+where
+    D: CrawlerDht,
+    F: CrawlerFetcher,
+    S: CrawlerStore,
+    C: Clock,
+{
+    let channel_cap = cfg.crawler.channel_capacity.get();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (target_tx, target_rx) = watch::channel(random_node_id());
+
+    let (discovered_tx, discovered_rx) = mpsc::channel::<CanonicalAddr>(channel_cap);
+    let (triage_tx, triage_rx) = mpsc::channel::<DiscoveryItem>(channel_cap);
+    let (get_peers_tx, get_peers_rx) = mpsc::channel::<GetPeersJob>(channel_cap);
+    let (metadata_tx, metadata_rx) = mpsc::channel::<MetadataJob>(channel_cap);
+    let (persist_tx, persist_rx) = mpsc::channel::<PersistJob>(channel_cap);
+    let (failed_tx, failed_rx) = mpsc::channel::<InFlightTicket>(channel_cap);
+    let (banned_tx, banned_rx) = mpsc::channel::<InFlightTicket>(channel_cap);
+
+    let get_peers_sem = Arc::new(Semaphore::new(cfg.crawler.get_peers_concurrency.get()));
+    let metadata_sem = Arc::new(Semaphore::new(cfg.crawler.metadata_fetch_concurrency.get()));
+
+    let mut phase2_tasks = spawn_dht_tasks(
+        &ctx,
+        cfg,
+        vnodes,
+        target_tx,
+        target_rx,
+        discovered_tx.clone(),
+        discovered_rx,
+        triage_tx.clone(),
+        &shutdown_rx,
+    );
+    phase2_tasks.extend([
+        tokio::spawn(passive_harvest_task(
+            cfg.dht.enable_incoming_announce_harvesting,
+            passive_rx,
+            triage_tx,
+            Arc::clone(&ctx.metrics),
+            shutdown_rx.clone(),
+        )),
+        tokio::spawn(triage_task(
+            ctx.clone(),
+            cfg.crawler.triage_batch_size,
+            cfg.crawler.triage_batch_wait,
+            triage_rx,
+            get_peers_tx,
+            metadata_tx.clone(),
+            shutdown_rx.clone(),
+        )),
+        tokio::spawn(get_peers_task(
+            ctx.clone(),
+            get_peers_sem,
+            get_peers_rx,
+            discovered_tx,
+            metadata_tx,
+            failed_tx.clone(),
+            shutdown_rx.clone(),
+        )),
+        tokio::spawn(metadata_fetch_task(
+            ctx.clone(),
+            cfg.crawler.filter.clone(),
+            metadata_sem,
+            metadata_rx,
+            MetadataSinks {
+                persist: persist_tx,
+                failed: failed_tx,
+                banned: banned_tx,
+            },
+            shutdown_rx.clone(),
+        )),
+        tokio::spawn(housekeeping_task(
+            ctx.clone(),
+            cfg.storage.fjall.stats_flush_interval,
+            cfg.storage.sqlite.wal_checkpoint_interval,
+            shutdown_rx.clone(),
+        )),
+    ]);
+
+    let sink_tasks = spawn_sink_tasks(&ctx, cfg, persist_rx, failed_rx, banned_rx, &shutdown_rx);
+
+    CrawlerHandle {
+        shutdown_tx,
+        drain_timeout: ctx.drain_timeout,
+        metrics: ctx.metrics,
+        phase2_tasks,
+        sink_tasks,
+        store_finalizer,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_dht_tasks<D, F, S, C>(
+    ctx: &PipelineCtx<D, F, S, C>,
+    cfg: &ResolvedConfig,
+    vnodes: &[VirtualNodeId],
+    target_tx: watch::Sender<NodeId>,
+    target_rx: watch::Receiver<NodeId>,
+    discovered_tx: mpsc::Sender<CanonicalAddr>,
+    discovered_rx: mpsc::Receiver<CanonicalAddr>,
+    triage_tx: mpsc::Sender<DiscoveryItem>,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> Vec<JoinHandle<usize>>
+where
+    D: CrawlerDht,
+    F: CrawlerFetcher,
+    S: CrawlerStore,
+    C: Clock,
+{
+    let selector = Arc::new(VnodeSelector::new(vnodes));
+    let find_node_conc = cfg.crawler.find_node_concurrency.get();
+    let sample_conc = cfg.crawler.sample_concurrency.get();
+
+    vec![
+        tokio::spawn(target_rotator_task(
+            cfg.dht.find_node_target_rotate,
+            target_tx,
+            shutdown_rx.clone(),
+        )),
+        tokio::spawn(bootstrap_task(
+            ctx.clone(),
+            Arc::clone(&selector),
+            Arc::new(Semaphore::new(find_node_conc)),
+            shutdown_rx.clone(),
+        )),
+        tokio::spawn(ping_maintenance_task(
+            ctx.clone(),
+            Arc::new(Semaphore::new(find_node_conc)),
+            shutdown_rx.clone(),
+        )),
+        tokio::spawn(find_node_task(
+            ctx.clone(),
+            Arc::new(Semaphore::new(find_node_conc)),
+            find_node_conc,
+            target_rx.clone(),
+            discovered_tx.clone(),
+            shutdown_rx.clone(),
+        )),
+        tokio::spawn(ping_discovered_task(
+            ctx.clone(),
+            selector,
+            Arc::new(Semaphore::new(find_node_conc)),
+            discovered_rx,
+            shutdown_rx.clone(),
+        )),
+        tokio::spawn(sample_infohashes_task(
+            ctx.clone(),
+            Arc::new(Semaphore::new(sample_conc)),
+            sample_conc,
+            target_rx,
+            discovered_tx,
+            triage_tx,
+            shutdown_rx.clone(),
+        )),
+    ]
+}
+
+fn spawn_sink_tasks<D, F, S, C>(
+    ctx: &PipelineCtx<D, F, S, C>,
+    cfg: &ResolvedConfig,
+    persist_rx: mpsc::Receiver<PersistJob>,
+    failed_rx: mpsc::Receiver<InFlightTicket>,
+    banned_rx: mpsc::Receiver<InFlightTicket>,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> Vec<JoinHandle<()>>
+where
+    D: CrawlerDht,
+    F: CrawlerFetcher,
+    S: CrawlerStore,
+    C: Clock,
+{
+    vec![
+        tokio::spawn(persist_task(
+            ctx.clone(),
+            cfg.storage.sqlite.persist_batch_size,
+            cfg.storage.sqlite.persist_batch_interval,
+            persist_rx,
+            shutdown_rx.clone(),
+        )),
+        tokio::spawn(failed_task(
+            ctx.clone(),
+            cfg.crawler.triage_batch_size,
+            cfg.crawler.triage_batch_wait,
+            cfg.crawler.failed_hash_backoff,
+            failed_rx,
+            shutdown_rx.clone(),
+        )),
+        tokio::spawn(banned_task(
+            ctx.clone(),
+            cfg.crawler.triage_batch_size,
+            cfg.crawler.triage_batch_wait,
+            banned_rx,
+            shutdown_rx.clone(),
+        )),
+    ]
+}
+
+fn validate_concurrency(stage: &'static str, requested: usize) -> Result<(), CrawlerError> {
+    if requested > Semaphore::MAX_PERMITS {
+        return Err(CrawlerError::InvalidConcurrency {
+            stage,
+            requested,
+            max: Semaphore::MAX_PERMITS,
+        });
+    }
+    Ok(())
+}
+
+fn random_node_id() -> NodeId {
+    let mut bytes = [0u8; 20];
+    rand::rng().fill_bytes(&mut bytes);
+    NodeId::new(bytes)
+}
+
+struct PipelineCtx<D, F, S, C> {
+    dht: Arc<D>,
+    fetcher: Arc<F>,
+    store: Arc<S>,
+    clock: Arc<C>,
+    metrics: Arc<CrawlerMetrics>,
+    drain_timeout: Duration,
+}
+
+impl<D, F, S, C> Clone for PipelineCtx<D, F, S, C> {
+    fn clone(&self) -> Self {
+        Self {
+            dht: Arc::clone(&self.dht),
+            fetcher: Arc::clone(&self.fetcher),
+            store: Arc::clone(&self.store),
+            clock: Arc::clone(&self.clock),
+            metrics: Arc::clone(&self.metrics),
+            drain_timeout: self.drain_timeout,
+        }
+    }
+}
+
+struct VnodeSelector {
+    v4: Vec<VirtualNodeId>,
+    v6: Vec<VirtualNodeId>,
+    rr_v4: AtomicUsize,
+    rr_v6: AtomicUsize,
+}
+
+impl VnodeSelector {
+    fn new(vnodes: &[VirtualNodeId]) -> Self {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for &vnode in vnodes {
+            match vnode.family {
+                IpFamily::V4 => v4.push(vnode),
+                IpFamily::V6 => v6.push(vnode),
+            }
+        }
+        Self {
+            v4,
+            v6,
+            rr_v4: AtomicUsize::new(0),
+            rr_v6: AtomicUsize::new(0),
+        }
+    }
+
+    fn vnodes_for(&self, family: IpFamily) -> &[VirtualNodeId] {
+        match family {
+            IpFamily::V4 => &self.v4,
+            IpFamily::V6 => &self.v6,
+        }
+    }
+
+    fn select_round_robin(&self, family: IpFamily) -> Option<VirtualNodeId> {
+        match family {
+            IpFamily::V4 if !self.v4.is_empty() => {
+                let idx = self.rr_v4.fetch_add(1, Ordering::Relaxed) % self.v4.len();
+                Some(self.v4[idx])
+            }
+            IpFamily::V6 if !self.v6.is_empty() => {
+                let idx = self.rr_v6.fetch_add(1, Ordering::Relaxed) % self.v6.len();
+                Some(self.v6[idx])
+            }
+            IpFamily::V4 | IpFamily::V6 => None,
+        }
+    }
+}
+
+struct SampleBatchTracker {
+    owner: VirtualNodeId,
+    id: NodeId,
+    remote_interval: Option<u32>,
+    remaining: AtomicUsize,
+    new_found: AtomicUsize,
+    had_triage_error: AtomicBool,
+}
+
+enum DiscoveryItem {
+    Sampled {
+        hash: DhtHash,
+        source_vnode: VirtualNodeId,
+        source_node_addr: CanonicalAddr,
+        tracker: Arc<SampleBatchTracker>,
+    },
+    DirectPeer {
+        hash: DhtHash,
+        peer: std::net::SocketAddr,
+    },
+}
+
+impl DiscoveryItem {
+    const fn hash(&self) -> DhtHash {
+        match self {
+            Self::Sampled { hash, .. } | Self::DirectPeer { hash, .. } => *hash,
+        }
+    }
+}
+
+struct GetPeersJob {
+    ticket: InFlightTicket,
+    source_vnode: VirtualNodeId,
+    source_node_addr: CanonicalAddr,
+}
+
+struct MetadataJob {
+    ticket: InFlightTicket,
+    peers: Vec<std::net::SocketAddr>,
+}
+
+struct PersistJob {
+    ticket: InFlightTicket,
+    record: NewTorrentRecord,
+}
+
+enum TriageDispatch {
+    GetPeers(GetPeersJob),
+    Metadata(MetadataJob),
+}
+
+fn push_discovered_nodes(
+    res: &KrpcResponse,
+    tx: &mpsc::Sender<CanonicalAddr>,
+    metrics: &CrawlerMetrics,
+) {
+    for node in &res.nodes {
+        let addr = CanonicalAddr::from_v4(node.addr());
+        if matches!(tx.try_send(addr), Err(mpsc::error::TrySendError::Full(_))) {
+            metrics.inc_discovered_nodes_dropped();
+        }
+    }
+    for node in &res.nodes6 {
+        let addr = CanonicalAddr::from_socket_addr(std::net::SocketAddr::V6(node.addr()));
+        if matches!(tx.try_send(addr), Err(mpsc::error::TrySendError::Full(_))) {
+            metrics.inc_discovered_nodes_dropped();
+        }
+    }
+}
+
+async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|&s| s).await;
+}
+
+async fn send_with_shutdown<T>(
+    tx: &mpsc::Sender<T>,
+    item: T,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    if *shutdown.borrow() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        () = wait_shutdown(shutdown) => false,
+        res = tx.send(item) => res.is_ok(),
+    }
+}
+
+async fn sleep_or_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
+    if *shutdown.borrow() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        () = wait_shutdown(shutdown) => false,
+        () = tokio::time::sleep(duration) => true,
+    }
+}
+
+async fn acquire_permit_or_shutdown(
+    sem: &Arc<Semaphore>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<OwnedSemaphorePermit> {
+    if *shutdown.borrow() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        () = wait_shutdown(shutdown) => None,
+        permit = Arc::clone(sem).acquire_owned() => permit.ok(),
+    }
+}
+
+async fn recv_or_shutdown<T>(
+    rx: &mut mpsc::Receiver<T>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<T> {
+    if *shutdown.borrow() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        () = wait_shutdown(shutdown) => None,
+        item = rx.recv() => item,
+    }
+}
+
+fn reap_join_set(join_set: &mut JoinSet<()>) {
+    while join_set.try_join_next().is_some() {}
+}
+
+async fn drain_join_set_until(join_set: &mut JoinSet<()>, drain_timeout: Duration) -> usize {
+    if join_set.is_empty() {
+        return 0;
+    }
+    let deadline = Instant::now() + drain_timeout;
+    loop {
+        if join_set.is_empty() {
+            return 0;
+        }
+        match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return 0,
+            Err(_) => {
+                let remaining = join_set.len();
+                join_set.shutdown().await;
+                return remaining;
+            }
+        }
+    }
+}
+
+async fn target_rotator_task(
+    rotate_period: Duration,
+    target_tx: watch::Sender<NodeId>,
+    mut shutdown: watch::Receiver<bool>,
+) -> usize {
+    let mut interval = tokio::time::interval_at(Instant::now() + rotate_period, rotate_period);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => break,
+            _ = interval.tick() => {
+                let _ = target_tx.send(random_node_id());
+            }
+        }
+    }
+    0
+}
+
+async fn bootstrap_task<D, F, S, C>(
+    ctx: PipelineCtx<D, F, S, C>,
+    selector: Arc<VnodeSelector>,
+    sem: Arc<Semaphore>,
+    mut shutdown: watch::Receiver<bool>,
+) -> usize
+where
+    D: CrawlerDht,
+    F: CrawlerFetcher,
+    S: CrawlerStore,
+    C: Clock,
+{
+    let mut join_set = JoinSet::new();
+
+    'outer: loop {
+        if *shutdown.borrow() {
+            break;
+        }
+
+        ctx.metrics.inc_bootstrap_runs();
+        let outcome = tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => break,
+            res = ctx.dht.resolve_bootstrap() => res,
+        };
+
+        let mut next_delay = BOOTSTRAP_INTERVAL;
+        match outcome {
+            Err(err) => {
+                tracing::warn!(%err, "bootstrap resolution failed; retrying in 15s");
+                ctx.metrics.inc_bootstrap_errors();
+                next_delay = BOOTSTRAP_RETRY_ON_ERR;
+            }
+            Ok(resolved) => {
+                let mut targets = Vec::new();
+                for &addr in &resolved.v4 {
+                    for &vnode in selector.vnodes_for(IpFamily::V4) {
+                        targets.push((vnode, addr));
+                    }
+                }
+                for &addr in &resolved.v6 {
+                    for &vnode in selector.vnodes_for(IpFamily::V6) {
+                        targets.push((vnode, addr));
+                    }
+                }
+
+                let has_targets = !targets.is_empty();
+                let any_ok = Arc::new(AtomicBool::new(false));
+                for (vnode, addr) in targets {
+                    reap_join_set(&mut join_set);
+                    let Some(permit) = acquire_permit_or_shutdown(&sem, &mut shutdown).await else {
+                        break 'outer;
+                    };
+                    let dht = Arc::clone(&ctx.dht);
+                    let ok_flag = Arc::clone(&any_ok);
+                    join_set.spawn(async move {
+                        let _permit = permit;
+                        if dht.query_ping_on(vnode, addr).await.is_ok() {
+                            ok_flag.store(true, Ordering::Release);
+                        }
+                    });
+                }
+
+                // Wait for this bootstrap wave before checking routing table state or sleeping.
+                while !join_set.is_empty() {
+                    let mut shutdown_triggered = false;
+                    tokio::select! {
+                        biased;
+                        () = wait_shutdown(&mut shutdown) => {
+                            shutdown_triggered = true;
+                        }
+                        _ = join_set.join_next() => {}
+                    }
+                    if shutdown_triggered {
+                        break 'outer;
+                    }
+                }
+
+                if has_targets && !any_ok.load(Ordering::Acquire) {
+                    next_delay = BOOTSTRAP_RETRY_ON_ERR;
+                }
+            }
+        }
+
+        if !sleep_or_shutdown(next_delay, &mut shutdown).await {
+            break;
+        }
+    }
+
+    drain_join_set_until(&mut join_set, ctx.drain_timeout).await
+}
+
+async fn ping_maintenance_task<D, F, S, C>(
+    ctx: PipelineCtx<D, F, S, C>,
+    sem: Arc<Semaphore>,
+    mut shutdown: watch::Receiver<bool>,
+) -> usize
+where
+    D: CrawlerDht,
+    F: CrawlerFetcher,
+    S: CrawlerStore,
+    C: Clock,
+{
+    let mut interval = tokio::time::interval_at(
+        Instant::now() + PING_MAINTENANCE_INTERVAL,
+        PING_MAINTENANCE_INTERVAL,
+    );
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut join_set = JoinSet::new();
+
+    loop {
+        reap_join_set(&mut join_set);
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => break,
+            _ = interval.tick() => {}
+        }
+
+        let candidates = tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => break,
+            nodes = ctx.dht.stale_nodes(64) => nodes,
+        };
+
+        for RoutedNode { owner, node } in candidates {
+            reap_join_set(&mut join_set);
+            let Some(permit) = acquire_permit_or_shutdown(&sem, &mut shutdown).await else {
+                return drain_join_set_until(&mut join_set, ctx.drain_timeout).await;
+            };
+            let dht = Arc::clone(&ctx.dht);
+            join_set.spawn(async move {
+                let _permit = permit;
+                match dht.query_ping_on(owner, node.addr).await {
+                    Err(RpcError::Timeout | RpcError::SendFailed(_)) => {
+                        dht.record_failure_by_id(owner, node.id).await;
+                    }
+                    Ok(_)
+                    | Err(
+                        RpcError::RateLimited
+                        | RpcError::TooManyInFlight
+                        | RpcError::Shutdown
+                        | RpcError::AddressFamilyMismatch { .. }
+                        | RpcError::InvalidVirtualNode(_)
+                        | RpcError::Remote(_),
+                    ) => {}
+                }
+            });
+        }
+    }
+
+    drain_join_set_until(&mut join_set, ctx.drain_timeout).await
+}
+
+async fn find_node_task<D, F, S, C>(
+    ctx: PipelineCtx<D, F, S, C>,
+    sem: Arc<Semaphore>,
+    batch_limit: usize,
+    target_rx: watch::Receiver<NodeId>,
+    discovered_tx: mpsc::Sender<CanonicalAddr>,
+    mut shutdown: watch::Receiver<bool>,
+) -> usize
+where
+    D: CrawlerDht,
+    F: CrawlerFetcher,
+    S: CrawlerStore,
+    C: Clock,
+{
+    let mut join_set = JoinSet::new();
+    let mut pending: Vec<RoutedNode> = Vec::new();
+    let batch_limit = batch_limit.max(1);
+
+    loop {
+        reap_join_set(&mut join_set);
+        let Some(permit) = acquire_permit_or_shutdown(&sem, &mut shutdown).await else {
+            break;
+        };
+
+        if pending.is_empty() {
+            let candidates = tokio::select! {
+                biased;
+                () = wait_shutdown(&mut shutdown) => {
+                    drop(permit);
+                    break;
+                }
+                nodes = ctx.dht.find_node_candidates(batch_limit) => nodes,
+            };
+            if candidates.is_empty() {
+                drop(permit);
+                if !sleep_or_shutdown(EMPTY_CANDIDATE_BACKOFF, &mut shutdown).await {
+                    break;
+                }
+                continue;
+            }
+            pending = candidates;
+            pending.reverse();
+        }
+
+        let Some(RoutedNode { owner, node }) = pending.pop() else {
+            drop(permit);
+            continue;
+        };
+        let sought = *target_rx.borrow();
+        let dht = Arc::clone(&ctx.dht);
+        let tx = discovered_tx.clone();
+        let metrics = Arc::clone(&ctx.metrics);
+
+        join_set.spawn(async move {
+            let _permit = permit;
+            match dht.query_find_node_on(owner, node.addr, sought).await {
+                Ok(res) => push_discovered_nodes(&res, &tx, &metrics),
+                Err(RpcError::Timeout | RpcError::SendFailed(_)) => {
+                    dht.record_failure_by_id(owner, node.id).await;
+                }
+                Err(
+                    RpcError::RateLimited
+                    | RpcError::TooManyInFlight
+                    | RpcError::Shutdown
+                    | RpcError::AddressFamilyMismatch { .. }
+                    | RpcError::InvalidVirtualNode(_)
+                    | RpcError::Remote(_),
+                ) => {}
+            }
+        });
+    }
+
+    drain_join_set_until(&mut join_set, ctx.drain_timeout).await
+}
+
+async fn ping_discovered_task<D, F, S, C>(
+    ctx: PipelineCtx<D, F, S, C>,
+    selector: Arc<VnodeSelector>,
+    sem: Arc<Semaphore>,
+    mut discovered_rx: mpsc::Receiver<CanonicalAddr>,
+    mut shutdown: watch::Receiver<bool>,
+) -> usize
+where
+    D: CrawlerDht,
+    F: CrawlerFetcher,
+    S: CrawlerStore,
+    C: Clock,
+{
+    let mut join_set = JoinSet::new();
+
+    loop {
+        reap_join_set(&mut join_set);
+        let Some(permit) = acquire_permit_or_shutdown(&sem, &mut shutdown).await else {
+            break;
+        };
+        let Some(addr) = recv_or_shutdown(&mut discovered_rx, &mut shutdown).await else {
+            drop(permit);
+            break;
+        };
+        let Some(vnode) = selector.select_round_robin(addr.family()) else {
+            drop(permit);
+            continue;
+        };
+
+        let dht = Arc::clone(&ctx.dht);
+        join_set.spawn(async move {
+            let _permit = permit;
+            let _ = dht.query_ping_on(vnode, addr).await;
+        });
+    }
+
+    drain_join_set_until(&mut join_set, ctx.drain_timeout).await
+}
+
+async fn sample_infohashes_task<D, F, S, C>(
+    ctx: PipelineCtx<D, F, S, C>,
+    sem: Arc<Semaphore>,
+    batch_limit: usize,
+    target_rx: watch::Receiver<NodeId>,
+    discovered_tx: mpsc::Sender<CanonicalAddr>,
+    triage_tx: mpsc::Sender<DiscoveryItem>,
+    mut shutdown: watch::Receiver<bool>,
+) -> usize
+where
+    D: CrawlerDht,
+    F: CrawlerFetcher,
+    S: CrawlerStore,
+    C: Clock,
+{
+    let mut join_set = JoinSet::new();
+    let mut pending: Vec<RoutedNode> = Vec::new();
+    let batch_limit = batch_limit.max(1);
+
+    loop {
+        reap_join_set(&mut join_set);
+        let Some(permit) = acquire_permit_or_shutdown(&sem, &mut shutdown).await else {
+            break;
+        };
+
+        if pending.is_empty() {
+            let candidates = tokio::select! {
+                biased;
+                () = wait_shutdown(&mut shutdown) => {
+                    drop(permit);
+                    break;
+                }
+                nodes = ctx.dht.sample_candidates(batch_limit) => nodes,
+            };
+            if candidates.is_empty() {
+                drop(permit);
+                if !sleep_or_shutdown(EMPTY_CANDIDATE_BACKOFF, &mut shutdown).await {
+                    break;
+                }
+                continue;
+            }
+            pending = candidates;
+            pending.reverse();
+        }
+
+        let Some(routed) = pending.pop() else {
+            drop(permit);
+            continue;
+        };
+        let sought = *target_rx.borrow();
+        let dht = Arc::clone(&ctx.dht);
+        let disc_tx = discovered_tx.clone();
+        let tri_tx = triage_tx.clone();
+        let metrics = Arc::clone(&ctx.metrics);
+        let mut child_shutdown = shutdown.clone();
+
+        join_set.spawn(async move {
+            let _permit = permit;
+            let result = dht
+                .query_sample_infohashes_on(routed.owner, routed.node.addr, sought)
+                .await;
+            handle_sample_rpc(
+                &*dht,
+                routed,
+                result,
+                &disc_tx,
+                &tri_tx,
+                &metrics,
+                &mut child_shutdown,
+            )
+            .await;
+        });
+    }
+
+    drain_join_set_until(&mut join_set, ctx.drain_timeout).await
+}
+
+async fn handle_sample_rpc<D: CrawlerDht>(
+    dht: &D,
+    routed: RoutedNode,
+    result: Result<KrpcResponse, RpcError>,
+    disc_tx: &mpsc::Sender<CanonicalAddr>,
+    tri_tx: &mpsc::Sender<DiscoveryItem>,
+    metrics: &CrawlerMetrics,
+    shutdown: &mut watch::Receiver<bool>,
+) {
+    let RoutedNode { owner, node } = routed;
+    match result {
+        Ok(res) => {
+            push_discovered_nodes(&res, disc_tx, metrics);
+            match res.samples {
+                None => {
+                    dht.record_bep51_outcome(owner, node.id, Bep51Outcome::Unsupported)
+                        .await;
+                }
+                Some(hashes) if hashes.is_empty() => {
+                    dht.record_bep51_outcome(
+                        owner,
+                        node.id,
+                        Bep51Outcome::Sampled {
+                            remote_interval: res.interval,
+                            new_hashes_found: 0,
+                        },
+                    )
+                    .await;
+                }
+                Some(hashes) => {
+                    metrics.add_samples_received(u64::try_from(hashes.len()).unwrap_or(u64::MAX));
+                    let tracker = Arc::new(SampleBatchTracker {
+                        owner,
+                        id: node.id,
+                        remote_interval: res.interval,
+                        remaining: AtomicUsize::new(hashes.len()),
+                        new_found: AtomicUsize::new(0),
+                        had_triage_error: AtomicBool::new(false),
+                    });
+                    for hash in hashes {
+                        let item = DiscoveryItem::Sampled {
+                            hash,
+                            source_vnode: owner,
+                            source_node_addr: node.addr,
+                            tracker: Arc::clone(&tracker),
+                        };
+                        if !send_with_shutdown(tri_tx, item, shutdown).await {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Err(RpcError::Remote(krpc_err)) => {
+            let outcome = if krpc_err.code == KrpcErrorCode::MethodUnknown {
+                Bep51Outcome::Unsupported
+            } else {
+                Bep51Outcome::Sampled {
+                    remote_interval: None,
+                    new_hashes_found: 0,
+                }
+            };
+            dht.record_bep51_outcome(owner, node.id, outcome).await;
+        }
+        Err(RpcError::Timeout | RpcError::SendFailed(_)) => {
+            dht.record_failure_by_id(owner, node.id).await;
+        }
+        Err(
+            RpcError::RateLimited
+            | RpcError::TooManyInFlight
+            | RpcError::Shutdown
+            | RpcError::AddressFamilyMismatch { .. }
+            | RpcError::InvalidVirtualNode(_),
+        ) => {}
+    }
+}
+
+async fn passive_harvest_task(
+    enabled: bool,
+    mut passive_rx: mpsc::Receiver<PassiveEvent>,
+    triage_tx: mpsc::Sender<DiscoveryItem>,
+    metrics: Arc<CrawlerMetrics>,
+    mut shutdown: watch::Receiver<bool>,
+) -> usize {
+    while let Some(event) = recv_or_shutdown(&mut passive_rx, &mut shutdown).await {
+        match event {
+            PassiveEvent::AnnouncePeer {
+                info_hash,
+                peer,
+                vnode: _,
+            } => {
+                if !enabled {
+                    continue;
+                }
+                metrics.inc_passive_announces_received();
+                let item = DiscoveryItem::DirectPeer {
+                    hash: info_hash,
+                    peer: peer.to_socket_addr(),
+                };
+                if !send_with_shutdown(&triage_tx, item, &mut shutdown).await {
+                    break;
+                }
+            }
+        }
+    }
+    0
+}
+
+fn mark_error_trackers(
+    items: Vec<DiscoveryItem>,
+    completed_with_new: &mut Vec<Arc<SampleBatchTracker>>,
+) {
+    for item in items {
+        if let DiscoveryItem::Sampled { tracker, .. } = item {
+            tracker.had_triage_error.store(true, Ordering::Release);
+            if tracker.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+                && tracker.new_found.load(Ordering::Acquire) > 0
+            {
+                completed_with_new.push(tracker);
+            }
+        }
+    }
+}
+
+async fn report_completed_trackers<D: CrawlerDht>(dht: &D, trackers: Vec<Arc<SampleBatchTracker>>) {
+    for tracker in trackers {
+        let new_found = tracker.new_found.load(Ordering::Acquire);
+        let had_err = tracker.had_triage_error.load(Ordering::Acquire);
+        if had_err && new_found == 0 {
+            continue;
+        }
+        dht.record_bep51_outcome(
+            tracker.owner,
+            tracker.id,
+            Bep51Outcome::Sampled {
+                remote_interval: tracker.remote_interval,
+                new_hashes_found: new_found,
+            },
+        )
+        .await;
+    }
+}
+
+async fn triage_task<D, F, S, C>(
+    ctx: PipelineCtx<D, F, S, C>,
+    batch_size: std::num::NonZeroUsize,
+    batch_wait: Duration,
+    mut triage_rx: mpsc::Receiver<DiscoveryItem>,
+    get_peers_tx: mpsc::Sender<GetPeersJob>,
+    metadata_tx: mpsc::Sender<MetadataJob>,
+    mut shutdown: watch::Receiver<bool>,
+) -> usize
+where
+    D: CrawlerDht,
+    F: CrawlerFetcher,
+    S: CrawlerStore,
+    C: Clock,
+{
+    let releaser: Arc<dyn Fn(DhtHash) + Send + Sync> = {
+        let store = Arc::clone(&ctx.store);
+        Arc::new(move |hash| {
+            let _ = store.release_in_flight(hash);
+        })
+    };
+
+    while let Some(items) =
+        next_batch_until_shutdown(&mut triage_rx, batch_size, batch_wait, &mut shutdown).await
+    {
+        let hashes: Vec<DhtHash> = items.iter().map(DiscoveryItem::hash).collect();
+        match ctx.store.triage_batch(&hashes, ctx.clock.now_unix()).await {
+            Err(err) => {
+                tracing::warn!(%err, batch_len = items.len(), "triage_batch failed");
+                ctx.metrics.inc_triage_errors();
+                let mut completed = Vec::new();
+                mark_error_trackers(items, &mut completed);
+                report_completed_trackers(&*ctx.dht, completed).await;
+                if !sleep_or_shutdown(TRANSIENT_ERROR_BACKOFF, &mut shutdown).await {
+                    break;
+                }
+            }
+            Ok(decisions) if decisions.len() != items.len() => {
+                tracing::error!(
+                    expected = items.len(),
+                    actual = decisions.len(),
+                    "triage_batch returned mismatched decision count"
+                );
+                ctx.metrics.inc_triage_errors();
+                for (hash, decision) in decisions {
+                    if matches!(decision, TriageDecision::Fetch) {
+                        let _ = ctx.store.release_in_flight(hash);
+                    }
+                }
+                let mut completed = Vec::new();
+                mark_error_trackers(items, &mut completed);
+                report_completed_trackers(&*ctx.dht, completed).await;
+            }
+            Ok(decisions) => {
+                let (dispatches, completed) =
+                    materialize_triage_dispatches(items, decisions, &releaser, &ctx.metrics);
+                report_completed_trackers(&*ctx.dht, completed).await;
+
+                for dispatch in dispatches {
+                    let sent = match dispatch {
+                        TriageDispatch::GetPeers(job) => {
+                            send_with_shutdown(&get_peers_tx, job, &mut shutdown).await
+                        }
+                        TriageDispatch::Metadata(job) => {
+                            send_with_shutdown(&metadata_tx, job, &mut shutdown).await
+                        }
+                    };
+                    if !sent {
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+fn materialize_triage_dispatches(
+    items: Vec<DiscoveryItem>,
+    decisions: Vec<(DhtHash, TriageDecision)>,
+    releaser: &Arc<dyn Fn(DhtHash) + Send + Sync>,
+    metrics: &CrawlerMetrics,
+) -> (Vec<TriageDispatch>, Vec<Arc<SampleBatchTracker>>) {
+    // Synchronously materialize every InFlightTicket before any .await so
+    // cancellation or shutdown can never leak an in-flight hash.
+    let mut new_count: u64 = 0;
+    let mut known_count: u64 = 0;
+    let mut skipped_count: u64 = 0;
+    let mut dispatches = Vec::new();
+    let mut completed = Vec::new();
+
+    for (item, (_hash, decision)) in items.into_iter().zip(decisions) {
+        let hash = item.hash();
+        match decision {
+            TriageDecision::Fetch => {
+                new_count += 1;
+                let ticket = InFlightTicket::new(hash, Arc::clone(releaser));
+                match item {
+                    DiscoveryItem::Sampled {
+                        source_vnode,
+                        source_node_addr,
+                        tracker,
+                        ..
+                    } => {
+                        tracker.new_found.fetch_add(1, Ordering::AcqRel);
+                        dispatches.push(TriageDispatch::GetPeers(GetPeersJob {
+                            ticket,
+                            source_vnode,
+                            source_node_addr,
+                        }));
+                        if tracker.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            completed.push(tracker);
+                        }
+                    }
+                    DiscoveryItem::DirectPeer { peer, .. } => {
+                        dispatches.push(TriageDispatch::Metadata(MetadataJob {
+                            ticket,
+                            peers: vec![peer],
+                        }));
+                    }
+                }
+            }
+            TriageDecision::SkipKnown(_) => {
+                known_count += 1;
+                if let DiscoveryItem::Sampled { tracker, .. } = item
+                    && tracker.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+                {
+                    completed.push(tracker);
+                }
+            }
+            TriageDecision::SkipInFlight
+            | TriageDecision::SkipBanned
+            | TriageDecision::SkipCoolingDown { .. } => {
+                skipped_count += 1;
+                if let DiscoveryItem::Sampled { tracker, .. } = item
+                    && tracker.remaining.fetch_sub(1, Ordering::AcqRel) == 1
+                {
+                    completed.push(tracker);
+                }
+            }
+        }
+    }
+
+    metrics.add_triaged_new(new_count);
+    metrics.add_triaged_known(known_count);
+    metrics.add_triaged_skipped(skipped_count);
+
+    (dispatches, completed)
+}
+
+async fn get_peers_task<D, F, S, C>(
+    ctx: PipelineCtx<D, F, S, C>,
+    sem: Arc<Semaphore>,
+    mut get_peers_rx: mpsc::Receiver<GetPeersJob>,
+    discovered_tx: mpsc::Sender<CanonicalAddr>,
+    metadata_tx: mpsc::Sender<MetadataJob>,
+    failed_tx: mpsc::Sender<InFlightTicket>,
+    mut shutdown: watch::Receiver<bool>,
+) -> usize
+where
+    D: CrawlerDht,
+    F: CrawlerFetcher,
+    S: CrawlerStore,
+    C: Clock,
+{
+    let mut join_set = JoinSet::new();
+
+    loop {
+        reap_join_set(&mut join_set);
+        let Some(permit) = acquire_permit_or_shutdown(&sem, &mut shutdown).await else {
+            break;
+        };
+        let Some(job) = recv_or_shutdown(&mut get_peers_rx, &mut shutdown).await else {
+            drop(permit);
+            break;
+        };
+
+        let dht = Arc::clone(&ctx.dht);
+        let metrics = Arc::clone(&ctx.metrics);
+        let disc_tx = discovered_tx.clone();
+        let meta_tx = metadata_tx.clone();
+        let fail_tx = failed_tx.clone();
+        let mut child_shutdown = shutdown.clone();
+
+        join_set.spawn(async move {
+            let _permit = permit;
+            let hash = job.ticket.hash();
+            match dht
+                .query_get_peers_on(job.source_vnode, job.source_node_addr, hash)
+                .await
+            {
+                Ok(res) => {
+                    push_discovered_nodes(&res, &disc_tx, &metrics);
+                    if res.values.is_empty() {
+                        metrics.inc_get_peers_empty();
+                        let _ = fail_tx.send(job.ticket).await;
+                    } else {
+                        metrics.inc_get_peers_ok();
+                        let _ = send_with_shutdown(
+                            &meta_tx,
+                            MetadataJob {
+                                ticket: job.ticket,
+                                peers: res.values,
+                            },
+                            &mut child_shutdown,
+                        )
+                        .await;
+                    }
+                }
+                Err(RpcError::Timeout | RpcError::SendFailed(_)) => {
+                    dht.record_failure_by_addr(job.source_vnode, job.source_node_addr)
+                        .await;
+                    let _ = fail_tx.send(job.ticket).await;
+                }
+                Err(RpcError::Remote(_)) => {
+                    let _ = fail_tx.send(job.ticket).await;
+                }
+                Err(
+                    RpcError::RateLimited
+                    | RpcError::TooManyInFlight
+                    | RpcError::Shutdown
+                    | RpcError::AddressFamilyMismatch { .. }
+                    | RpcError::InvalidVirtualNode(_),
+                ) => {
+                    drop(job.ticket);
+                }
+            }
+        });
+    }
+
+    drain_join_set_until(&mut join_set, ctx.drain_timeout).await
+}
+
+struct MetadataSinks {
+    persist: mpsc::Sender<PersistJob>,
+    failed: mpsc::Sender<InFlightTicket>,
+    banned: mpsc::Sender<InFlightTicket>,
+}
+
+async fn metadata_fetch_task<D, F, S, C>(
+    ctx: PipelineCtx<D, F, S, C>,
+    filter_cfg: FilterConfigResolved,
+    sem: Arc<Semaphore>,
+    mut metadata_rx: mpsc::Receiver<MetadataJob>,
+    sinks: MetadataSinks,
+    mut shutdown: watch::Receiver<bool>,
+) -> usize
+where
+    D: CrawlerDht,
+    F: CrawlerFetcher,
+    S: CrawlerStore,
+    C: Clock,
+{
+    let mut join_set = JoinSet::new();
+
+    loop {
+        reap_join_set(&mut join_set);
+        let Some(permit) = acquire_permit_or_shutdown(&sem, &mut shutdown).await else {
+            break;
+        };
+        let Some(job) = recv_or_shutdown(&mut metadata_rx, &mut shutdown).await else {
+            drop(permit);
+            break;
+        };
+
+        let fetcher = Arc::clone(&ctx.fetcher);
+        let clock = Arc::clone(&ctx.clock);
+        let metrics = Arc::clone(&ctx.metrics);
+        let filter_cfg = filter_cfg.clone();
+        let pers_tx = sinks.persist.clone();
+        let fail_tx = sinks.failed.clone();
+        let ban_tx = sinks.banned.clone();
+
+        join_set.spawn(async move {
+            let _permit = permit;
+            let hash = job.ticket.hash();
+            match fetcher.fetch(hash, &job.peers).await {
+                FetchOutcome::Success { torrent, .. } => {
+                    metrics.inc_metadata_fetched();
+                    match evaluate_filter(&torrent, &filter_cfg) {
+                        FilterOutcome::Accept => {
+                            let peer_count = u32::try_from(job.peers.len()).unwrap_or(u32::MAX);
+                            match NewTorrentRecord::from_parsed_torrent(
+                                &torrent,
+                                clock.now_unix(),
+                                peer_count,
+                            ) {
+                                Ok(record) => {
+                                    let _ = pers_tx
+                                        .send(PersistJob {
+                                            ticket: job.ticket,
+                                            record,
+                                        })
+                                        .await;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%hash, %err, "NewTorrentRecord validation failed");
+                                    metrics.inc_invalid_record_errors();
+                                    let _ = ban_tx.send(job.ticket).await;
+                                }
+                            }
+                        }
+                        FilterOutcome::Reject(reason) => {
+                            match reason {
+                                FilterRejectReason::Private => metrics.inc_filter_rejected_private(),
+                                FilterRejectReason::NameTooShort => {
+                                    metrics.inc_filter_rejected_name_short();
+                                }
+                                FilterRejectReason::TotalSizeTooSmall => {
+                                    metrics.inc_filter_rejected_size_small();
+                                }
+                            }
+                            let _ = ban_tx.send(job.ticket).await;
+                        }
+                    }
+                }
+                FetchOutcome::InvalidMetainfo { .. } => {
+                    metrics.inc_metadata_failed();
+                    let _ = ban_tx.send(job.ticket).await;
+                }
+                FetchOutcome::RateLimited { .. } => {
+                    metrics.inc_metadata_rate_limited();
+                    drop(job.ticket);
+                }
+                FetchOutcome::NoUsablePeers | FetchOutcome::Failed { .. } => {
+                    metrics.inc_metadata_failed();
+                    let _ = fail_tx.send(job.ticket).await;
+                }
+            }
+        });
+    }
+
+    drain_join_set_until(&mut join_set, ctx.drain_timeout).await
+}
+
+async fn persist_task<D, F, S, C>(
+    ctx: PipelineCtx<D, F, S, C>,
+    batch_size: std::num::NonZeroUsize,
+    batch_wait: Duration,
+    mut persist_rx: mpsc::Receiver<PersistJob>,
+    mut shutdown: watch::Receiver<bool>,
+) where
+    D: CrawlerDht,
+    F: CrawlerFetcher,
+    S: CrawlerStore,
+    C: Clock,
+{
+    while let Some(batch) = next_batch(&mut persist_rx, batch_size, batch_wait).await {
+        let (tickets, records): (Vec<_>, Vec<_>) =
+            batch.into_iter().map(|j| (j.ticket, j.record)).unzip();
+        match ctx.store.persist_batch(&records).await {
+            Ok(outcome) => {
+                for ticket in tickets {
+                    let _ = ticket.disarm();
+                }
+                ctx.metrics.add_torrents_persisted(
+                    u64::try_from(outcome.inserted.len()).unwrap_or(u64::MAX),
+                );
+            }
+            Err(err) => {
+                tracing::warn!(%err, batch_len = records.len(), "persist_batch failed");
+                ctx.metrics.inc_persist_errors();
+                drop(tickets);
+                if !*shutdown.borrow() {
+                    let _ = sleep_or_shutdown(TRANSIENT_ERROR_BACKOFF, &mut shutdown).await;
+                }
+            }
+        }
+    }
+}
+
+async fn failed_task<D, F, S, C>(
+    ctx: PipelineCtx<D, F, S, C>,
+    batch_size: std::num::NonZeroUsize,
+    batch_wait: Duration,
+    backoff: BackoffPolicy,
+    mut failed_rx: mpsc::Receiver<InFlightTicket>,
+    mut shutdown: watch::Receiver<bool>,
+) where
+    D: CrawlerDht,
+    F: CrawlerFetcher,
+    S: CrawlerStore,
+    C: Clock,
+{
+    while let Some(tickets) = next_batch(&mut failed_rx, batch_size, batch_wait).await {
+        let hashes: Vec<DhtHash> = tickets.iter().map(InFlightTicket::hash).collect();
+        match ctx
+            .store
+            .record_fetch_failed_batch(&hashes, &backoff, ctx.clock.now_unix())
+            .await
+        {
+            Ok(()) => {
+                for ticket in tickets {
+                    let _ = ticket.disarm();
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, batch_len = hashes.len(), "record_fetch_failed_batch failed");
+                ctx.metrics.inc_failed_batch_errors();
+                drop(tickets);
+                if !*shutdown.borrow() {
+                    let _ = sleep_or_shutdown(TRANSIENT_ERROR_BACKOFF, &mut shutdown).await;
+                }
+            }
+        }
+    }
+}
+
+async fn banned_task<D, F, S, C>(
+    ctx: PipelineCtx<D, F, S, C>,
+    batch_size: std::num::NonZeroUsize,
+    batch_wait: Duration,
+    mut banned_rx: mpsc::Receiver<InFlightTicket>,
+    mut shutdown: watch::Receiver<bool>,
+) where
+    D: CrawlerDht,
+    F: CrawlerFetcher,
+    S: CrawlerStore,
+    C: Clock,
+{
+    while let Some(tickets) = next_batch(&mut banned_rx, batch_size, batch_wait).await {
+        let hashes: Vec<DhtHash> = tickets.iter().map(InFlightTicket::hash).collect();
+        match ctx
+            .store
+            .record_banned_batch(&hashes, ctx.clock.now_unix())
+            .await
+        {
+            Ok(()) => {
+                for ticket in tickets {
+                    let _ = ticket.disarm();
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, batch_len = hashes.len(), "record_banned_batch failed");
+                ctx.metrics.inc_banned_batch_errors();
+                drop(tickets);
+                if !*shutdown.borrow() {
+                    let _ = sleep_or_shutdown(TRANSIENT_ERROR_BACKOFF, &mut shutdown).await;
+                }
+            }
+        }
+    }
+}
+
+async fn housekeeping_task<D, F, S, C>(
+    ctx: PipelineCtx<D, F, S, C>,
+    stats_flush_interval: Duration,
+    wal_checkpoint_interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) -> usize
+where
+    D: CrawlerDht,
+    F: CrawlerFetcher,
+    S: CrawlerStore,
+    C: Clock,
+{
+    let mut stats_interval =
+        tokio::time::interval_at(Instant::now() + stats_flush_interval, stats_flush_interval);
+    stats_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    let mut ckpt_interval = tokio::time::interval_at(
+        Instant::now() + wal_checkpoint_interval,
+        wal_checkpoint_interval,
+    );
+    ckpt_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => break,
+            _ = stats_interval.tick() => {
+                match ctx.store.flush_stats().await {
+                    Ok(flushed) => {
+                        ctx.metrics.add_stats_flushed(u64::try_from(flushed).unwrap_or(u64::MAX));
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "housekeeping flush_stats failed");
+                        ctx.metrics.inc_stats_flush_errors();
+                    }
+                }
+            }
+            _ = ckpt_interval.tick() => {
+                if let Err(err) = ctx.store.wal_checkpoint_passive().await {
+                    tracing::warn!(%err, "housekeeping wal_checkpoint_passive failed");
+                    ctx.metrics.inc_wal_checkpoint_errors();
+                }
+            }
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::io;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
+
+    use bt_config::{
+        ApiConfigResolved, BackoffMultiplier, CrawlerConfigResolved, DhtConfigResolved,
+        FjallConfigResolved, IpFamilies, Ipv4DhtEndpoint, Ipv6DhtEndpoint, LogLevel,
+        LoggingConfigResolved, MemorySizeMb, MetadataSizeLimit, MetainfoConfigResolved,
+        PeerTransports, PositiveF64, RateLimit, SqliteConfigResolved, SqlitePageSize,
+        SqliteSynchronous, StorageConfigResolved, TcpTransportConfig, TriageCacheConfigResolved,
+    };
+    use bt_dht::{Bep51Support, BootstrapOutcome, DhtError, NodeSnapshot};
+    use bt_metainfo::TransportKind;
+    use bt_protocol::infohash::{InfoHash, InfoHashV1, InfoHashV2};
+    use bt_protocol::krpc::{CompactNodeV4, CompactNodeV6, KrpcError};
+    use bt_protocol::metainfo::{MetainfoError, ParsedTorrent, TorrentFilesLayout};
+    use bt_store::{PersistBatchOutcome, TorrentId};
+
+    use super::*;
+
+    fn nz(n: usize) -> NonZeroUsize {
+        NonZeroUsize::new(n).expect("non-zero")
+    }
+
+    fn test_rate_limit() -> RateLimit {
+        RateLimit::new(
+            PositiveF64::new(100.0, "rps").unwrap(),
+            NonZeroU32::new(100).unwrap(),
+        )
+    }
+
+    fn test_config() -> ResolvedConfig {
+        let root = PathBuf::from("/tmp/bt-crawler-test");
+        ResolvedConfig {
+            storage: StorageConfigResolved {
+                data_dir: root.clone(),
+                metadata_db_path: root.join("metadata.db"),
+                derived_dir: root.join("derived"),
+                sqlite: SqliteConfigResolved {
+                    page_size: SqlitePageSize::B4096,
+                    synchronous: SqliteSynchronous::Full,
+                    persist_batch_size: nz(4),
+                    persist_batch_interval: Duration::from_millis(50),
+                    wal_checkpoint_interval: Duration::from_secs(300),
+                },
+                fjall: FjallConfigResolved {
+                    cache_size: MemorySizeMb::new(16, "cache_mb").unwrap(),
+                    write_buffer_size: MemorySizeMb::new(16, "wb_mb").unwrap(),
+                    compaction_workers: nz(1),
+                    stats_flush_interval: Duration::from_secs(300),
+                },
+                triage_cache: TriageCacheConfigResolved {
+                    memory_size: MemorySizeMb::new(1, "triage_mb").unwrap(),
+                },
+            },
+            dht: DhtConfigResolved {
+                ip_families: IpFamilies::DualStack {
+                    v4: Ipv4DhtEndpoint::default(),
+                    v6: Ipv6DhtEndpoint::default(),
+                },
+                virtual_nodes_per_family: NonZeroU16::new(1).unwrap(),
+                enable_bep42: true,
+                bootstrap_nodes: Vec::new(),
+                k_bucket_size: nz(8),
+                max_nodes_per_family: nz(100),
+                query_timeout: Duration::from_secs(2),
+                outbound_per_ip_limit: test_rate_limit(),
+                inbound_global_limit: test_rate_limit(),
+                inbound_per_ip_limit: test_rate_limit(),
+                bep51_interval_clamp: Duration::from_secs(60),
+                bep51_zero_yield_backoff: Duration::from_secs(60),
+                find_node_target_rotate: Duration::from_secs(10),
+                enable_incoming_announce_harvesting: true,
+            },
+            metainfo: MetainfoConfigResolved {
+                transports: PeerTransports::TcpOnly(TcpTransportConfig {
+                    connect_timeout: Duration::from_secs(2),
+                }),
+                fetch_timeout: Duration::from_secs(2),
+                max_metadata_size: MetadataSizeLimit::new(1024 * 1024).unwrap(),
+                hedged_peers_in_flight: nz(2),
+                max_peers_per_torrent: nz(8),
+                per_ip_limit: test_rate_limit(),
+            },
+            crawler: CrawlerConfigResolved {
+                find_node_concurrency: nz(4),
+                sample_concurrency: nz(4),
+                get_peers_concurrency: nz(4),
+                metadata_fetch_concurrency: nz(4),
+                channel_capacity: nz(64),
+                triage_batch_size: nz(4),
+                triage_batch_wait: Duration::from_millis(20),
+                failed_hash_backoff: BackoffPolicy::new(
+                    Duration::from_secs(60),
+                    Duration::from_secs(3600),
+                    BackoffMultiplier::new(2.0, "mult").unwrap(),
+                    NonZeroU32::new(5).unwrap(),
+                )
+                .unwrap(),
+                filter: FilterConfigResolved {
+                    max_files_per_torrent: 50,
+                    min_name_length: 2,
+                    min_total_size_bytes: 100,
+                    reject_invalid_utf8: false,
+                    enable_bep47_padding_filter: true,
+                    allow_private: false,
+                },
+            },
+            api: ApiConfigResolved::Disabled,
+            logging: LoggingConfigResolved {
+                level: LogLevel::Info,
+                json_format: false,
+            },
+        }
+    }
+
+    fn empty_krpc_response(id: NodeId) -> KrpcResponse {
+        KrpcResponse {
+            id,
+            token: None,
+            nodes: Vec::new(),
+            nodes6: Vec::new(),
+            values: Vec::new(),
+            samples: None,
+            interval: None,
+            num: None,
+        }
+    }
+
+    fn make_routed_node(vnode: VirtualNodeId, id_byte: u8, addr: CanonicalAddr) -> RoutedNode {
+        let now = std::time::Instant::now();
+        RoutedNode {
+            owner: vnode,
+            node: NodeSnapshot {
+                id: NodeId::new([id_byte; 20]),
+                addr,
+                bep42_verified: true,
+                bep51_support: Bep51Support::Unknown,
+                last_responded_at: now,
+                next_sample_at: now,
+                consecutive_failures: 0,
+            },
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeDhtState {
+        vnodes: Vec<VirtualNodeId>,
+        sample_candidates: VecDeque<RoutedNode>,
+        find_node_candidates: VecDeque<RoutedNode>,
+        stale_nodes: VecDeque<RoutedNode>,
+        sample_responses: HashMap<(VirtualNodeId, CanonicalAddr), Result<KrpcResponse, RpcError>>,
+        find_node_responses:
+            HashMap<(VirtualNodeId, CanonicalAddr), Result<KrpcResponse, RpcError>>,
+        get_peers_responses:
+            HashMap<(VirtualNodeId, CanonicalAddr, DhtHash), Result<KrpcResponse, RpcError>>,
+        ping_responses: HashMap<(VirtualNodeId, CanonicalAddr), Result<KrpcResponse, RpcError>>,
+        pings_called: Vec<(VirtualNodeId, CanonicalAddr)>,
+        get_peers_called: Vec<(VirtualNodeId, CanonicalAddr, DhtHash)>,
+        bep51_outcomes: Vec<(VirtualNodeId, NodeId, Bep51Outcome)>,
+        failures_by_id: Vec<(VirtualNodeId, NodeId)>,
+        failures_by_addr: Vec<(VirtualNodeId, CanonicalAddr)>,
+        ping_delay: Option<Duration>,
+    }
+
+    #[derive(Default)]
+    struct FakeCrawlerDht {
+        state: Mutex<FakeDhtState>,
+    }
+
+    impl FakeCrawlerDht {
+        fn with_vnodes(vnodes: Vec<VirtualNodeId>) -> Self {
+            let dht = Self::default();
+            dht.state.lock().unwrap().vnodes = vnodes;
+            dht
+        }
+    }
+
+    impl CrawlerDht for FakeCrawlerDht {
+        fn vnodes(&self) -> Vec<VirtualNodeId> {
+            self.state.lock().unwrap().vnodes.clone()
+        }
+
+        fn resolve_bootstrap(&self) -> impl Future<Output = Result<BootstrapOutcome, DhtError>> {
+            std::future::ready(Ok(BootstrapOutcome::default()))
+        }
+
+        async fn query_ping_on(
+            &self,
+            vnode: VirtualNodeId,
+            target: CanonicalAddr,
+        ) -> Result<KrpcResponse, RpcError> {
+            let (resp, delay) = {
+                let mut g = self.state.lock().unwrap();
+                g.pings_called.push((vnode, target));
+                let r = g
+                    .ping_responses
+                    .remove(&(vnode, target))
+                    .unwrap_or_else(|| Ok(empty_krpc_response(NodeId::new([1; 20]))));
+                (r, g.ping_delay)
+            };
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            resp
+        }
+
+        fn query_find_node_on(
+            &self,
+            vnode: VirtualNodeId,
+            target: CanonicalAddr,
+            _sought: NodeId,
+        ) -> impl Future<Output = Result<KrpcResponse, RpcError>> {
+            let mut g = self.state.lock().unwrap();
+            std::future::ready(
+                g.find_node_responses
+                    .remove(&(vnode, target))
+                    .unwrap_or_else(|| Ok(empty_krpc_response(NodeId::new([2; 20])))),
+            )
+        }
+
+        fn query_get_peers_on(
+            &self,
+            vnode: VirtualNodeId,
+            target: CanonicalAddr,
+            info_hash: DhtHash,
+        ) -> impl Future<Output = Result<KrpcResponse, RpcError>> {
+            let mut g = self.state.lock().unwrap();
+            g.get_peers_called.push((vnode, target, info_hash));
+            std::future::ready(
+                g.get_peers_responses
+                    .remove(&(vnode, target, info_hash))
+                    .unwrap_or_else(|| Ok(empty_krpc_response(NodeId::new([3; 20])))),
+            )
+        }
+
+        fn query_sample_infohashes_on(
+            &self,
+            vnode: VirtualNodeId,
+            target: CanonicalAddr,
+            _sought: NodeId,
+        ) -> impl Future<Output = Result<KrpcResponse, RpcError>> {
+            let mut g = self.state.lock().unwrap();
+            std::future::ready(
+                g.sample_responses
+                    .remove(&(vnode, target))
+                    .unwrap_or_else(|| Ok(empty_krpc_response(NodeId::new([4; 20])))),
+            )
+        }
+
+        fn sample_candidates(&self, limit: usize) -> impl Future<Output = Vec<RoutedNode>> {
+            let mut g = self.state.lock().unwrap();
+            let mut out = Vec::new();
+            while out.len() < limit {
+                let Some(n) = g.sample_candidates.pop_front() else {
+                    break;
+                };
+                out.push(n);
+            }
+            std::future::ready(out)
+        }
+
+        fn find_node_candidates(&self, limit: usize) -> impl Future<Output = Vec<RoutedNode>> {
+            let mut g = self.state.lock().unwrap();
+            let mut out = Vec::new();
+            while out.len() < limit {
+                let Some(n) = g.find_node_candidates.pop_front() else {
+                    break;
+                };
+                out.push(n);
+            }
+            std::future::ready(out)
+        }
+
+        fn stale_nodes(&self, limit: usize) -> impl Future<Output = Vec<RoutedNode>> {
+            let mut g = self.state.lock().unwrap();
+            let mut out = Vec::new();
+            while out.len() < limit {
+                let Some(n) = g.stale_nodes.pop_front() else {
+                    break;
+                };
+                out.push(n);
+            }
+            std::future::ready(out)
+        }
+
+        fn record_bep51_outcome(
+            &self,
+            vnode: VirtualNodeId,
+            id: NodeId,
+            outcome: Bep51Outcome,
+        ) -> impl Future<Output = ()> {
+            self.state
+                .lock()
+                .unwrap()
+                .bep51_outcomes
+                .push((vnode, id, outcome));
+            std::future::ready(())
+        }
+
+        fn record_failure_by_id(
+            &self,
+            vnode: VirtualNodeId,
+            id: NodeId,
+        ) -> impl Future<Output = ()> {
+            self.state.lock().unwrap().failures_by_id.push((vnode, id));
+            std::future::ready(())
+        }
+
+        fn record_failure_by_addr(
+            &self,
+            vnode: VirtualNodeId,
+            addr: CanonicalAddr,
+        ) -> impl Future<Output = ()> {
+            self.state
+                .lock()
+                .unwrap()
+                .failures_by_addr
+                .push((vnode, addr));
+            std::future::ready(())
+        }
+    }
+
+    enum FakeFetchBehavior {
+        Outcome(FetchOutcome),
+        HangForever,
+    }
+
+    #[derive(Default)]
+    struct FakeFetcherState {
+        behaviors: HashMap<DhtHash, FakeFetchBehavior>,
+        calls: Vec<(DhtHash, Vec<SocketAddr>)>,
+        started_tx: HashMap<DhtHash, tokio::sync::oneshot::Sender<()>>,
+        done_tx: HashMap<DhtHash, tokio::sync::oneshot::Sender<()>>,
+    }
+
+    #[derive(Default)]
+    struct FakeCrawlerFetcher {
+        state: Mutex<FakeFetcherState>,
+    }
+
+    impl CrawlerFetcher for FakeCrawlerFetcher {
+        async fn fetch(&self, expected_dht_hash: DhtHash, peers: &[SocketAddr]) -> FetchOutcome {
+            let (behavior, started, done) = {
+                let mut g = self.state.lock().unwrap();
+                g.calls.push((expected_dht_hash, peers.to_vec()));
+                let started = g.started_tx.remove(&expected_dht_hash);
+                let done = g.done_tx.remove(&expected_dht_hash);
+                let behavior = g
+                    .behaviors
+                    .remove(&expected_dht_hash)
+                    .unwrap_or(FakeFetchBehavior::Outcome(FetchOutcome::NoUsablePeers));
+                (behavior, started, done)
+            };
+            if let Some(tx) = started {
+                let _ = tx.send(());
+            }
+            match behavior {
+                FakeFetchBehavior::Outcome(outcome) => {
+                    if let Some(tx) = done {
+                        let _ = tx.send(());
+                    }
+                    outcome
+                }
+                FakeFetchBehavior::HangForever => {
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeStoreState {
+        in_flight: HashSet<DhtHash>,
+        known: HashMap<DhtHash, TorrentId>,
+        banned: Vec<DhtHash>,
+        failed: Vec<DhtHash>,
+        persisted: Vec<NewTorrentRecord>,
+        triage_errors_remaining: usize,
+        persist_errors_remaining: usize,
+        next_id: u64,
+        flush_calls: usize,
+        wal_checkpoint_calls: usize,
+        sync_calls: usize,
+        fail_sync: bool,
+    }
+
+    #[derive(Default)]
+    struct FakeCrawlerStore {
+        state: Mutex<FakeStoreState>,
+    }
+
+    impl FakeCrawlerStore {
+        fn snapshot_in_flight(&self) -> HashSet<DhtHash> {
+            self.state.lock().unwrap().in_flight.clone()
+        }
+    }
+
+    impl CrawlerStore for FakeCrawlerStore {
+        fn triage_batch(
+            &self,
+            hashes: &[DhtHash],
+            _now_unix: u64,
+        ) -> impl Future<Output = Result<Vec<(DhtHash, TriageDecision)>, StoreError>> {
+            let mut g = self.state.lock().unwrap();
+            if g.triage_errors_remaining > 0 {
+                g.triage_errors_remaining -= 1;
+                return std::future::ready(Err(StoreError::Io(io::Error::other(
+                    "injected triage error",
+                ))));
+            }
+            let mut out = Vec::with_capacity(hashes.len());
+            for &h in hashes {
+                let decision = if let Some(&id) = g.known.get(&h) {
+                    TriageDecision::SkipKnown(id)
+                } else if g.banned.contains(&h) {
+                    TriageDecision::SkipBanned
+                } else if g.failed.contains(&h) {
+                    TriageDecision::SkipCoolingDown {
+                        retry_count: 1,
+                        next_retry_at: u64::MAX,
+                    }
+                } else if g.in_flight.insert(h) {
+                    TriageDecision::Fetch
+                } else {
+                    TriageDecision::SkipInFlight
+                };
+                out.push((h, decision));
+            }
+            std::future::ready(Ok(out))
+        }
+
+        fn persist_batch(
+            &self,
+            records: &[NewTorrentRecord],
+        ) -> impl Future<Output = Result<PersistBatchOutcome, StoreError>> {
+            let mut g = self.state.lock().unwrap();
+            if g.persist_errors_remaining > 0 {
+                g.persist_errors_remaining -= 1;
+                return std::future::ready(Err(StoreError::Io(io::Error::other(
+                    "injected persist error",
+                ))));
+            }
+            let mut inserted = Vec::with_capacity(records.len());
+            for rec in records {
+                g.next_id += 1;
+                let id = TorrentId::try_from_u64(g.next_id).unwrap();
+                let info_hash = rec.info_hash();
+                for h in info_hash.dht_hashes() {
+                    g.known.insert(h, id);
+                    g.in_flight.remove(&h);
+                }
+                g.persisted.push(rec.clone());
+                inserted.push((id, info_hash));
+            }
+            std::future::ready(Ok(PersistBatchOutcome {
+                inserted,
+                skipped_duplicates: 0,
+            }))
+        }
+
+        fn record_fetch_failed_batch(
+            &self,
+            hashes: &[DhtHash],
+            _backoff: &BackoffPolicy,
+            _now_unix: u64,
+        ) -> impl Future<Output = Result<(), StoreError>> {
+            let mut g = self.state.lock().unwrap();
+            for &h in hashes {
+                g.failed.push(h);
+                g.in_flight.remove(&h);
+            }
+            std::future::ready(Ok(()))
+        }
+
+        fn record_banned_batch(
+            &self,
+            hashes: &[DhtHash],
+            _now_unix: u64,
+        ) -> impl Future<Output = Result<(), StoreError>> {
+            let mut g = self.state.lock().unwrap();
+            for &h in hashes {
+                g.banned.push(h);
+                g.in_flight.remove(&h);
+            }
+            std::future::ready(Ok(()))
+        }
+
+        fn release_in_flight(&self, hash: DhtHash) -> bool {
+            self.state.lock().unwrap().in_flight.remove(&hash)
+        }
+
+        fn flush_stats(&self) -> impl Future<Output = Result<usize, StoreError>> {
+            let mut g = self.state.lock().unwrap();
+            g.flush_calls += 1;
+            std::future::ready(Ok(1))
+        }
+
+        fn wal_checkpoint_passive(
+            &self,
+        ) -> impl Future<Output = Result<WalCheckpointStats, StoreError>> {
+            let mut g = self.state.lock().unwrap();
+            g.wal_checkpoint_calls += 1;
+            std::future::ready(Ok(WalCheckpointStats {
+                busy: 0,
+                log_frames: 0,
+                checkpointed_frames: 0,
+            }))
+        }
+
+        fn sync(&self) -> impl Future<Output = Result<(), StoreError>> {
+            let mut g = self.state.lock().unwrap();
+            g.sync_calls += 1;
+            if g.fail_sync {
+                return std::future::ready(Err(StoreError::Io(io::Error::other(
+                    "injected sync error",
+                ))));
+            }
+            std::future::ready(Ok(()))
+        }
+    }
+
+    struct FakeClock(AtomicU64);
+
+    impl FakeClock {
+        fn new(now: u64) -> Self {
+            Self(AtomicU64::new(now))
+        }
+    }
+
+    impl Clock for FakeClock {
+        fn now_unix(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    fn v4_vnode(index: u16) -> VirtualNodeId {
+        VirtualNodeId::new(IpFamily::V4, index)
+    }
+
+    fn v6_vnode(index: u16) -> VirtualNodeId {
+        VirtualNodeId::new(IpFamily::V6, index)
+    }
+
+    fn v4_addr(last_octet: u8, port: u16) -> CanonicalAddr {
+        CanonicalAddr::from_v4(SocketAddrV4::new(
+            Ipv4Addr::new(198, 51, 100, last_octet),
+            port,
+        ))
+    }
+
+    fn v6_addr(last: u16, port: u16) -> CanonicalAddr {
+        CanonicalAddr::from_socket_addr(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, last),
+            port,
+            0,
+            0,
+        )))
+    }
+
+    fn sample_parsed_torrent(
+        info_hash: InfoHash,
+        name: &str,
+        total_size: u64,
+        private: bool,
+    ) -> ParsedTorrent {
+        ParsedTorrent {
+            info_hash,
+            name: name.to_owned(),
+            total_size,
+            layout: TorrentFilesLayout::SingleFile,
+            private,
+            source: None,
+        }
+    }
+
+    async fn pump_until<F: FnMut() -> bool>(mut cond: F) {
+        for _ in 0..200 {
+            if cond() {
+                return;
+            }
+            tokio::time::advance(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
+        }
+        panic!("timed out waiting for fake pipeline condition");
+    }
+
+    #[tokio::test]
+    async fn start_fails_fast_on_empty_vnodes_invalid_concurrency_and_invalid_channel_capacity() {
+        let cfg = test_config();
+        let (_ptx, prx) = mpsc::channel(8);
+        let err = Crawler::start(
+            &cfg,
+            Arc::new(FakeCrawlerDht::with_vnodes(Vec::new())),
+            prx,
+            Arc::new(FakeCrawlerFetcher::default()),
+            Arc::new(FakeCrawlerStore::default()),
+            Arc::new(FakeClock::new(1_700_000_000)),
+        )
+        .unwrap_err();
+        assert_eq!(err, CrawlerError::NoVirtualNodes);
+
+        let mut bad_conc = test_config();
+        bad_conc.crawler.get_peers_concurrency = nz(Semaphore::MAX_PERMITS + 1);
+        let (_ptx, prx) = mpsc::channel(8);
+        let err = Crawler::start(
+            &bad_conc,
+            Arc::new(FakeCrawlerDht::with_vnodes(vec![v4_vnode(0)])),
+            prx,
+            Arc::new(FakeCrawlerFetcher::default()),
+            Arc::new(FakeCrawlerStore::default()),
+            Arc::new(FakeClock::new(1_700_000_000)),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            CrawlerError::InvalidConcurrency {
+                stage: "get_peers_concurrency",
+                requested: Semaphore::MAX_PERMITS + 1,
+                max: Semaphore::MAX_PERMITS,
+            }
+        );
+
+        let mut bad_cap = test_config();
+        bad_cap.crawler.channel_capacity = nz(MAX_CHANNEL_CAPACITY + 1);
+        let (_ptx, prx) = mpsc::channel(8);
+        let err = Crawler::start(
+            &bad_cap,
+            Arc::new(FakeCrawlerDht::with_vnodes(vec![v4_vnode(0)])),
+            prx,
+            Arc::new(FakeCrawlerFetcher::default()),
+            Arc::new(FakeCrawlerStore::default()),
+            Arc::new(FakeClock::new(1_700_000_000)),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            CrawlerError::InvalidChannelCapacity {
+                requested: MAX_CHANNEL_CAPACITY + 1,
+                max: MAX_CHANNEL_CAPACITY,
+            }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bep51_to_get_peers_to_metadata_to_persist_happy_path_and_bep51_outcome() {
+        let cfg = test_config();
+        let owner = v4_vnode(0);
+        let node_addr = v4_addr(10, 6881);
+        let node_id = NodeId::new([0xAA; 20]);
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![owner]));
+        let fetcher = Arc::new(FakeCrawlerFetcher::default());
+        let store = Arc::new(FakeCrawlerStore::default());
+        let clock = Arc::new(FakeClock::new(1_700_000_000));
+
+        let ih_v1 = InfoHashV1::new([0x11; 20]);
+        let ih_v2 = InfoHashV2::new([0x22; 32]);
+        let ih_hyb_v1 = InfoHashV1::new([0x33; 20]);
+        let ih_hyb_v2 = InfoHashV2::new([0x34; 32]);
+
+        let h1 = ih_v1.to_dht_hash();
+        let h2 = ih_v2.truncated_dht_hash();
+        let h3 = ih_hyb_v1.to_dht_hash();
+        let peer_sock = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 99), 51413));
+
+        {
+            let mut g = dht.state.lock().unwrap();
+            g.sample_candidates
+                .push_back(make_routed_node(owner, 0xAA, node_addr));
+            let mut s_resp = empty_krpc_response(node_id);
+            s_resp.samples = Some(vec![h1, h2, h3]);
+            s_resp.interval = Some(120);
+            g.sample_responses.insert((owner, node_addr), Ok(s_resp));
+
+            for h in [h1, h2, h3] {
+                let mut gp_resp = empty_krpc_response(node_id);
+                gp_resp.values = vec![peer_sock];
+                g.get_peers_responses
+                    .insert((owner, node_addr, h), Ok(gp_resp));
+            }
+        }
+        {
+            let mut g = fetcher.state.lock().unwrap();
+            g.behaviors.insert(
+                h1,
+                FakeFetchBehavior::Outcome(FetchOutcome::Success {
+                    torrent: sample_parsed_torrent(InfoHash::V1(ih_v1), "v1-release", 1024, false),
+                    peer_addr: peer_sock,
+                    transport: TransportKind::Tcp,
+                }),
+            );
+            g.behaviors.insert(
+                h2,
+                FakeFetchBehavior::Outcome(FetchOutcome::Success {
+                    torrent: sample_parsed_torrent(InfoHash::V2(ih_v2), "v2-release", 2048, false),
+                    peer_addr: peer_sock,
+                    transport: TransportKind::Tcp,
+                }),
+            );
+            g.behaviors.insert(
+                h3,
+                FakeFetchBehavior::Outcome(FetchOutcome::Success {
+                    torrent: sample_parsed_torrent(
+                        InfoHash::Hybrid {
+                            v1: ih_hyb_v1,
+                            v2: ih_hyb_v2,
+                        },
+                        "hybrid-release",
+                        4096,
+                        false,
+                    ),
+                    peer_addr: peer_sock,
+                    transport: TransportKind::Utp,
+                }),
+            );
+        }
+
+        let (_ptx, prx) = mpsc::channel(16);
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            Arc::clone(&dht),
+            prx,
+            Arc::clone(&fetcher),
+            Arc::clone(&store),
+            clock,
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        pump_until(|| handle.metrics().torrents_persisted == 3).await;
+        let report = handle.shutdown().await;
+
+        assert_eq!(report.metrics.samples_received, 3);
+        assert_eq!(report.metrics.triaged_new, 3);
+        assert_eq!(report.metrics.get_peers_ok, 3);
+        assert_eq!(report.metrics.metadata_fetched, 3);
+        assert_eq!(report.metrics.torrents_persisted, 3);
+        assert!(store.snapshot_in_flight().is_empty());
+
+        let dht_g = dht.state.lock().unwrap();
+        assert_eq!(
+            dht_g.bep51_outcomes,
+            vec![(
+                owner,
+                node_id,
+                Bep51Outcome::Sampled {
+                    remote_interval: Some(120),
+                    new_hashes_found: 3,
+                }
+            )]
+        );
+    }
+
+    fn success_behavior(
+        ih: InfoHashV1,
+        name: &str,
+        total_size: u64,
+        private: bool,
+        peer_addr: SocketAddr,
+    ) -> FakeFetchBehavior {
+        FakeFetchBehavior::Outcome(FetchOutcome::Success {
+            torrent: sample_parsed_torrent(InfoHash::V1(ih), name, total_size, private),
+            peer_addr,
+            transport: TransportKind::Tcp,
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bep51_empty_samples_duplicate_samples_204_and_missing_samples() {
+        let cfg = test_config();
+        let owner = v4_vnode(0);
+        let addr_empty = v4_addr(11, 6881);
+        let addr_dup = v4_addr(12, 6881);
+        let addr_204 = v4_addr(13, 6881);
+        let addr_none = v4_addr(14, 6881);
+        let ih_dup = InfoHashV1::new([0x55; 20]);
+        let dup_hash = ih_dup.to_dht_hash();
+        let peer_sock = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 50), 51413));
+
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![owner]));
+        let fetcher = Arc::new(FakeCrawlerFetcher::default());
+        let store = Arc::new(FakeCrawlerStore::default());
+
+        {
+            let mut g = dht.state.lock().unwrap();
+            for (idx, addr) in [
+                (1, addr_empty),
+                (2, addr_dup),
+                (3, addr_204),
+                (4, addr_none),
+            ] {
+                g.sample_candidates
+                    .push_back(make_routed_node(owner, idx, addr));
+            }
+            let mut resp_empty = empty_krpc_response(NodeId::new([1; 20]));
+            resp_empty.samples = Some(Vec::new());
+            resp_empty.interval = Some(60);
+            g.sample_responses
+                .insert((owner, addr_empty), Ok(resp_empty));
+
+            let mut resp_dup = empty_krpc_response(NodeId::new([2; 20]));
+            resp_dup.samples = Some(vec![dup_hash, dup_hash]);
+            resp_dup.interval = Some(90);
+            g.sample_responses.insert((owner, addr_dup), Ok(resp_dup));
+
+            g.sample_responses.insert(
+                (owner, addr_204),
+                Err(RpcError::Remote(KrpcError {
+                    code: KrpcErrorCode::MethodUnknown,
+                    message: "unknown".to_owned(),
+                })),
+            );
+            g.sample_responses.insert(
+                (owner, addr_none),
+                Ok(empty_krpc_response(NodeId::new([4; 20]))),
+            );
+
+            let mut gp = empty_krpc_response(NodeId::new([2; 20]));
+            gp.values = vec![peer_sock];
+            g.get_peers_responses
+                .insert((owner, addr_dup, dup_hash), Ok(gp));
+        }
+        fetcher.state.lock().unwrap().behaviors.insert(
+            dup_hash,
+            success_behavior(ih_dup, "dup-torrent", 500, false, peer_sock),
+        );
+
+        let (_ptx, prx) = mpsc::channel(16);
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            Arc::clone(&dht),
+            prx,
+            fetcher,
+            Arc::clone(&store),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        pump_until(|| {
+            dht.state.lock().unwrap().bep51_outcomes.len() == 4
+                && handle.metrics().torrents_persisted == 1
+        })
+        .await;
+        let report = handle.shutdown().await;
+
+        assert_eq!(report.metrics.triaged_new, 1);
+        assert_eq!(report.metrics.triaged_skipped, 1);
+        assert!(store.snapshot_in_flight().is_empty());
+
+        let dht_g = dht.state.lock().unwrap();
+        assert_eq!(dht_g.failures_by_id.len(), 0);
+        assert!(dht_g.bep51_outcomes.contains(&(
+            owner,
+            NodeId::new([1; 20]),
+            Bep51Outcome::Sampled {
+                remote_interval: Some(60),
+                new_hashes_found: 0,
+            }
+        )));
+        assert!(dht_g.bep51_outcomes.contains(&(
+            owner,
+            NodeId::new([2; 20]),
+            Bep51Outcome::Sampled {
+                remote_interval: Some(90),
+                new_hashes_found: 1,
+            }
+        )));
+        assert!(dht_g.bep51_outcomes.contains(&(
+            owner,
+            NodeId::new([3; 20]),
+            Bep51Outcome::Unsupported
+        )));
+        assert!(dht_g.bep51_outcomes.contains(&(
+            owner,
+            NodeId::new([4; 20]),
+            Bep51Outcome::Unsupported
+        )));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dual_stack_cross_family_discovery_pings_on_matching_vnode() {
+        let cfg = test_config();
+        let v4 = v4_vnode(0);
+        let v6 = v6_vnode(0);
+        let src_v4 = v4_addr(20, 6881);
+        let disc_v6 = v6_addr(0x42, 6882);
+
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![v4, v6]));
+        {
+            let mut g = dht.state.lock().unwrap();
+            g.find_node_candidates
+                .push_back(make_routed_node(v4, 9, src_v4));
+            let mut resp = empty_krpc_response(NodeId::new([9; 20]));
+            resp.nodes6 = vec![
+                CompactNodeV6::new(NodeId::new([0x42; 20]), disc_v6.as_v6().unwrap()).unwrap(),
+            ];
+            g.find_node_responses.insert((v4, src_v4), Ok(resp));
+        }
+
+        let (_ptx, prx) = mpsc::channel(8);
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            Arc::clone(&dht),
+            prx,
+            Arc::new(FakeCrawlerFetcher::default()),
+            Arc::new(FakeCrawlerStore::default()),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        pump_until(|| !dht.state.lock().unwrap().pings_called.is_empty()).await;
+        let _report = handle.shutdown().await;
+
+        let pings = dht.state.lock().unwrap().pings_called.clone();
+        assert_eq!(pings, vec![(v6, disc_v6)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn passive_announce_harvest_bypasses_get_peers_and_persists() {
+        let cfg = test_config();
+        let owner = v4_vnode(0);
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![owner]));
+        let fetcher = Arc::new(FakeCrawlerFetcher::default());
+        let store = Arc::new(FakeCrawlerStore::default());
+
+        let ih = InfoHashV1::new([0x77; 20]);
+        let hash = ih.to_dht_hash();
+        let peer_canon = v4_addr(77, 51413);
+        let peer_sock = peer_canon.to_socket_addr();
+
+        fetcher.state.lock().unwrap().behaviors.insert(
+            hash,
+            FakeFetchBehavior::Outcome(FetchOutcome::Success {
+                torrent: sample_parsed_torrent(InfoHash::V1(ih), "passive-iso", 2048, false),
+                peer_addr: peer_sock,
+                transport: TransportKind::Tcp,
+            }),
+        );
+
+        let (ptx, prx) = mpsc::channel(8);
+        ptx.send(PassiveEvent::AnnouncePeer {
+            info_hash: hash,
+            peer: peer_canon,
+            vnode: owner,
+        })
+        .await
+        .unwrap();
+
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            Arc::clone(&dht),
+            prx,
+            Arc::clone(&fetcher),
+            Arc::clone(&store),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        pump_until(|| handle.metrics().torrents_persisted == 1).await;
+        let report = handle.shutdown().await;
+
+        assert_eq!(report.metrics.passive_announces_received, 1);
+        assert_eq!(report.metrics.torrents_persisted, 1);
+        assert_eq!(dht.state.lock().unwrap().get_peers_called.len(), 0);
+        assert_eq!(
+            fetcher.state.lock().unwrap().calls,
+            vec![(hash, vec![peer_sock])]
+        );
+        assert!(store.snapshot_in_flight().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exhaustive_rpc_error_handling_for_get_peers_and_ping_maintenance() {
+        let cfg = test_config();
+        let owner = v4_vnode(0);
+        let a_empty = v4_addr(1, 6881);
+        let a_timeout = v4_addr(2, 6881);
+        let a_remote = v4_addr(3, 6881);
+        let a_ratelimited = v4_addr(4, 6881);
+        let stale_timeout = v4_addr(5, 6881);
+        let stale_ratelimited = v4_addr(6, 6881);
+
+        let h_empty = DhtHash::new([1; 20]);
+        let h_timeout = DhtHash::new([2; 20]);
+        let h_remote = DhtHash::new([3; 20]);
+        let h_ratelimited = DhtHash::new([4; 20]);
+
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![owner]));
+        let store = Arc::new(FakeCrawlerStore::default());
+
+        {
+            let mut g = dht.state.lock().unwrap();
+            for (id_b, addr, hash) in [
+                (1, a_empty, h_empty),
+                (2, a_timeout, h_timeout),
+                (3, a_remote, h_remote),
+                (4, a_ratelimited, h_ratelimited),
+            ] {
+                g.sample_candidates
+                    .push_back(make_routed_node(owner, id_b, addr));
+                let mut s_resp = empty_krpc_response(NodeId::new([id_b; 20]));
+                s_resp.samples = Some(vec![hash]);
+                g.sample_responses.insert((owner, addr), Ok(s_resp));
+            }
+
+            g.get_peers_responses.insert(
+                (owner, a_empty, h_empty),
+                Ok(empty_krpc_response(NodeId::new([1; 20]))),
+            );
+            g.get_peers_responses
+                .insert((owner, a_timeout, h_timeout), Err(RpcError::Timeout));
+            g.get_peers_responses.insert(
+                (owner, a_remote, h_remote),
+                Err(RpcError::Remote(KrpcError {
+                    code: KrpcErrorCode::Server,
+                    message: "err".to_owned(),
+                })),
+            );
+            g.get_peers_responses.insert(
+                (owner, a_ratelimited, h_ratelimited),
+                Err(RpcError::RateLimited),
+            );
+
+            g.stale_nodes
+                .push_back(make_routed_node(owner, 50, stale_timeout));
+            g.stale_nodes
+                .push_back(make_routed_node(owner, 51, stale_ratelimited));
+            g.ping_responses
+                .insert((owner, stale_timeout), Err(RpcError::Timeout));
+            g.ping_responses
+                .insert((owner, stale_ratelimited), Err(RpcError::RateLimited));
+        }
+
+        let (_ptx, prx) = mpsc::channel(8);
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            Arc::clone(&dht),
+            prx,
+            Arc::new(FakeCrawlerFetcher::default()),
+            Arc::clone(&store),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        // Let ping_maintenance_task register its initial 10s interval before advancing.
+        tokio::task::yield_now().await;
+        // Advance past PING_MAINTENANCE_INTERVAL (10s) and allow all 4 get_peers + 2 stale pings.
+        tokio::time::advance(Duration::from_secs(11)).await;
+        pump_until(|| {
+            store.state.lock().unwrap().failed.len() == 3
+                && dht.state.lock().unwrap().failures_by_id.len() == 1
+                && dht.state.lock().unwrap().failures_by_addr.len() == 1
+                && store.snapshot_in_flight().is_empty()
+        })
+        .await;
+        let report = handle.shutdown().await;
+
+        assert_eq!(report.metrics.get_peers_empty, 1);
+        let sg = store.state.lock().unwrap();
+        assert_eq!(sg.failed.len(), 3);
+        assert!(sg.failed.contains(&h_empty));
+        assert!(sg.failed.contains(&h_timeout));
+        assert!(sg.failed.contains(&h_remote));
+        assert!(!sg.failed.contains(&h_ratelimited));
+        assert!(sg.in_flight.is_empty());
+
+        let dg = dht.state.lock().unwrap();
+        assert_eq!(dg.failures_by_addr, vec![(owner, a_timeout)]);
+        assert_eq!(dg.failures_by_id, vec![(owner, NodeId::new([50; 20]))]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn filter_rejections_invalid_metainfo_record_error_and_rate_limit() {
+        let cfg = test_config();
+        let owner = v4_vnode(0);
+        let peer_canon = v4_addr(88, 51413);
+        let peer_sock = peer_canon.to_socket_addr();
+
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![owner]));
+        let fetcher = Arc::new(FakeCrawlerFetcher::default());
+        let store = Arc::new(FakeCrawlerStore::default());
+
+        let ih_priv = InfoHashV1::new([1; 20]);
+        let ih_short = InfoHashV1::new([2; 20]);
+        let ih_small = InfoHashV1::new([3; 20]);
+        let ih_bad_meta = InfoHashV1::new([4; 20]);
+        let ih_bad_rec = InfoHashV1::new([5; 20]);
+        let ih_rate_lim = InfoHashV1::new([6; 20]);
+
+        {
+            let mut g = fetcher.state.lock().unwrap();
+            g.behaviors.insert(
+                ih_priv.to_dht_hash(),
+                success_behavior(ih_priv, "private-ok", 500, true, peer_sock),
+            );
+            g.behaviors.insert(
+                ih_short.to_dht_hash(),
+                success_behavior(ih_short, "a", 500, false, peer_sock),
+            );
+            g.behaviors.insert(
+                ih_small.to_dht_hash(),
+                success_behavior(ih_small, "small-ok", 99, false, peer_sock),
+            );
+            g.behaviors.insert(
+                ih_bad_meta.to_dht_hash(),
+                FakeFetchBehavior::Outcome(FetchOutcome::InvalidMetainfo {
+                    error: MetainfoError::RootNotDict,
+                    peer_addr: peer_sock,
+                }),
+            );
+            g.behaviors.insert(
+                ih_bad_rec.to_dht_hash(),
+                success_behavior(ih_bad_rec, "overflow-size", u64::MAX, false, peer_sock),
+            );
+            g.behaviors.insert(
+                ih_rate_lim.to_dht_hash(),
+                FakeFetchBehavior::Outcome(FetchOutcome::RateLimited { skipped_peers: 1 }),
+            );
+        }
+
+        let (ptx, prx) = mpsc::channel(16);
+        for ih in [
+            ih_priv,
+            ih_short,
+            ih_small,
+            ih_bad_meta,
+            ih_bad_rec,
+            ih_rate_lim,
+        ] {
+            ptx.send(PassiveEvent::AnnouncePeer {
+                info_hash: ih.to_dht_hash(),
+                peer: peer_canon,
+                vnode: owner,
+            })
+            .await
+            .unwrap();
+        }
+
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            dht,
+            prx,
+            fetcher,
+            Arc::clone(&store),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        pump_until(|| {
+            store.state.lock().unwrap().banned.len() == 5
+                && handle.metrics().metadata_rate_limited == 1
+                && store.snapshot_in_flight().is_empty()
+        })
+        .await;
+        let report = handle.shutdown().await;
+
+        assert_eq!(report.metrics.filter_rejected_private, 1);
+        assert_eq!(report.metrics.filter_rejected_name_short, 1);
+        assert_eq!(report.metrics.filter_rejected_size_small, 1);
+        assert_eq!(report.metrics.invalid_record_errors, 1);
+        assert_eq!(report.metrics.metadata_failed, 1);
+        assert_eq!(report.metrics.metadata_rate_limited, 1);
+
+        let sg = store.state.lock().unwrap();
+        assert_eq!(sg.banned.len(), 5);
+        assert_eq!(sg.failed.len(), 0);
+        assert!(sg.in_flight.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_triage_and_persist_errors_release_in_flight_and_suppress_zero_yield() {
+        let cfg = test_config();
+        let owner = v4_vnode(0);
+        let addr = v4_addr(30, 6881);
+        let node_id = NodeId::new([0x30; 20]);
+        let ih = InfoHashV1::new([0x30; 20]);
+        let h_sample = ih.to_dht_hash();
+        let h_passive = InfoHashV1::new([0x31; 20]).to_dht_hash();
+        let peer_canon = v4_addr(31, 51413);
+        let peer_sock = peer_canon.to_socket_addr();
+
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![owner]));
+        let fetcher = Arc::new(FakeCrawlerFetcher::default());
+        let store = Arc::new(FakeCrawlerStore::default());
+
+        {
+            let mut g = dht.state.lock().unwrap();
+            g.sample_candidates
+                .push_back(make_routed_node(owner, 0x30, addr));
+            let mut s_resp = empty_krpc_response(node_id);
+            s_resp.samples = Some(vec![h_sample]);
+            s_resp.interval = Some(60);
+            g.sample_responses.insert((owner, addr), Ok(s_resp));
+        }
+        {
+            let mut g = store.state.lock().unwrap();
+            g.triage_errors_remaining = 1;
+            g.persist_errors_remaining = 1;
+        }
+        {
+            let mut g = fetcher.state.lock().unwrap();
+            g.behaviors.insert(
+                h_passive,
+                FakeFetchBehavior::Outcome(FetchOutcome::Success {
+                    torrent: sample_parsed_torrent(
+                        InfoHash::V1(InfoHashV1::new([0x31; 20])),
+                        "persist-err-torrent",
+                        500,
+                        false,
+                    ),
+                    peer_addr: peer_sock,
+                    transport: TransportKind::Tcp,
+                }),
+            );
+        }
+
+        let (ptx, prx) = mpsc::channel(8);
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            Arc::clone(&dht),
+            prx,
+            Arc::clone(&fetcher),
+            Arc::clone(&store),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        // Wait for the sampled hash to hit the injected triage error first.
+        pump_until(|| handle.metrics().triage_errors == 1).await;
+        // Suppresses false zero-yield penalty when had_triage_error && new_found == 0.
+        assert_eq!(dht.state.lock().unwrap().bep51_outcomes.len(), 0);
+
+        // Now send a passive event whose persist_batch fails once, releasing its ticket cleanly.
+        ptx.send(PassiveEvent::AnnouncePeer {
+            info_hash: h_passive,
+            peer: peer_canon,
+            vnode: owner,
+        })
+        .await
+        .unwrap();
+
+        pump_until(|| handle.metrics().persist_errors == 1).await;
+        let report = handle.shutdown().await;
+
+        assert_eq!(report.metrics.triage_errors, 1);
+        assert_eq!(report.metrics.persist_errors, 1);
+        assert!(store.snapshot_in_flight().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backpressure_tiny_channel_drops_excess_discovered_nodes_without_deadlock() {
+        let mut cfg = test_config();
+        cfg.crawler.channel_capacity = nz(2);
+        cfg.crawler.find_node_concurrency = nz(1);
+
+        let owner = v4_vnode(0);
+        let src_addr = v4_addr(40, 6881);
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![owner]));
+        {
+            let mut g = dht.state.lock().unwrap();
+            // Slow ping_discovered so discovered_tx (cap = 2) saturates immediately.
+            g.ping_delay = Some(Duration::from_secs(5));
+            g.find_node_candidates
+                .push_back(make_routed_node(owner, 0x40, src_addr));
+            let mut resp = empty_krpc_response(NodeId::new([0x40; 20]));
+            resp.nodes = (1u8..=20)
+                .map(|i| {
+                    CompactNodeV4::new(
+                        NodeId::new([i; 20]),
+                        SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, i), 6881),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            g.find_node_responses.insert((owner, src_addr), Ok(resp));
+        }
+
+        let (_ptx, prx) = mpsc::channel(4);
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            dht,
+            prx,
+            Arc::new(FakeCrawlerFetcher::default()),
+            Arc::new(FakeCrawlerStore::default()),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        pump_until(|| handle.metrics().discovered_nodes_dropped > 0).await;
+        let report = handle.shutdown().await;
+        assert!(report.metrics.discovered_nodes_dropped > 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_four_phase_shutdown_aborts_stalled_worker_and_drains_buffered_sinks() {
+        let mut cfg = test_config();
+        // Long sink flush interval so h_ready sits buffered until shutdown closes persist_rx.
+        cfg.storage.sqlite.persist_batch_size = nz(10);
+        cfg.storage.sqlite.persist_batch_interval = Duration::from_secs(60);
+
+        let owner = v4_vnode(0);
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![owner]));
+        let fetcher = Arc::new(FakeCrawlerFetcher::default());
+        let store = Arc::new(FakeCrawlerStore::default());
+        let peer_canon = v4_addr(60, 51413);
+        let peer_sock = peer_canon.to_socket_addr();
+
+        let ih_ready = InfoHashV1::new([0x61; 20]);
+        let h_ready = ih_ready.to_dht_hash();
+        let h_stall = InfoHashV1::new([0x62; 20]).to_dht_hash();
+
+        let (stall_started_tx, stall_started_rx) = tokio::sync::oneshot::channel();
+        let (ready_done_tx, ready_done_rx) = tokio::sync::oneshot::channel();
+
+        {
+            let mut g = fetcher.state.lock().unwrap();
+            g.behaviors.insert(
+                h_ready,
+                FakeFetchBehavior::Outcome(FetchOutcome::Success {
+                    torrent: sample_parsed_torrent(
+                        InfoHash::V1(ih_ready),
+                        "buffered-ready",
+                        512,
+                        false,
+                    ),
+                    peer_addr: peer_sock,
+                    transport: TransportKind::Tcp,
+                }),
+            );
+            g.done_tx.insert(h_ready, ready_done_tx);
+
+            g.behaviors.insert(h_stall, FakeFetchBehavior::HangForever);
+            g.started_tx.insert(h_stall, stall_started_tx);
+        }
+
+        let (ptx, prx) = mpsc::channel(8);
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            dht,
+            prx,
+            fetcher,
+            Arc::clone(&store),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(200),
+        )
+        .unwrap();
+
+        ptx.send(PassiveEvent::AnnouncePeer {
+            info_hash: h_ready,
+            peer: peer_canon,
+            vnode: owner,
+        })
+        .await
+        .unwrap();
+        ptx.send(PassiveEvent::AnnouncePeer {
+            info_hash: h_stall,
+            peer: peer_canon,
+            vnode: owner,
+        })
+        .await
+        .unwrap();
+
+        // Advance triage batch wait (20ms) and wait until both fetches have run / stalled.
+        tokio::time::advance(Duration::from_millis(25)).await;
+        ready_done_rx.await.unwrap();
+        stall_started_rx.await.unwrap();
+        // Yield once so h_ready's PersistJob is queued into persist_tx.
+        tokio::task::yield_now().await;
+
+        let report = handle.shutdown().await;
+
+        assert_eq!(report.aborted_tasks, 1);
+        assert_eq!(report.metrics.torrents_persisted, 1);
+        assert!(report.final_stats_flush.is_ok());
+        assert!(report.final_wal_checkpoint.is_ok());
+        assert!(report.final_sync.is_ok());
+
+        let sg = store.state.lock().unwrap();
+        assert!(sg.in_flight.is_empty());
+        assert_eq!(sg.persisted.len(), 1);
+        assert_eq!(sg.persisted[0].info_hash(), InfoHash::V1(ih_ready));
+        assert!(sg.flush_calls >= 1);
+        assert!(sg.wal_checkpoint_calls >= 1);
+        assert_eq!(sg.sync_calls, 1);
+    }
+}
