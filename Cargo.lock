@@ -340,6 +340,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "btindexer-e2e"
+version = "0.1.0"
+dependencies = [
+ "bt-config",
+ "bt-protocol",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "btindexer-import-bitmagnet"
 version = "0.1.0"
 dependencies = [
