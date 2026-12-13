@@ -11,5 +11,9 @@ workspace = true
 [dependencies]
 bt-config = { path = "../bt-config" }
 bt-protocol = { path = "../bt-protocol" }
+rusqlite.workspace = true
 thiserror.workspace = true
 zstd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

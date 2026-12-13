@@ -1,6 +1,7 @@
 //! Error types for `bt-store` domain validation, codecs, and storage operations.
 
 use std::io;
+use std::path::PathBuf;
 
 use bt_protocol::metadata_proto::MetadataProtoError;
 
@@ -46,6 +47,27 @@ pub enum StoreError {
     /// Protobuf encoding/decoding of `TorrentFiles` failed.
     #[error("metadata protobuf error: {0}")]
     MetadataProto(#[from] MetadataProtoError),
+
+    /// Underlying SQLite database error.
+    #[error("SQLite storage error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    /// Persisted SQLite schema version (`PRAGMA user_version`) is incompatible.
+    #[error("unsupported metadata schema version {found} (supported: {supported})")]
+    UnsupportedSchemaVersion {
+        /// Found schema version in `PRAGMA user_version`.
+        found: i32,
+        /// Supported schema version.
+        supported: i32,
+    },
+
+    /// Required permanent database or target file does not exist.
+    #[error("storage file not found: '{}'", .0.display())]
+    NotFound(PathBuf),
+
+    /// Configured storage path is empty, a directory where a file was expected, or otherwise invalid.
+    #[error("invalid storage path: '{}'", .0.display())]
+    InvalidPath(PathBuf),
 
     /// Underlying filesystem or stream I/O error.
     #[error("storage I/O error: {0}")]
