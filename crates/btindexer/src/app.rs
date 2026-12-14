@@ -15,7 +15,7 @@ use bt_config::{
 };
 use bt_crawler::{
     Crawler, CrawlerMetrics, CrawlerShutdownReport, LiveCrawlerDht, LiveCrawlerFetcher,
-    LiveCrawlerStore, SystemClock,
+    LiveCrawlerStore, PassiveInputs, SystemClock,
 };
 use bt_dht::{
     CanonicalAddr, DhtMetrics, DhtService, LoadedNodesOutcome, load_persisted_nodes,
@@ -1195,6 +1195,7 @@ async fn run_serve_daemon_with_shutdown<F: Future<Output = &'static str>>(
     let initial_seeds = load_persisted_dht_seeds(&cfg.dht).await;
 
     let (dht, passive_rx) = DhtService::bind(&cfg.dht, cfg.crawler.channel_capacity)?;
+    let passive_get_peers_rx = dht.take_passive_get_peers_rx();
     let dht = Arc::new(dht);
     let dht_metrics = dht.metrics_handle();
 
@@ -1215,10 +1216,13 @@ async fn run_serve_daemon_with_shutdown<F: Future<Output = &'static str>>(
         )
         .with_seed_nodes(initial_seeds),
     );
-    let crawler = match Crawler::start(
+    let crawler = match Crawler::start_with_passive_inputs(
         &cfg,
         crawler_dht,
-        passive_rx,
+        PassiveInputs {
+            announces: passive_rx,
+            get_peers: passive_get_peers_rx,
+        },
         Arc::new(LiveCrawlerFetcher(fetcher)),
         Arc::new(LiveCrawlerStore(Arc::clone(&store))),
         Arc::new(SystemClock),
@@ -1701,6 +1705,170 @@ mod tests {
         assert_eq!(saved.nodes.len(), 1);
         assert_eq!(saved.nodes[0].addr, fake_peer_addr);
         assert_eq!(saved.nodes[0].id, Some(peer_id));
+    }
+
+    async fn spawn_loopback_dht_peer_and_seed(
+        persisted_path: &Path,
+        peer_id: bt_protocol::id::NodeId,
+        expected_get_peers_hash: Option<bt_protocol::id::DhtHash>,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use bt_protocol::dht_nodes_proto::{
+            PersistedBep51Support, PersistedNodeEntry, PersistedNodeSnapshot,
+        };
+        use bt_protocol::krpc::{
+            KrpcBodyIn, KrpcBodyOut, KrpcMessageOut, KrpcQueryIn, KrpcQueryOut, KrpcResponse,
+            decode_krpc, encode_krpc,
+        };
+
+        let fake_peer = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("fake peer");
+        let fake_peer_addr = fake_peer.local_addr().expect("peer addr");
+        save_persisted_nodes(
+            persisted_path,
+            &PersistedNodeSnapshot {
+                saved_at_unix: 1_700_000_000,
+                nodes: vec![PersistedNodeEntry {
+                    id: None,
+                    addr: fake_peer_addr,
+                    bep42_verified: false,
+                    bep51_support: PersistedBep51Support::Unknown,
+                    last_responded_unix: 1_700_000_000,
+                }],
+            },
+        )
+        .expect("seed initial dht_nodes.pb");
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (got_get_peers_tx, got_get_peers_rx) = tokio::sync::oneshot::channel();
+        let peer_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let mut entered_tx = Some(entered_tx);
+            let mut got_get_peers_tx = Some(got_get_peers_tx);
+            while let Ok((len, from)) = fake_peer.recv_from(&mut buf).await {
+                let Ok(msg) = decode_krpc(&buf[..len]) else {
+                    continue;
+                };
+                if let KrpcBodyIn::Query(q) = msg.body {
+                    let is_followup = matches!(
+                        q,
+                        KrpcQueryIn::Known(
+                            KrpcQueryOut::FindNode { .. } | KrpcQueryOut::SampleInfohashes { .. }
+                        )
+                    );
+                    let matched_get_peers = matches!(
+                        q,
+                        KrpcQueryIn::Known(KrpcQueryOut::GetPeers { info_hash, .. })
+                            if expected_get_peers_hash == Some(info_hash)
+                    );
+                    let reply = KrpcMessageOut {
+                        tx_id: msg.tx_id,
+                        external_ip: None,
+                        body: KrpcBodyOut::Response(KrpcResponse {
+                            id: peer_id,
+                            token: None,
+                            nodes: Vec::new(),
+                            nodes6: Vec::new(),
+                            values: Vec::new(),
+                            samples: None,
+                            interval: None,
+                            num: None,
+                        }),
+                    };
+                    let _ = fake_peer.send_to(&encode_krpc(&reply), from).await;
+                    if is_followup && let Some(tx) = entered_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    if matched_get_peers && let Some(tx) = got_get_peers_tx.take() {
+                        let _ = tx.send(());
+                        break;
+                    }
+                }
+            }
+        });
+
+        (fake_peer_addr, entered_rx, got_get_peers_rx, peer_task)
+    }
+
+    #[tokio::test]
+    async fn daemon_harvests_inbound_get_peers_and_queries_routing_table() {
+        use bt_protocol::id::{DhtHash, NodeId};
+        use bt_protocol::krpc::{KrpcBodyOut, KrpcMessageOut, KrpcQueryOut, TxId, encode_krpc};
+
+        let dir = TempDir::new().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let persisted_path = data_dir.join("dht_nodes.pb");
+
+        let silent_boot = std::net::UdpSocket::bind("127.0.0.1:0").expect("silent boot");
+        let boot_addr = silent_boot.local_addr().expect("boot addr");
+        let target_info_hash = DhtHash::new([0xAB; 20]);
+
+        let (_fake_peer_addr, entered_rx, got_get_peers_rx, peer_task) =
+            spawn_loopback_dht_peer_and_seed(
+                &persisted_path,
+                NodeId::new([0x55; 20]),
+                Some(target_info_hash),
+            )
+            .await;
+
+        let dht_port = alloc_free_v4_port();
+        let cfg_text = format!(
+            "storage {{\n  data_dir: \"{}\"\n}}\ndht {{\n  disable_ipv6: true\n  listen_ipv4: \"127.0.0.1:{}\"\n  disable_default_bootstrap_nodes: true\n  bootstrap_nodes: [\"{}\"]\n  disable_node_persistence: false\n  outbound_per_ip_limit {{ rps: 100.0 burst: 100 }}\n}}\ncrawler {{\n  triage_batch_wait_ms: 10\n}}\napi {{\n  disable_api: true\n}}\n",
+            data_dir.display(),
+            dht_port,
+            boot_addr,
+        );
+        let cfg = load_from_str(&cfg_text).expect("config").config;
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let daemon = tokio::spawn(run_serve_daemon_with_shutdown(cfg, None, async move {
+            let _ = shutdown_rx.await;
+            "SIGTERM"
+        }));
+
+        // Wait until fake_peer is confirmed inside the daemon's RoutingTable.
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("peer should enter routing table")
+            .expect("entered_tx");
+
+        // Send an inbound KRPC get_peers(target_info_hash) from a routable loopback UDP socket.
+        let querier = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("querier socket");
+        let daemon_dht_addr: std::net::SocketAddr = format!("127.0.0.1:{dht_port}")
+            .parse()
+            .expect("valid daemon addr");
+        let inbound_gp = KrpcMessageOut {
+            tx_id: TxId::new(b"gp").expect("tx"),
+            external_ip: None,
+            body: KrpcBodyOut::Query(KrpcQueryOut::GetPeers {
+                id: NodeId::new([0x77; 20]),
+                info_hash: target_info_hash,
+                want: None,
+            }),
+        };
+        querier
+            .send_to(&encode_krpc(&inbound_gp), daemon_dht_addr)
+            .await
+            .expect("send inbound get_peers");
+
+        // Daemon must harvest target_info_hash via take_passive_get_peers_rx() -> Crawler ->
+        // outbound get_peers(target_info_hash) to fake_peer in its RoutingTable.
+        tokio::time::timeout(Duration::from_secs(5), got_get_peers_rx)
+            .await
+            .expect("daemon should query routing table for passively observed get_peers hash")
+            .expect("got_get_peers_tx");
+
+        let _ = shutdown_tx.send(());
+        daemon.await.expect("join").expect("clean shutdown");
+        peer_task.abort();
+        drop(silent_boot);
     }
 
     #[tokio::test]
