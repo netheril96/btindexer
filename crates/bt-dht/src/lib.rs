@@ -36,8 +36,8 @@ pub use persistence::{
 };
 pub use rate_limit::{DEFAULT_MAX_IP_ENTRIES, KeyedIpLimiter, TokenBucket};
 pub use routing::{
-    Bep51Outcome, Bep51Support, InsertOutcome, MAX_SAMPLE_INTERVAL, MIN_SAMPLE_INTERVAL,
-    NodeSnapshot, RejectReason, RoutingTable,
+    Bep51Outcome, Bep51Support, BucketAdmission, InsertOutcome, MAX_SAMPLE_INTERVAL,
+    MIN_SAMPLE_INTERVAL, NodeSnapshot, RejectReason, RoutingFilterSnapshot, RoutingTable,
 };
 pub use service::{DhtService, RoutedNode, build_persisted_snapshot};
 pub use token::{ANNOUNCE_TOKEN_LEN, DEFAULT_ROTATION_INTERVAL, TokenManager};

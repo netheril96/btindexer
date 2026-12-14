@@ -27,7 +27,9 @@ use crate::bep42_voter::{ExternalIpVoter, VoteOutcome};
 use crate::error::RpcError;
 use crate::peer_store::PeerStore;
 use crate::rate_limit::{KeyedIpLimiter, TokenBucket};
-use crate::routing::{Bep51Outcome, InsertOutcome, NodeSnapshot, RoutingTable};
+use crate::routing::{
+    Bep51Outcome, InsertOutcome, NodeSnapshot, RoutingFilterSnapshot, RoutingTable,
+};
 use crate::token::TokenManager;
 use crate::transport::UdpTransport;
 
@@ -365,6 +367,7 @@ pub struct DhtNodeHandle {
     local_addr: CanonicalAddr,
     cmd_tx: mpsc::Sender<NodeCommand>,
     metrics: Arc<DhtMetrics>,
+    filter_rx: watch::Receiver<Arc<RoutingFilterSnapshot>>,
 }
 
 impl DhtNodeHandle {
@@ -396,6 +399,13 @@ impl DhtNodeHandle {
     #[must_use]
     pub fn metrics_handle(&self) -> Arc<DhtMetrics> {
         Arc::clone(&self.metrics)
+    }
+
+    /// Synchronously checks whether this node's latest routing-table snapshot would admit a
+    /// newly discovered `(id, addr)` contact for discovery probing.
+    #[must_use]
+    pub fn would_admit_discovered(&self, id: NodeId, addr: CanonicalAddr) -> bool {
+        self.filter_rx.borrow().would_admit(id, addr)
     }
 
     /// Sends a KRPC `ping` query to `target`.
@@ -764,6 +774,8 @@ pub struct DhtNode<T: UdpTransport> {
     local_compact_tx: LocalCompactTx,
     sibling_snapshots: SiblingSnapshots,
     snapshot_state: SnapshotPublishState,
+    filter_tx: watch::Sender<Arc<RoutingFilterSnapshot>>,
+    routing_filter_dirty: bool,
     bep42_enabled: bool,
     bep42_rand: u8,
     incoming_announce_harvesting: bool,
@@ -807,6 +819,8 @@ impl<T: UdpTransport> DhtNode<T> {
         let now = now_std();
         let local_addr = transport.local_addr();
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
+        let routing = RoutingTable::new(cfg.vnode.family, origin, cfg.k_bucket_size, cfg.max_nodes);
+        let (filter_tx, filter_rx) = watch::channel(Arc::new(routing.filter_snapshot()));
 
         let actor = Self {
             vnode: cfg.vnode,
@@ -815,7 +829,7 @@ impl<T: UdpTransport> DhtNode<T> {
             shutdown,
             passive_tx,
             metrics: Arc::clone(&metrics),
-            routing: RoutingTable::new(cfg.vnode.family, origin, cfg.k_bucket_size, cfg.max_nodes),
+            routing,
             last_reported_routing_len: 0,
             peer_store: PeerStore::new(),
             token_manager: TokenManager::new(now, &mut rng),
@@ -828,6 +842,8 @@ impl<T: UdpTransport> DhtNode<T> {
             local_compact_tx,
             sibling_snapshots,
             snapshot_state: SnapshotPublishState::Uninitialized,
+            filter_tx,
+            routing_filter_dirty: false,
             bep42_enabled: cfg.bep42_enabled,
             bep42_rand: cfg.bep42_rand,
             incoming_announce_harvesting: cfg.incoming_announce_harvesting,
@@ -844,6 +860,7 @@ impl<T: UdpTransport> DhtNode<T> {
             local_addr,
             cmd_tx,
             metrics,
+            filter_rx,
         };
         let task = tokio::spawn(actor.run());
         (handle, task)
@@ -1176,10 +1193,8 @@ impl<T: UdpTransport> DhtNode<T> {
         };
 
         let outcome = self.routing.upsert_responded(resp.id, sender, now);
-        if matches!(
-            outcome,
-            InsertOutcome::Inserted | InsertOutcome::Updated | InsertOutcome::Evicted(_)
-        ) {
+        if !matches!(outcome, InsertOutcome::Rejected(_)) {
+            self.routing_filter_dirty = true;
             self.on_routing_mutated();
         }
 
@@ -1213,6 +1228,7 @@ impl<T: UdpTransport> DhtNode<T> {
                 self.routing.rekey_origin(new_id);
                 self.metrics.bep42_rekeys.fetch_add(1, Ordering::Relaxed);
                 self.on_routing_mutated();
+                self.publish_routing_filter_snapshot();
             }
         }
 
@@ -1298,7 +1314,11 @@ impl<T: UdpTransport> DhtNode<T> {
                 max_failures,
                 tx,
             } => {
+                let existed = self.routing.contains_id(&id);
                 let evicted = self.routing.record_failure_by_id(&id, max_failures);
+                if existed {
+                    self.routing_filter_dirty = true;
+                }
                 if evicted {
                     self.on_routing_mutated();
                 }
@@ -1309,7 +1329,11 @@ impl<T: UdpTransport> DhtNode<T> {
                 max_failures,
                 tx,
             } => {
+                let existed = self.routing.contains_addr(&addr);
                 let evicted = self.routing.record_failure_by_addr(&addr, max_failures);
+                if existed {
+                    self.routing_filter_dirty = true;
+                }
                 if evicted.is_some() {
                     self.on_routing_mutated();
                 }
@@ -1418,12 +1442,16 @@ impl<T: UdpTransport> DhtNode<T> {
                 self.metrics
                     .outbound_timeouts
                     .fetch_add(1, Ordering::Relaxed);
+                let existed = self.routing.contains_addr(&key.1);
                 if self
                     .routing
                     .record_failure_by_addr(&key.1, DEFAULT_MAX_CONSECUTIVE_FAILURES)
                     .is_some()
                 {
                     routing_changed = true;
+                }
+                if existed {
+                    self.routing_filter_dirty = true;
                 }
                 let _ = entry.tx.send(Err(RpcError::Timeout));
             }
@@ -1438,6 +1466,16 @@ impl<T: UdpTransport> DhtNode<T> {
         if self.snapshot_state == SnapshotPublishState::Dirty {
             self.publish_compact_snapshot();
         }
+        if self.routing_filter_dirty {
+            self.publish_routing_filter_snapshot();
+        }
+    }
+
+    fn publish_routing_filter_snapshot(&mut self) {
+        let _ = self
+            .filter_tx
+            .send(Arc::new(self.routing.filter_snapshot()));
+        self.routing_filter_dirty = false;
     }
 
     fn family_routing_gauge(&self) -> &AtomicU64 {
@@ -3227,6 +3265,116 @@ mod tests {
         assert!(node.wire.try_recv_sent().is_none());
         assert_eq!(node.handle.metrics().rate_limited_dropped, 3);
         assert_eq!(node.handle.metrics().passive_announces_emitted, 3);
+
+        node.shutdown().await;
+    }
+
+    fn bep42_id_for_bucket(
+        origin: NodeId,
+        bucket_idx: u8,
+        ip: Ipv4Addr,
+        seed: u8,
+    ) -> (NodeId, CanonicalAddr) {
+        let addr = CanonicalAddr::from_v4(SocketAddrV4::new(ip, 6881 + u16::from(seed)));
+        for hi in 0..=u8::MAX {
+            for lo in 0..=u8::MAX {
+                let mut entropy = [seed; 17];
+                entropy[0] = hi;
+                entropy[1] = lo;
+                let id = generate_bep42_node_id(IpAddr::V4(ip), hi, entropy, None);
+                if origin.xor_distance(&id).bucket_index() == Some(bucket_idx) {
+                    return (id, addr);
+                }
+            }
+        }
+        panic!("failed to find BEP 42 node id for bucket {bucket_idx}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn routing_filter_snapshot_updates_on_insert_non_evicting_failure_sweep_and_rekey() {
+        let mut cfg = test_config(VirtualNodeId::new(IpFamily::V4, 0));
+        cfg.k_bucket_size = nz(2);
+        cfg.bep42_enabled = true;
+        let (mut node, _) = spawn_test_node(cfg, v4(1, 6881), 8, SiblingSnapshots::default());
+
+        let initial_origin = node.handle.origin_id().await.expect("origin");
+        // Choose bucket 159 (50% of random IDs) so finding BEP 42 IDs is instant.
+        let (id1, addr1) =
+            bep42_id_for_bucket(initial_origin, 159, Ipv4Addr::new(198, 51, 100, 1), 1);
+        let (id2, addr2) =
+            bep42_id_for_bucket(initial_origin, 159, Ipv4Addr::new(198, 51, 101, 2), 2);
+        let (cand_id, cand_addr) =
+            bep42_id_for_bucket(initial_origin, 159, Ipv4Addr::new(198, 51, 102, 3), 3);
+
+        assert!(node.handle.would_admit_discovered(cand_id, cand_addr));
+
+        // 1) Insert 2 BEP 42-verified peers into bucket 159 -> sweep flushes FullHealthyVerified.
+        let ext_v1 = Some(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(203, 0, 113, 10),
+            6881,
+        )));
+        ping_and_respond(&mut node, addr1, id1, ext_v1).await;
+        ping_and_respond(&mut node, addr2, id2, ext_v1).await;
+        tokio::time::advance(SWEEP_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !node.handle.would_admit_discovered(cand_id, cand_addr),
+            "full healthy BEP 42 bucket must reject discovery candidate"
+        );
+
+        // 2) Single non-evicting failure via record_failure_by_id flips bucket back to Open.
+        assert!(
+            !node
+                .handle
+                .record_failure_by_id(id1, NonZeroU8::new(3).expect("3"))
+                .await
+                .expect("record failure")
+        );
+        tokio::time::advance(SWEEP_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert!(
+            node.handle.would_admit_discovered(cand_id, cand_addr),
+            "non-evicting failure 0->1 must reopen bucket for discovery"
+        );
+
+        // 3) Re-heal id1 -> bucket becomes FullHealthyVerified again.
+        ping_and_respond(&mut node, addr1, id1, ext_v1).await;
+        tokio::time::advance(SWEEP_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert!(!node.handle.would_admit_discovered(cand_id, cand_addr));
+
+        // 4) Single non-evicting failure via handle_sweep outbound query timeout updates snapshot
+        //    on the same sweep tick!
+        let h = node.handle.clone();
+        let timeout_fut = tokio::spawn(async move { h.ping(addr1).await });
+        let _ = node.wire.next_sent().await;
+        tokio::time::advance(cfg.query_timeout + SWEEP_INTERVAL).await;
+        assert!(matches!(
+            timeout_fut.await.expect("join"),
+            Err(RpcError::Timeout)
+        ));
+        assert!(
+            node.handle.would_admit_discovered(cand_id, cand_addr),
+            "outbound sweep timeout 0->1 must publish Open bucket on same tick"
+        );
+
+        // 5) Re-heal id1 to FullHealthyVerified, then trigger BEP 42 rekey_origin (3rd distinct
+        //    prefix vote) and verify snapshot publishes immediately without waiting for sweep.
+        ping_and_respond(&mut node, addr1, id1, ext_v1).await;
+        tokio::time::advance(SWEEP_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert!(!node.handle.would_admit_discovered(cand_id, cand_addr));
+
+        let voter3 =
+            CanonicalAddr::from_v4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 103, 1), 6881));
+        ping_and_respond(&mut node, voter3, NodeId::new([0x44; 20]), ext_v1).await;
+
+        let new_origin = node.handle.origin_id().await.expect("new origin");
+        assert_ne!(new_origin, initial_origin);
+        assert!(
+            !node.handle.would_admit_discovered(new_origin, addr1),
+            "rekey_origin must immediately publish snapshot with new origin"
+        );
 
         node.shutdown().await;
     }

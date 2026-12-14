@@ -605,6 +605,21 @@ impl DhtService {
             .ok_or(RpcError::InvalidVirtualNode(vnode))
     }
 
+    /// Synchronously checks whether `vnode`'s latest routing-table snapshot would admit a newly
+    /// discovered `(id, addr)` contact for discovery probing.
+    ///
+    /// Fails closed (`false`) if `vnode` is unknown or after [`DhtService::shutdown`].
+    #[must_use]
+    pub fn would_admit_discovered(
+        &self,
+        vnode: VirtualNodeId,
+        id: NodeId,
+        addr: CanonicalAddr,
+    ) -> bool {
+        self.handle_for(vnode)
+            .is_ok_and(|handle| handle.would_admit_discovered(id, addr))
+    }
+
     fn select_vnode_for_family(&self, family: IpFamily) -> Result<VirtualNodeId, RpcError> {
         if *self.shutdown_tx.borrow() {
             return Err(RpcError::Shutdown);
@@ -1661,10 +1676,19 @@ mod tests {
             .expect("p1_v4 present");
         assert_eq!(p1_entry.owner, v4_0);
 
+        let v4_0 = VirtualNodeId::new(IpFamily::V4, 0);
+        let unknown_v4 = VirtualNodeId::new(IpFamily::V4, 99);
+        let probe_id = NodeId::new([0x88; 20]);
+        let probe_addr = canonicalize_socket_addr("198.51.100.88:6881".parse().expect("v4"));
+        assert!(svc_a.would_admit_discovered(v4_0, probe_id, probe_addr));
+        assert!(!svc_a.would_admit_discovered(unknown_v4, probe_id, probe_addr));
+
         let metrics_handle = svc_a.metrics_handle();
         svc_a.shutdown().await;
         svc_p1.shutdown().await;
         svc_p2.shutdown().await;
+
+        assert!(!svc_a.would_admit_discovered(v4_0, probe_id, probe_addr));
 
         let after_shutdown = metrics_handle.snapshot();
         assert_eq!(after_shutdown.routing_nodes_v4, 0);

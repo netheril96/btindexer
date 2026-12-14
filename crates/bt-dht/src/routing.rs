@@ -56,6 +56,66 @@ pub enum RejectReason {
     TableFull,
 }
 
+/// Admission state of a single Kademlia bucket for lock-free discovery pre-filtering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BucketAdmission {
+    /// Bucket has open slots (`len < k_bucket_size`) or at least one failing node
+    /// (`consecutive_failures > 0`).
+    Open,
+    /// Bucket is full of zero-failure nodes, but at least one lacks BEP 42 verification.
+    Bep42UpgradeOnly,
+    /// Bucket is full of zero-failure BEP 42-verified nodes.
+    ///
+    /// Discovery pre-filtering intentionally skips this bucket (even though
+    /// [`RoutingTable::upsert_responded`] would evict the oldest verified node) to avoid
+    /// churning healthy shallow buckets via random discovery pings.
+    FullHealthyVerified,
+}
+
+/// Compact point-in-time admission snapshot published by [`RoutingTable`] for lock-free
+/// discovery pre-filtering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutingFilterSnapshot {
+    family: IpFamily,
+    origin: NodeId,
+    table_bep42_only: bool,
+    buckets: [BucketAdmission; 160],
+}
+
+impl RoutingFilterSnapshot {
+    /// Synchronously checks whether a newly discovered `(id, addr)` contact is eligible for
+    /// outbound discovery probing against this routing-table snapshot.
+    ///
+    /// Intentionally returns `false` for [`BucketAdmission::FullHealthyVerified`] buckets
+    /// (even though [`RoutingTable::upsert_responded`] would evict the oldest verified node)
+    /// to avoid churning healthy shallow buckets via random discovery pings.
+    #[must_use]
+    pub fn would_admit(&self, id: NodeId, addr: CanonicalAddr) -> bool {
+        if addr.family() != self.family || !addr.is_routable_peer() || id == self.origin {
+            return false;
+        }
+        let Some(bucket_idx) = self
+            .origin
+            .xor_distance(&id)
+            .bucket_index()
+            .map(usize::from)
+        else {
+            return false;
+        };
+        match self.buckets[bucket_idx] {
+            BucketAdmission::Open => {
+                if self.table_bep42_only {
+                    verify_bep42_node_id(addr.ip(), &id)
+                } else {
+                    true
+                }
+            }
+            BucketAdmission::Bep42UpgradeOnly => verify_bep42_node_id(addr.ip(), &id),
+            BucketAdmission::FullHealthyVerified => false,
+        }
+    }
+}
+
 /// Result of [`RoutingTable::upsert_responded`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InsertOutcome {
@@ -223,6 +283,43 @@ impl RoutingTable {
     #[must_use]
     pub fn id_for_addr(&self, addr: &CanonicalAddr) -> Option<NodeId> {
         self.addr_to_id.get(addr).copied()
+    }
+
+    /// Computes a [`RoutingFilterSnapshot`] summarizing per-bucket and table-wide discovery
+    /// admission eligibility.
+    #[must_use]
+    pub fn filter_snapshot(&self) -> RoutingFilterSnapshot {
+        let k = self.k_bucket_size.get();
+        let buckets = std::array::from_fn(|idx| {
+            let bucket = &self.buckets[idx];
+            if bucket.len() < k
+                || bucket
+                    .iter()
+                    .any(|id| self.nodes[id].consecutive_failures > 0)
+            {
+                BucketAdmission::Open
+            } else if bucket.iter().any(|id| !self.nodes[id].bep42_verified) {
+                BucketAdmission::Bep42UpgradeOnly
+            } else {
+                BucketAdmission::FullHealthyVerified
+            }
+        });
+
+        let table_bep42_only = self.nodes.len() >= self.max_nodes.get()
+            && self
+                .most_populated_bucket_idx()
+                .and_then(|bucket_idx| self.select_victim_in_bucket(bucket_idx, None))
+                .is_some_and(|victim| {
+                    let rec = &self.nodes[&victim];
+                    rec.consecutive_failures == 0 && rec.bep42_verified
+                });
+
+        RoutingFilterSnapshot {
+            family: self.family,
+            origin: self.origin,
+            table_bep42_only,
+            buckets,
+        }
     }
 
     /// Inserts or refreshes a node that has produced a verified KRPC response.
@@ -1324,5 +1421,359 @@ mod tests {
         ids.sort();
         let snap_ids: Vec<NodeId> = all.iter().map(|n| n.id).collect();
         assert_eq!(snap_ids, ids);
+    }
+
+    fn bep42_id_in_bucket(
+        origin: NodeId,
+        bucket_idx: u8,
+        ip: Ipv4Addr,
+        seed: u8,
+    ) -> (NodeId, CanonicalAddr) {
+        let addr = CanonicalAddr::from_v4(SocketAddrV4::new(ip, 6881 + u16::from(seed)));
+        for attempt in 0..=u16::from(u8::MAX) {
+            let rand_byte = seed.wrapping_add(u8::try_from(attempt).expect("fits"));
+            let mut entropy = [seed; 17];
+            entropy[0] = rand_byte;
+            let mut id = generate_bep42_node_id(IpAddr::V4(ip), rand_byte, entropy, None);
+            // Adjust only middle bytes? No, CRC32C covers first 21 bits, so filter by bucket!
+            if origin.xor_distance(&id).bucket_index() == Some(bucket_idx) {
+                return (id, addr);
+            }
+            let _ = &mut id;
+        }
+        // Fallback: vary entropy byte 16 across 256*256 candidates (expected ~2 tries for bucket 159).
+        for hi in 0..=u8::MAX {
+            for lo in 0..=u8::MAX {
+                let mut entropy = [seed; 17];
+                entropy[0] = hi;
+                entropy[1] = lo;
+                let id = generate_bep42_node_id(IpAddr::V4(ip), hi, entropy, None);
+                if origin.xor_distance(&id).bucket_index() == Some(bucket_idx) {
+                    return (id, addr);
+                }
+            }
+        }
+        panic!("failed to find BEP 42 node id for bucket {bucket_idx}");
+    }
+
+    #[test]
+    fn filter_snapshot_covers_admission_states_table_cap_filters_and_rekey() {
+        let t0 = Instant::now();
+        let origin = NodeId::ZERO;
+        // k = 2, max_nodes = 4 so we can saturate bucket 159 and table capacity cleanly.
+        let mut table = RoutingTable::new(IpFamily::V4, origin, nz(2), nz(4));
+
+        // Empty table: bucket 159 is Open and admits both unverified & verified contacts,
+        // while rejecting wrong family, unroutable addrs, and self ID.
+        let empty_snap = table.filter_snapshot();
+        assert_eq!(empty_snap.buckets[159], BucketAdmission::Open);
+        assert!(!empty_snap.table_bep42_only);
+
+        let unverified_b159 = id_in_bucket(origin, 159, 1);
+        let addr_unverified = v4_addr(198, 51, 100, 1, 6881);
+        assert!(empty_snap.would_admit(unverified_b159, addr_unverified));
+        assert!(!empty_snap.would_admit(origin, addr_unverified));
+        assert!(!empty_snap.would_admit(unverified_b159, v6_addr(1, 6881)));
+        assert!(!empty_snap.would_admit(unverified_b159, v4_addr(198, 51, 100, 1, 0)));
+        assert!(!empty_snap.would_admit(unverified_b159, v4_addr(0, 0, 0, 0, 6881)));
+        assert!(!empty_snap.would_admit(unverified_b159, v4_addr(224, 0, 0, 1, 6881)));
+
+        // Fill bucket 159 with 1 unverified + 1 BEP 42-verified node -> Bep42UpgradeOnly.
+        assert_eq!(
+            table.upsert_responded(unverified_b159, addr_unverified, t0),
+            InsertOutcome::Inserted
+        );
+        let (ver_1, addr_ver_1) =
+            bep42_id_in_bucket(origin, 159, Ipv4Addr::new(198, 51, 100, 10), 1);
+        assert_eq!(
+            table.upsert_responded(ver_1, addr_ver_1, t0 + Duration::from_secs(1)),
+            InsertOutcome::Inserted
+        );
+
+        let upgrade_snap = table.filter_snapshot();
+        assert_eq!(upgrade_snap.buckets[159], BucketAdmission::Bep42UpgradeOnly);
+        let (ver_candidate, addr_ver_candidate) =
+            bep42_id_in_bucket(origin, 159, Ipv4Addr::new(198, 51, 100, 11), 2);
+        assert!(!upgrade_snap.would_admit(id_in_bucket(origin, 159, 99), addr_unverified));
+        assert!(upgrade_snap.would_admit(ver_candidate, addr_ver_candidate));
+
+        // Upgrade bucket 159 to 2 healthy BEP 42-verified nodes -> FullHealthyVerified!
+        assert_eq!(
+            table.upsert_responded(
+                ver_candidate,
+                addr_ver_candidate,
+                t0 + Duration::from_secs(2)
+            ),
+            InsertOutcome::Evicted(unverified_b159)
+        );
+        let full_snap = table.filter_snapshot();
+        assert_eq!(full_snap.buckets[159], BucketAdmission::FullHealthyVerified);
+        let (ver_third, addr_ver_third) =
+            bep42_id_in_bucket(origin, 159, Ipv4Addr::new(198, 51, 100, 12), 3);
+        assert!(!full_snap.would_admit(ver_third, addr_ver_third));
+        assert!(!full_snap.would_admit(id_in_bucket(origin, 159, 55), addr_unverified));
+
+        // A single non-evicting failure in bucket 159 flips it back to Open!
+        assert!(!table.record_failure_by_id(&ver_1, nz_u8(3)));
+        let degraded_snap = table.filter_snapshot();
+        assert_eq!(degraded_snap.buckets[159], BucketAdmission::Open);
+        assert!(degraded_snap.would_admit(id_in_bucket(origin, 159, 55), addr_unverified));
+
+        // Refresh ver_1 so bucket 159 is FullHealthyVerified again, then fill bucket 158 with
+        // 2 verified nodes so total nodes == max_nodes (4) and most-populated bucket is verified.
+        assert_eq!(
+            table.upsert_responded(ver_1, addr_ver_1, t0 + Duration::from_secs(3)),
+            InsertOutcome::Updated
+        );
+        let (ver_158_a, addr_158_a) =
+            bep42_id_in_bucket(origin, 158, Ipv4Addr::new(198, 51, 100, 20), 4);
+        let (ver_158_b, addr_158_b) =
+            bep42_id_in_bucket(origin, 158, Ipv4Addr::new(198, 51, 100, 21), 5);
+        assert_eq!(
+            table.upsert_responded(ver_158_a, addr_158_a, t0 + Duration::from_secs(4)),
+            InsertOutcome::Inserted
+        );
+        assert_eq!(
+            table.upsert_responded(ver_158_b, addr_158_b, t0 + Duration::from_secs(5)),
+            InsertOutcome::Inserted
+        );
+        assert_eq!(table.len(), 4);
+
+        let table_full_snap = table.filter_snapshot();
+        assert!(table_full_snap.table_bep42_only);
+        // Bucket 157 is Open (empty), yet table_bep42_only rejects unverified and admits BEP 42!
+        assert_eq!(table_full_snap.buckets[157], BucketAdmission::Open);
+        assert!(!table_full_snap.would_admit(id_in_bucket(origin, 157, 7), addr_unverified));
+        let (ver_157, addr_157) =
+            bep42_id_in_bucket(origin, 157, Ipv4Addr::new(198, 51, 100, 30), 6);
+        assert!(table_full_snap.would_admit(ver_157, addr_157));
+
+        // Rekeying origin re-buckets entries and updates snapshot origin/buckets immediately.
+        let new_origin = ver_1;
+        table.rekey_origin(new_origin);
+        let rekeyed_snap = table.filter_snapshot();
+        assert_eq!(rekeyed_snap.origin, new_origin);
+        assert!(!rekeyed_snap.would_admit(new_origin, addr_ver_1));
+        assert!(!rekeyed_snap.table_bep42_only);
+    }
+
+    fn reference_would_admit(table: &RoutingTable, id: NodeId, addr: CanonicalAddr) -> bool {
+        if addr.family() != table.family() || !addr.is_routable_peer() || id == table.origin() {
+            return false;
+        }
+        let Some(bucket_idx) = table
+            .origin()
+            .xor_distance(&id)
+            .bucket_index()
+            .map(usize::from)
+        else {
+            return false;
+        };
+
+        let all = table.snapshot_all();
+        let mut by_bucket: [Vec<NodeSnapshot>; 160] = std::array::from_fn(|_| Vec::new());
+        for snap in &all {
+            if let Some(idx) = table
+                .origin()
+                .xor_distance(&snap.id)
+                .bucket_index()
+                .map(usize::from)
+            {
+                by_bucket[idx].push(*snap);
+            }
+        }
+
+        let target_bucket = &by_bucket[bucket_idx];
+        let admission = if target_bucket.len() < table.k_bucket_size().get()
+            || target_bucket.iter().any(|s| s.consecutive_failures > 0)
+        {
+            BucketAdmission::Open
+        } else if target_bucket.iter().any(|s| !s.bep42_verified) {
+            BucketAdmission::Bep42UpgradeOnly
+        } else {
+            BucketAdmission::FullHealthyVerified
+        };
+
+        let table_bep42_only = if all.len() >= table.max_nodes().get() {
+            let victim_bucket_idx = by_bucket
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.len() > 1)
+                .max_by_key(|&(idx, b)| (b.len(), idx))
+                .or_else(|| {
+                    by_bucket
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| !b.is_empty())
+                        .max_by_key(|&(idx, b)| (b.len(), idx))
+                })
+                .map(|(idx, _)| idx);
+
+            victim_bucket_idx
+                .and_then(|idx| {
+                    by_bucket[idx]
+                        .iter()
+                        .max_by_key(|s| {
+                            (
+                                s.consecutive_failures,
+                                !s.bep42_verified,
+                                Reverse(s.last_responded_at),
+                                s.id,
+                            )
+                        })
+                        .copied()
+                })
+                .is_some_and(|victim| victim.consecutive_failures == 0 && victim.bep42_verified)
+        } else {
+            false
+        };
+
+        match admission {
+            BucketAdmission::Open => {
+                if table_bep42_only {
+                    verify_bep42_node_id(addr.ip(), &id)
+                } else {
+                    true
+                }
+            }
+            BucketAdmission::Bep42UpgradeOnly => verify_bep42_node_id(addr.ip(), &id),
+            BucketAdmission::FullHealthyVerified => false,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(u8)]
+    enum DiffEvent {
+        Insert = 0,
+        Update = 1,
+        Evict = 2,
+        Reject = 3,
+        DropNode = 4,
+        FailNonEvict = 5,
+        FailEvict = 6,
+        Rekey = 7,
+        Open = 8,
+        Upgrade = 9,
+        Full = 10,
+        TableBep42 = 11,
+    }
+
+    #[derive(Default)]
+    struct DifferentialCoverage([bool; 12]);
+
+    impl DifferentialCoverage {
+        fn mark(&mut self, ev: DiffEvent) {
+            self.0[ev as usize] = true;
+        }
+
+        fn record_snapshot(&mut self, snap: &RoutingFilterSnapshot) {
+            if snap.table_bep42_only {
+                self.mark(DiffEvent::TableBep42);
+            }
+            for bucket_state in snap.buckets {
+                match bucket_state {
+                    BucketAdmission::Open => self.mark(DiffEvent::Open),
+                    BucketAdmission::Bep42UpgradeOnly => self.mark(DiffEvent::Upgrade),
+                    BucketAdmission::FullHealthyVerified => self.mark(DiffEvent::Full),
+                }
+            }
+        }
+
+        fn assert_all_seen(&self) {
+            assert!(
+                self.0.iter().all(|&seen| seen),
+                "missing differential coverage events: {:?}",
+                self.0
+            );
+        }
+    }
+
+    #[test]
+    fn filter_snapshot_differential_10000_op_parity() {
+        let mut rng = StdRng::seed_from_u64(0x5EED_F117_E200_0001);
+        let mut now = Instant::now();
+        let origin = NodeId::ZERO;
+        let mut table = RoutingTable::new(IpFamily::V4, origin, nz(2), nz(8));
+
+        let mut pool: Vec<(NodeId, CanonicalAddr)> = Vec::new();
+        for i in 1..=16u8 {
+            let ip = Ipv4Addr::new(198, 51, 100, i);
+            let bucket = if i <= 8 { 159 } else { 158 };
+            pool.push(bep42_id_in_bucket(origin, bucket, ip, i));
+            pool.push((
+                id_in_bucket(origin, bucket, i.wrapping_add(100)),
+                v4_addr(198, 51, 100, i.wrapping_add(64), 6900 + u16::from(i)),
+            ));
+        }
+
+        let mut cov = DifferentialCoverage::default();
+        for step in 0..10_000usize {
+            now += Duration::from_millis(5);
+            match rng.next_u32() % 10 {
+                0..=5 => {
+                    let (id, addr) = pool[(rng.next_u32() as usize) % pool.len()];
+                    match table.upsert_responded(id, addr, now) {
+                        InsertOutcome::Inserted => cov.mark(DiffEvent::Insert),
+                        InsertOutcome::Updated => cov.mark(DiffEvent::Update),
+                        InsertOutcome::Evicted(_) => cov.mark(DiffEvent::Evict),
+                        InsertOutcome::Rejected(_) => cov.mark(DiffEvent::Reject),
+                    }
+                }
+                6 => {
+                    let (id, _) = pool[(rng.next_u32() as usize) % pool.len()];
+                    if table.drop_node(&id) {
+                        cov.mark(DiffEvent::DropNode);
+                    }
+                }
+                7..=8 => {
+                    if step % 2 == 0 {
+                        let (id, _) = pool[(rng.next_u32() as usize) % pool.len()];
+                        if table.contains_id(&id) {
+                            if table.record_failure_by_id(&id, nz_u8(2)) {
+                                cov.mark(DiffEvent::FailEvict);
+                            } else {
+                                cov.mark(DiffEvent::FailNonEvict);
+                            }
+                        }
+                    } else {
+                        let (_, addr) = pool[(rng.next_u32() as usize) % pool.len()];
+                        if table.contains_addr(&addr) {
+                            if table.record_failure_by_addr(&addr, nz_u8(2)).is_some() {
+                                cov.mark(DiffEvent::FailEvict);
+                            } else {
+                                cov.mark(DiffEvent::FailNonEvict);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let (new_origin, _) = pool[(rng.next_u32() as usize) % pool.len()];
+                    table.rekey_origin(new_origin);
+                    cov.mark(DiffEvent::Rekey);
+                }
+            }
+
+            let snap = table.filter_snapshot();
+            cov.record_snapshot(&snap);
+
+            for probe_idx in 0..3 {
+                let (pid, paddr) = pool[((step + probe_idx) * 7) % pool.len()];
+                assert_eq!(
+                    snap.would_admit(pid, paddr),
+                    reference_would_admit(&table, pid, paddr),
+                    "parity mismatch at step {step}"
+                );
+            }
+            assert_eq!(
+                snap.would_admit(table.origin(), pool[0].1),
+                reference_would_admit(&table, table.origin(), pool[0].1)
+            );
+            assert_eq!(
+                snap.would_admit(pool[0].0, v6_addr(1, 6881)),
+                reference_would_admit(&table, pool[0].0, v6_addr(1, 6881))
+            );
+        }
+
+        cov.assert_all_seen();
     }
 }
