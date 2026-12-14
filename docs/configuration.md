@@ -44,8 +44,8 @@ storage {
 dht {
   disable_ipv4: false
   disable_ipv6: false
-  listen_ipv4: "0.0.0.0:6881"
-  listen_ipv6: "[::]:6881"
+  listen_ipv4: "0.0.0.0:33337"
+  listen_ipv6: "[::]:33337"
   virtual_nodes_per_family: 1      # [1, 256]
   disable_bep42: false
   # bootstrap_nodes: "router.bittorrent.com:6881"
@@ -133,6 +133,7 @@ logging {
 - **Other key defaults:**
   - `storage.data_dir`: `./data` (`metadata.db`, `derived/`, and `dht_nodes.pb` inside it).
   - `storage.sqlite.synchronous`: `FULL`; `wal_checkpoint_interval_secs`: `300`; `fjall.stats_flush_interval_secs`: `60`.
+  - `dht.listen_ipv4` / `dht.listen_ipv6`: `0.0.0.0:33337` / `[::]:33337`.
   - `dht.bootstrap_nodes` (when omitted): `router.bittorrent.com:6881`, `dht.transmissionbt.com:6881`, `router.utorrent.com:6881`, `dht.libtorrent.org:25401`.
   - `dht.max_persisted_nodes_per_family`: `min(max_nodes_per_family, 2000)` (hard cap `65536`).
   - `api.listen_addr`: `127.0.0.1:8080` when both `listen_addr` and `listen_unix` are omitted; `api.unix_socket_mode`: `0o600` (`384`).

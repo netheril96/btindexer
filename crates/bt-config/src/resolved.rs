@@ -60,7 +60,8 @@ pub const DEFAULT_BOOTSTRAP_NODES: &[&str] = &[
 ];
 
 const MIB_BYTES: u64 = 1024 * 1024;
-const DEFAULT_DHT_PORT: u16 = 6881;
+/// Default UDP/TCP DHT listen port (`33337`) used when `dht.listen_ipv4` / `dht.listen_ipv6` are omitted.
+pub const DEFAULT_DHT_PORT: u16 = 33337;
 const DEFAULT_API_PORT: u16 = 8080;
 
 /// Validated SQLite page size (power of two in `[512, 65536]`).
@@ -2205,6 +2206,15 @@ mod tests {
         assert_eq!(resolved.storage.fjall.compaction_workers.get(), 1);
         assert_eq!(resolved.storage.triage_cache.memory_size.as_mb(), 128);
 
+        assert_eq!(DEFAULT_DHT_PORT, 33337);
+        assert_eq!(
+            Ipv4DhtEndpoint::default().addr(),
+            "0.0.0.0:33337".parse().unwrap()
+        );
+        assert_eq!(
+            Ipv6DhtEndpoint::default().addr(),
+            "[::]:33337".parse().unwrap()
+        );
         assert_eq!(
             resolved.dht.ip_families,
             IpFamilies::DualStack {
@@ -2212,7 +2222,24 @@ mod tests {
                 v6: Ipv6DhtEndpoint::default(),
             }
         );
-        assert_eq!(resolved.dht.bootstrap_nodes.len(), 4);
+        assert_eq!(
+            resolved
+                .dht
+                .bootstrap_nodes
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            DEFAULT_BOOTSTRAP_NODES
+        );
+        assert_eq!(
+            DEFAULT_BOOTSTRAP_NODES,
+            [
+                "router.bittorrent.com:6881",
+                "dht.transmissionbt.com:6881",
+                "router.utorrent.com:6881",
+                "dht.libtorrent.org:25401",
+            ]
+        );
         assert_eq!(
             resolved.metainfo.transports,
             PeerTransports::Both {
