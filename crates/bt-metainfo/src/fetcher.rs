@@ -16,6 +16,7 @@ use rand::RngCore as _;
 
 use crate::error::{AssemblerError, FetchError, TransportError};
 use crate::limiter::{DEFAULT_MAX_IP_ENTRIES, PerIpLimiter};
+use crate::reachability::PeerReachabilityCache;
 use crate::session::fetch_metadata_over_stream;
 use crate::transport::{
     EnabledFamilies, NoTransport, PeerTransport, TcpPeerTransport, TransportKind, UtpPeerTransport,
@@ -240,7 +241,8 @@ pub enum FetchOutcome {
         /// Peer socket address that supplied the invalid metainfo.
         peer_addr: SocketAddr,
     },
-    /// Candidate list contained zero dialable peers for the configured IP families.
+    /// Candidate list contained zero dialable peers for the configured IP families (or all
+    /// usable candidates were currently suppressed by the negative peer-reachability cache).
     NoUsablePeers,
     /// All usable candidate peers were skipped by the per-IP rate limiter (`attempts == 0`).
     RateLimited {
@@ -262,6 +264,7 @@ struct FetcherInner<TcpT, UtpT> {
     transports: ConfiguredTransports<TcpT, UtpT>,
     enabled_families: EnabledFamilies,
     limiter: Mutex<PerIpLimiter>,
+    reachability: PeerReachabilityCache,
     peer_id_gen: Arc<dyn Fn() -> NodeId + Send + Sync>,
     max_metadata_size: NonZeroUsize,
     fetch_timeout: Duration,
@@ -357,6 +360,7 @@ impl<TcpT, UtpT> MetadataFetcher<TcpT, UtpT> {
                 transports: cfg.transports,
                 enabled_families: cfg.enabled_families,
                 limiter: Mutex::new(PerIpLimiter::new(cfg.rate_limit, DEFAULT_MAX_IP_ENTRIES_NZ)),
+                reachability: PeerReachabilityCache::new(),
                 peer_id_gen: cfg.peer_id_gen,
                 max_metadata_size: cfg.max_metadata_size,
                 fetch_timeout: cfg.fetch_timeout,
@@ -380,7 +384,7 @@ impl<TcpT, UtpT> MetadataFetcher<TcpT, UtpT> {
         Arc::clone(&self.inner.metrics)
     }
 
-    fn prepare_candidates(&self, peers: &[SocketAddr]) -> Vec<SocketAddr> {
+    fn prepare_candidates(&self, peers: &[SocketAddr], now: std::time::Instant) -> Vec<SocketAddr> {
         let cap = self.inner.max_peers_per_torrent.get();
         let mut candidates = Vec::with_capacity(peers.len().min(cap));
         let mut seen = HashSet::with_capacity(peers.len().min(cap));
@@ -392,7 +396,7 @@ impl<TcpT, UtpT> MetadataFetcher<TcpT, UtpT> {
             if !self.inner.enabled_families.allows(canonical) {
                 continue;
             }
-            if seen.insert(canonical) {
+            if seen.insert(canonical) && !self.inner.reachability.is_suppressed(canonical, now) {
                 candidates.push(canonical);
                 if candidates.len() >= cap {
                     break;
@@ -569,7 +573,8 @@ where
     /// Attempts to fetch `expected_dht_hash` from up to `max_peers_per_torrent` usable candidates
     /// with at most `hedged_peers_in_flight` concurrent attempts.
     pub async fn fetch(&self, expected_dht_hash: DhtHash, peers: &[SocketAddr]) -> FetchOutcome {
-        let candidates = self.prepare_candidates(peers);
+        let now = tokio::time::Instant::now().into_std();
+        let candidates = self.prepare_candidates(peers, now);
         if candidates.is_empty() {
             return FetchOutcome::NoUsablePeers;
         }
@@ -688,7 +693,50 @@ where
                 }
             }
         };
+        self.record_peer_reachability(peer_addr, &res);
         (peer_addr, res)
+    }
+
+    fn record_peer_reachability(
+        &self,
+        peer_addr: SocketAddr,
+        res: &Result<(ParsedTorrent, TransportKind), FetchError>,
+    ) {
+        match res {
+            Err(FetchError::Transport(TransportError::Timeout)) => {
+                let now = tokio::time::Instant::now().into_std();
+                self.inner
+                    .reachability
+                    .record_connect_timeout(peer_addr, now);
+            }
+            Ok(_)
+            | Err(
+                FetchError::HandshakeMismatch
+                | FetchError::UnsupportedExtension
+                | FetchError::MalformedFrame
+                | FetchError::FrameTooLarge
+                | FetchError::TooManyIgnoredFrames
+                | FetchError::DuplicateExtHandshake
+                | FetchError::UnexpectedMetadataBeforeHandshake
+                | FetchError::PeerRejected
+                | FetchError::Wire(_)
+                | FetchError::Assembler(_)
+                | FetchError::HashMismatch
+                | FetchError::InvalidMetainfo(_)
+                | FetchError::PostHandshakeIo(_),
+            ) => self.inner.reachability.record_reachable(peer_addr),
+            Err(
+                FetchError::Transport(
+                    TransportError::Connect(_)
+                    | TransportError::Utp(_)
+                    | TransportError::Bind(_)
+                    | TransportError::InvalidPeerAddr(_)
+                    | TransportError::AddressFamilyDisabled(_),
+                )
+                | FetchError::PreHandshakeIo(_)
+                | FetchError::Timeout,
+            ) => {}
+        }
     }
 
     async fn dial_and_fetch<T: PeerTransport>(
@@ -1737,5 +1785,199 @@ mod tests {
         assert_eq!(final_snap.hash_mismatches, 1);
         assert_eq!(final_snap.invalid_metainfo, 1);
         assert_eq!(final_snap.protocol_errors, 8);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reachability_cache_suppresses_after_two_timeouts_backfills_and_expires_after_120s() {
+        let info = v1_single_info(b"reachability.bin", 512);
+        let hash = sha1_dht(&info);
+        let dead_peer: SocketAddr = "10.9.0.1:6881".parse().expect("valid");
+        let fresh_peer: SocketAddr = "10.9.0.2:6881".parse().expect("valid");
+
+        let tcp = Arc::new(FakePeerTransport::new(TransportKind::Tcp, {
+            let info = info.clone();
+            move |addr| {
+                if addr == dead_peer {
+                    FakeBehavior::ConnectTimeout
+                } else {
+                    FakeBehavior::ServeValid {
+                        expected_hash: hash,
+                        raw_info: info.clone(),
+                    }
+                }
+            }
+        }));
+        let fetcher = make_fake_fetcher(
+            ConfiguredTransports::tcp_only(
+                FakeTransportRef(Arc::clone(&tcp)),
+                Duration::from_secs(3),
+            ),
+            EnabledFamilies::V4Only,
+            rate_limit(50.0, 50),
+            1,
+            1, // max_peers_per_torrent = 1 so backfill is directly observable!
+        );
+
+        // Two consecutive connect timeouts on dead_peer suppress it.
+        for _ in 0..2 {
+            let out = fetcher.fetch(hash, &[dead_peer]).await;
+            assert!(matches!(
+                out,
+                FetchOutcome::Failed {
+                    attempts: 1,
+                    last_error: FetchError::Transport(TransportError::Timeout),
+                    ..
+                }
+            ));
+        }
+        assert_eq!(fetcher.metrics().tcp_attempts, 2);
+
+        // All-suppressed list returns NoUsablePeers without dialing!
+        assert!(matches!(
+            fetcher.fetch(hash, &[dead_peer]).await,
+            FetchOutcome::NoUsablePeers
+        ));
+        assert_eq!(fetcher.metrics().tcp_attempts, 2);
+
+        // With dead_peer suppressed, fresh_peer (at index 1) backfills max_peers_per_torrent = 1!
+        let out_backfill = fetcher.fetch(hash, &[dead_peer, fresh_peer]).await;
+        assert!(matches!(
+            out_backfill,
+            FetchOutcome::Success { peer_addr, .. } if peer_addr == fresh_peer
+        ));
+        assert_eq!(fetcher.metrics().tcp_attempts, 3);
+
+        // Advancing 119s keeps dead_peer suppressed; advancing past 120s re-enables it!
+        tokio::time::advance(Duration::from_secs(119)).await;
+        assert!(matches!(
+            fetcher.fetch(hash, &[dead_peer]).await,
+            FetchOutcome::NoUsablePeers
+        ));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(matches!(
+            fetcher.fetch(hash, &[dead_peer]).await,
+            FetchOutcome::Failed {
+                attempts: 1,
+                last_error: FetchError::Transport(TransportError::Timeout),
+                ..
+            }
+        ));
+        assert_eq!(fetcher.metrics().tcp_attempts, 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reachability_cache_resets_on_reachable_error_and_ignores_connection_refused() {
+        let hash = DhtHash::new([0x42; 20]);
+        let peer_a: SocketAddr = "10.9.1.1:6881".parse().expect("valid");
+        let peer_b: SocketAddr = "10.9.1.2:6881".parse().expect("valid");
+
+        // 1) 1st timeout -> PeerRejected (reachable) resets streak -> next timeout does NOT suppress,
+        //    and only a 2nd consecutive timeout suppresses.
+        let tcp_mode_a = Arc::new(Mutex::new(FakeBehavior::ConnectTimeout));
+        let tcp_a = Arc::new(FakePeerTransport::new(TransportKind::Tcp, {
+            let mode = Arc::clone(&tcp_mode_a);
+            move |_| mode.lock().expect("lock").clone()
+        }));
+        let fetcher_a = make_fake_fetcher(
+            ConfiguredTransports::tcp_only(
+                FakeTransportRef(Arc::clone(&tcp_a)),
+                Duration::from_secs(3),
+            ),
+            EnabledFamilies::V4Only,
+            rate_limit(50.0, 50),
+            1,
+            6,
+        );
+        assert!(matches!(
+            fetcher_a.fetch(hash, &[peer_a]).await,
+            FetchOutcome::Failed { attempts: 1, .. }
+        ));
+        *tcp_mode_a.lock().expect("lock") = FakeBehavior::PeerReject(hash);
+        assert!(matches!(
+            fetcher_a.fetch(hash, &[peer_a]).await,
+            FetchOutcome::Failed {
+                attempts: 1,
+                last_error: FetchError::PeerRejected,
+                ..
+            }
+        ));
+        *tcp_mode_a.lock().expect("lock") = FakeBehavior::ConnectTimeout;
+        assert!(matches!(
+            fetcher_a.fetch(hash, &[peer_a]).await,
+            FetchOutcome::Failed { attempts: 1, .. }
+        ));
+        assert!(matches!(
+            fetcher_a.fetch(hash, &[peer_a]).await,
+            FetchOutcome::Failed { attempts: 1, .. }
+        ));
+        assert!(matches!(
+            fetcher_a.fetch(hash, &[peer_a]).await,
+            FetchOutcome::NoUsablePeers
+        ));
+
+        // 2) ConnectionRefused alone never suppresses even after repeated failures.
+        let tcp_b = Arc::new(FakePeerTransport::new(TransportKind::Tcp, |_| {
+            FakeBehavior::ConnectRefused
+        }));
+        let fetcher_b = make_fake_fetcher(
+            ConfiguredTransports::tcp_only(
+                FakeTransportRef(Arc::clone(&tcp_b)),
+                Duration::from_secs(3),
+            ),
+            EnabledFamilies::V4Only,
+            rate_limit(50.0, 50),
+            1,
+            6,
+        );
+        for _ in 0..4 {
+            assert!(matches!(
+                fetcher_b.fetch(hash, &[peer_b]).await,
+                FetchOutcome::Failed { attempts: 1, .. }
+            ));
+        }
+        assert_eq!(fetcher_b.metrics().tcp_attempts, 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reachability_cache_both_mode_utp_fallback_timeout_suppresses() {
+        let hash = DhtHash::new([0x43; 20]);
+        let peer_c: SocketAddr = "10.9.1.3:6881".parse().expect("valid");
+
+        let tcp_c = Arc::new(FakePeerTransport::new(TransportKind::Tcp, |_| {
+            FakeBehavior::ConnectRefused
+        }));
+        let utp_c = Arc::new(FakePeerTransport::new(TransportKind::Utp, |_| {
+            FakeBehavior::ConnectTimeout
+        }));
+        let fetcher_c = make_fake_fetcher(
+            ConfiguredTransports::both(
+                FakeTransportRef(Arc::clone(&tcp_c)),
+                Duration::from_secs(3),
+                FakeTransportRef(Arc::clone(&utp_c)),
+                Duration::from_secs(3),
+            ),
+            EnabledFamilies::V4Only,
+            rate_limit(50.0, 50),
+            1,
+            6,
+        );
+        for _ in 0..2 {
+            assert!(matches!(
+                fetcher_c.fetch(hash, &[peer_c]).await,
+                FetchOutcome::Failed {
+                    attempts: 1,
+                    last_error: FetchError::Transport(TransportError::Timeout),
+                    ..
+                }
+            ));
+        }
+        assert_eq!(fetcher_c.metrics().tcp_attempts, 2);
+        assert_eq!(fetcher_c.metrics().utp_attempts, 2);
+        assert!(matches!(
+            fetcher_c.fetch(hash, &[peer_c]).await,
+            FetchOutcome::NoUsablePeers
+        ));
+        assert_eq!(fetcher_c.metrics().tcp_attempts, 2);
+        assert_eq!(fetcher_c.metrics().utp_attempts, 2);
     }
 }

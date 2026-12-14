@@ -6,6 +6,7 @@ pub mod assembler;
 pub mod error;
 pub mod fetcher;
 pub mod limiter;
+pub mod reachability;
 pub mod session;
 pub mod transport;
 
@@ -16,6 +17,10 @@ pub use fetcher::{
     MetadataFetcherConfig, MetainfoMetrics, MetainfoMetricsSnapshot, random_peer_id,
 };
 pub use limiter::{DEFAULT_MAX_IP_ENTRIES, PerIpLimiter};
+pub use reachability::{
+    DEFAULT_CONSECUTIVE_TIMEOUT_THRESHOLD, DEFAULT_PEER_REACHABILITY_CAPACITY,
+    DEFAULT_PEER_SUPPRESSION_COOLDOWN, PeerReachabilityCache,
+};
 pub use session::{
     LOCAL_UT_METADATA_ID, MAX_EXT_MESSAGE_BYTES, MAX_IGNORED_FRAME_BYTES,
     MAX_NON_METADATA_MESSAGES, MAX_PIPELINED_REQUESTS, fetch_metadata_over_stream,

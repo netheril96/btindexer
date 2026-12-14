@@ -264,6 +264,7 @@ dependencies = [
  "futures-util",
  "librqbit-dualstack-sockets",
  "librqbit-utp",
+ "quick_cache",
  "rand 0.9.4",
  "sha1",
  "sha2 0.10.9",
