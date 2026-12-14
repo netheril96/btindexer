@@ -1,0 +1,158 @@
+# Configuration Reference
+
+`btindexer` reads an optional `.textproto` configuration file via `--config <PATH>`. When `--config` is omitted, it uses hardware auto-tuned defaults.
+
+## Loading & Auto-Tuning
+
+- **Canonical schema:** [../proto/config.proto](../proto/config.proto) (`btindexer.config.v1.Config`).
+- **Strict parsing:** Parsed with `prost-reflect` against the compiled protobuf descriptor. Unknown fields, UTF-8 BOM (`\u{FEFF}`), invalid UTF-8, directory paths, and files exceeding `4 MiB` (`4_194_304` bytes) are rejected at startup.
+- **Hardware auto-tuning:** On load, `SysHostProbe` inspects Linux `/proc/meminfo`, CPU parallelism, and `/sys/dev/block/<major>:<minor>/queue/rotational` independently for `metadata_db_path` and `derived_dir`. If probing fails (e.g. non-Linux or virtual filesystems), it logs a warning and falls back conservatively to `2 GiB` RAM, `2` CPUs, and HDD-safe defaults.
+- **Pinning defaults:** Run `btindexer config dump` to print every resolved and auto-tuned parameter as canonical `.textproto` so you can capture and pin an explicit configuration.
+- **`disable_*` boolean convention:** Every feature toggle defaults to `false` (enabled) so an empty configuration enables dual-stack DHT, BEP 42, default bootstrap nodes, passive announce harvesting, DHT node persistence, TCP/uTP metainfo transports, the HTTP API, and BEP 47 padding filtering.
+
+## Annotated `.textproto` Example
+
+The example below includes all six top-level sections (`storage`, `dht`, `metainfo`, `crawler`, `api`, `logging`):
+
+```textproto
+storage {
+  data_dir: "./data"
+  # Optional explicit overrides (default to <data_dir>/metadata.db and <data_dir>/derived):
+  # metadata_db_path: "/mnt/hdd/btindexer/metadata.db"
+  # derived_dir: "/mnt/ssd/btindexer/derived"
+
+  sqlite {
+    page_size: 32768               # Power of two in [512, 65536]
+    synchronous: FULL              # NORMAL or FULL (default: FULL)
+    persist_batch_size: 1000
+    persist_batch_interval_secs: 30
+    wal_checkpoint_interval_secs: 300
+  }
+
+  fjall {
+    cache_mb: 256
+    write_buffer_mb: 64
+    compaction_workers: 1
+    stats_flush_interval_secs: 60
+  }
+
+  triage_cache {
+    memory_mb: 256
+  }
+}
+
+dht {
+  disable_ipv4: false
+  disable_ipv6: false
+  listen_ipv4: "0.0.0.0:6881"
+  listen_ipv6: "[::]:6881"
+  virtual_nodes_per_family: 1      # [1, 256]
+  disable_bep42: false
+  # bootstrap_nodes: "router.bittorrent.com:6881"
+  disable_default_bootstrap_nodes: false
+  k_bucket_size: 64
+  max_nodes_per_family: 4000       # Must be >= k_bucket_size
+  query_timeout_ms: 4000
+  outbound_per_ip_limit { rps: 1.0 burst: 4 }
+  inbound_global_limit { rps: 50.0 burst: 20 }
+  inbound_per_ip_limit { rps: 1.0 burst: 10 }
+  bep51_interval_clamp_secs: 60
+  bep51_zero_yield_backoff_secs: 300
+  find_node_target_rotate_secs: 10
+  disable_incoming_announce_harvesting: false
+
+  # Warm-start node cache (set disable_node_persistence: true without path/cap to disable)
+  disable_node_persistence: false
+  persisted_nodes_path: "./data/dht_nodes.pb"
+  max_persisted_nodes_per_family: 2000
+}
+
+metainfo {
+  disable_tcp: false
+  disable_utp: false
+  tcp_connect_timeout_ms: 3000
+  utp_connect_timeout_ms: 3000
+  fetch_timeout_ms: 6000
+  max_metadata_size_bytes: 4194304 # [16384, 67108864]
+  hedged_peers_in_flight: 2        # Must be <= max_peers_per_torrent
+  max_peers_per_torrent: 6
+  per_ip_limit { rps: 2.0 burst: 4 }
+}
+
+crawler {
+  find_node_concurrency: 64
+  sample_concurrency: 64
+  get_peers_concurrency: 128
+  metadata_fetch_concurrency: 256
+  channel_capacity: 1024
+  triage_batch_size: 500
+  triage_batch_wait_ms: 3000
+
+  failed_hash_backoff {
+    initial_delay_secs: 3600
+    max_delay_secs: 2592000        # Must be >= initial_delay_secs
+    multiplier: 4.0                # Must be finite and >= 1.0
+    max_retries: 8
+  }
+
+  filter {
+    max_files_per_torrent: 50      # [0, 10000]
+    min_name_length: 1
+    min_total_size_bytes: 0
+    reject_invalid_utf8: false
+    disable_bep47_padding_filter: false
+    allow_private: false
+  }
+}
+
+api {
+  # Set disable_api: true (and omit all other api.* fields) to disable HTTP/UDS listeners
+  disable_api: false
+  listen_addr: "127.0.0.1:8080"
+  listen_unix: "./data/api.sock"   # <= 107 UTF-8 bytes
+  unix_socket_mode: 384            # 0o600 in decimal (allowed: 0o001..=0o777)
+  scan_chunk_size: 4096
+  max_concurrent_searches: 8
+}
+
+logging {
+  level: INFO                      # ERROR, WARN, INFO, DEBUG, TRACE
+  json_format: false
+}
+```
+
+## Key Auto-Tuned & Static Defaults
+
+- **Auto-tuned storage defaults (`storage.*`):**
+  - `sqlite.page_size`: `32768` on HDD, `16384` on SSD.
+  - `sqlite.persist_batch_size` / `persist_batch_interval_secs`: `1000` / `30s` on HDD; `500` / `15s` on SSD.
+  - `fjall.cache_mb`: `(ram_mb / 16).clamp(64, 1024)`.
+  - `fjall.write_buffer_mb`: `(ram_mb / 32).clamp(16, 128)` capped at `64` on HDD or `128` on SSD.
+  - `fjall.compaction_workers`: `1` on HDD, `(cpu_count / 4).clamp(2, 4)` on SSD.
+  - `triage_cache.memory_mb`: `(ram_mb / 16).clamp(64, 2048)`.
+- **Other key defaults:**
+  - `storage.data_dir`: `./data` (`metadata.db`, `derived/`, and `dht_nodes.pb` inside it).
+  - `storage.sqlite.synchronous`: `FULL`; `wal_checkpoint_interval_secs`: `300`; `fjall.stats_flush_interval_secs`: `60`.
+  - `dht.bootstrap_nodes` (when omitted): `router.bittorrent.com:6881`, `dht.transmissionbt.com:6881`, `router.utorrent.com:6881`, `dht.libtorrent.org:25401`.
+  - `dht.max_persisted_nodes_per_family`: `min(max_nodes_per_family, 2000)` (hard cap `65536`).
+  - `api.listen_addr`: `127.0.0.1:8080` when both `listen_addr` and `listen_unix` are omitted; `api.unix_socket_mode`: `0o600` (`384`).
+
+## Fail-Fast Validation Rules
+
+- **Contradictory `disable_*` flags:**
+  - `dht.disable_ipv4` and `dht.disable_ipv6` cannot both be `true`.
+  - `metainfo.disable_tcp` and `metainfo.disable_utp` cannot both be `true`.
+  - `dht.disable_default_bootstrap_nodes: true` fails if `dht.bootstrap_nodes` is empty.
+  - `dht.disable_node_persistence: true` rejects setting `dht.persisted_nodes_path` or `dht.max_persisted_nodes_per_family`.
+  - `api.disable_api: true` rejects setting any other `api.*` field (`listen_addr`, `listen_unix`, `unix_socket_mode`, `scan_chunk_size`, `max_concurrent_searches`).
+- **Bounds & endpoints:**
+  - `dht.listen_ipv4` / `listen_ipv6` reject port `0`, and `listen_ipv6` rejects IPv4-mapped IPv6 (`::ffff:x.x.x.x`).
+  - `api.listen_unix` must be non-empty, contain no NUL bytes, not end with `/`, and fit within the `107`-byte Linux `sockaddr_un.sun_path` limit; `api.unix_socket_mode` requires `api.listen_unix` and must be in `0o001..=0o777`.
+  - Cross-field bounds: `dht.k_bucket_size <= dht.max_nodes_per_family`, `metainfo.hedged_peers_in_flight <= metainfo.max_peers_per_torrent`, `failed_hash_backoff.initial_delay_secs <= max_delay_secs` (`multiplier >= 1.0`).
+- **Lexical path conflict checks:** Rejects overlapping/identical paths among `data_dir`, `metadata_db_path` (and its `-wal`/`-shm`/`-journal` sidecars), `derived_dir` (and `<derived_dir>.lock`), `dht.persisted_nodes_path`, and `api.listen_unix`.
+
+## Related
+
+- [Canonical Config Schema](../proto/config.proto)
+- [Operations & Migration Guide](operations.md)
+- [README](../README.md)

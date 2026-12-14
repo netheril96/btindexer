@@ -481,3 +481,150 @@ fn bin_search_help_renders_query_syntax_cheat_sheet() {
         );
     }
 }
+
+fn extract_fenced_blocks<'a>(markdown: &'a str, lang: &str) -> Vec<&'a str> {
+    let mut blocks = Vec::new();
+    let mut active_start: Option<usize> = None;
+    let mut offset = 0usize;
+
+    for line in markdown.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if let Some(start) = active_start {
+            if trimmed == "```" {
+                let end = offset;
+                blocks.push(&markdown[start..end]);
+                active_start = None;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("```")
+            && rest.trim() == lang
+        {
+            active_start = Some(offset + line.len());
+        }
+        offset += line.len();
+    }
+    assert!(
+        active_start.is_none(),
+        "unclosed ```{lang} fenced block in markdown"
+    );
+    blocks
+}
+
+fn extract_markdown_link_targets(markdown: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let mut in_fence = false;
+
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+
+        let bytes = raw_line.as_bytes();
+        let mut i = 0usize;
+        let mut in_inline_code = false;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                in_inline_code = !in_inline_code;
+                i += 1;
+                continue;
+            }
+            if in_inline_code {
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b']' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                // Scan backward to confirm a matching '[' on this line (not preceded by '!').
+                let before = &raw_line[..i];
+                if let Some(open_bracket) = before.rfind('[')
+                    && !before[open_bracket + 1..].contains(']')
+                    && let Some(close_paren_rel) = raw_line[i + 2..].find(')')
+                {
+                    let target = raw_line[i + 2..i + 2 + close_paren_rel].trim();
+                    targets.push(target.to_owned());
+                    i = i + 2 + close_paren_rel + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    targets
+}
+
+#[test]
+fn static_docs_are_bom_free_lf_valid_textproto_and_resolved_links() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("workspace root");
+
+    let doc_rel_paths = [
+        "README.md",
+        "docs/search.md",
+        "docs/configuration.md",
+        "docs/api-and-cli.md",
+        "docs/operations.md",
+    ];
+
+    for rel in doc_rel_paths {
+        let abs = workspace_root.join(rel);
+        let content = fs::read_to_string(&abs)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", abs.display()));
+
+        assert!(
+            !content.starts_with('\u{FEFF}'),
+            "{rel} must not contain a UTF-8 BOM"
+        );
+        assert!(
+            !content.contains('\r'),
+            "{rel} must use LF line endings (found CR)"
+        );
+
+        let parent_dir = abs.parent().expect("doc parent dir");
+        let links = extract_markdown_link_targets(&content);
+        assert!(!links.is_empty(), "{rel} should contain markdown links");
+
+        for target in links {
+            if target.starts_with("http://")
+                || target.starts_with("https://")
+                || target.starts_with("mailto:")
+                || target.starts_with('#')
+            {
+                continue;
+            }
+            let path_part = target
+                .split(['#', '?'])
+                .next()
+                .expect("split returns first element");
+            assert!(
+                !path_part.is_empty(),
+                "empty local link target {target:?} in {rel}"
+            );
+            let resolved = parent_dir.join(path_part);
+            assert!(
+                resolved.exists(),
+                "broken relative link {target:?} in {rel} (resolved to {})",
+                resolved.display()
+            );
+        }
+    }
+
+    let config_doc =
+        fs::read_to_string(workspace_root.join("docs/configuration.md")).expect("read config doc");
+    let textproto_blocks = extract_fenced_blocks(&config_doc, "textproto");
+    assert!(
+        !textproto_blocks.is_empty(),
+        "docs/configuration.md must contain at least one ```textproto block"
+    );
+    for (idx, block) in textproto_blocks.iter().enumerate() {
+        bt_config::load_from_str(block).unwrap_or_else(|e| {
+            panic!("docs/configuration.md ```textproto block #{idx} failed to parse: {e}\n{block}")
+        });
+    }
+}
