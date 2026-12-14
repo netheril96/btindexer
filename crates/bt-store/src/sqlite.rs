@@ -1,23 +1,28 @@
 //! Permanent append-only SQLite WAL metadata store and non-blocking read-only WAL reader.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bt_config::{SqliteConfigResolved, SqliteSynchronous};
 use bt_protocol::id::DhtHash;
 use bt_protocol::infohash::{InfoHash, InfoHashV1, InfoHashV2};
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{
+    Connection, InterruptHandle, OpenFlags, OptionalExtension, Row, Transaction,
+    TransactionBehavior, params,
+};
 
 use crate::error::StoreError;
 use crate::types::{NewTorrentRecord, RawScannedRow, StoredTorrent, TorrentFlags, TorrentId};
 
 /// Current `PRAGMA user_version` for the permanent `metadata.db` SQLite schema.
-pub const CURRENT_SCHEMA_VERSION: i32 = 1;
+pub const CURRENT_SCHEMA_VERSION: i32 = 2;
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 
@@ -40,6 +45,30 @@ CREATE TABLE IF NOT EXISTS torrents (
         AND length(name) > 0
     )
 );
+";
+
+const CREATE_METADATA_STATS_SQL: &str = "
+CREATE TABLE IF NOT EXISTS metadata_stats (
+    id            INTEGER PRIMARY KEY CHECK (id = 1),
+    torrent_count INTEGER CHECK (torrent_count IS NULL OR torrent_count >= 0),
+    pending_delta INTEGER NOT NULL DEFAULT 0
+);
+";
+
+const CREATE_TORRENTS_TRIGGERS_SQL: &str = "
+CREATE TRIGGER IF NOT EXISTS torrents_ai AFTER INSERT ON torrents BEGIN
+    UPDATE metadata_stats
+    SET torrent_count = CASE WHEN torrent_count IS NOT NULL THEN torrent_count + 1 ELSE NULL END,
+        pending_delta = CASE WHEN torrent_count IS NULL THEN pending_delta + 1 ELSE 0 END
+    WHERE id = 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS torrents_ad AFTER DELETE ON torrents BEGIN
+    UPDATE metadata_stats
+    SET torrent_count = CASE WHEN torrent_count IS NOT NULL THEN MAX(0, torrent_count - 1) ELSE NULL END,
+        pending_delta = CASE WHEN torrent_count IS NULL THEN pending_delta - 1 ELSE 0 END
+    WHERE id = 1;
+END;
 ";
 
 const INSERT_TORRENT_SQL: &str = "
@@ -71,6 +100,107 @@ pub struct MetadataDbStats {
     pub torrent_count: u64,
     /// Main SQLite database file size on disk in bytes.
     pub db_size_bytes: u64,
+}
+
+/// Outcome of a one-time `v1 -> v2` background `torrent_count` backfill attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackfillOutcome {
+    /// `metadata_stats.torrent_count` was already populated (`NOT NULL`).
+    AlreadyPopulated,
+    /// Successfully computed and persisted the exact `torrent_count`.
+    Backfilled {
+        /// Reconciled exact row count persisted in `metadata_stats.torrent_count`.
+        torrent_count: u64,
+    },
+    /// Backfill scan was interrupted via [`BackfillCancellation`].
+    Cancelled,
+}
+
+/// Snapshot returned by [`SqliteMetadataReader::snapshot_count_for_backfill`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackfillSnapshot {
+    /// `metadata_stats.torrent_count` was already populated (`NOT NULL`).
+    AlreadyPopulated,
+    /// WAL-consistent `(COUNT(*), pending_delta)` snapshot from a `BEGIN DEFERRED` transaction.
+    Counted {
+        /// Exact `COUNT(*) FROM torrents` inside the pinned WAL snapshot.
+        snap_count: i64,
+        /// `metadata_stats.pending_delta` inside the same WAL snapshot.
+        snap_delta: i64,
+    },
+    /// Backfill snapshot scan was interrupted via [`BackfillCancellation`].
+    Cancelled,
+}
+
+#[derive(Default)]
+struct BackfillCancelState {
+    cancelled: bool,
+    handle: Option<InterruptHandle>,
+}
+
+impl fmt::Debug for BackfillCancelState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackfillCancelState")
+            .field("cancelled", &self.cancelled)
+            .field("has_handle", &self.handle.is_some())
+            .finish()
+    }
+}
+
+/// Race-free cancellation token for interrupting an in-flight SQLite `COUNT(*)` backfill scan.
+#[derive(Debug, Clone, Default)]
+pub struct BackfillCancellation {
+    inner: Arc<Mutex<BackfillCancelState>>,
+}
+
+impl BackfillCancellation {
+    /// Creates a new uncancelled [`BackfillCancellation`] token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks the token cancelled and interrupts any currently registered SQLite query.
+    pub fn cancel(&self) {
+        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cancelled = true;
+        if let Some(ref handle) = state.handle {
+            handle.interrupt();
+        }
+    }
+
+    /// Returns `true` if [`BackfillCancellation::cancel`] has been called.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cancelled
+    }
+
+    fn register_interrupt(&self, conn: &Connection) -> Option<InterruptRegistrationGuard<'_>> {
+        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.cancelled {
+            return None;
+        }
+        state.handle = Some(conn.get_interrupt_handle());
+        Some(InterruptRegistrationGuard { cancel: self })
+    }
+}
+
+struct InterruptRegistrationGuard<'a> {
+    cancel: &'a BackfillCancellation,
+}
+
+impl Drop for InterruptRegistrationGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .cancel
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.handle = None;
+    }
 }
 
 /// Checkpoint counters returned by `PRAGMA wal_checkpoint(PASSIVE)`.
@@ -143,13 +273,14 @@ impl SqliteMetadataStore {
     /// Opens or atomically initializes the permanent SQLite WAL metadata store at `path`.
     ///
     /// Configures `PRAGMA page_size` before `PRAGMA journal_mode = WAL` so fresh databases adopt
-    /// `cfg.page_size`. Exhaustively matches `PRAGMA user_version`, initializing `0 -> 1` in a
-    /// single `BEGIN IMMEDIATE` transaction and failing fast on any version other than `0` or `1`.
+    /// `cfg.page_size`. Exhaustively matches `PRAGMA user_version`, initializing `0 -> 2` or
+    /// performing an `<1 ms` `1 -> 2` metadata-counter upgrade in a single `BEGIN IMMEDIATE`
+    /// transaction and failing fast on any version outside `{0, 1, 2}` before mutating WAL state.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::InvalidPath`] if `path` is empty, lacks a file name, or is a directory;
-    /// [`StoreError::UnsupportedSchemaVersion`] if `user_version` is not `0` or `1`; or
+    /// [`StoreError::UnsupportedSchemaVersion`] if `user_version` is not in `0..=2`; or
     /// [`StoreError::Sqlite`] / [`StoreError::Io`] on underlying storage errors.
     pub fn open(path: &Path, cfg: &SqliteConfigResolved) -> Result<Self, StoreError> {
         validate_rw_db_path(path)?;
@@ -173,25 +304,11 @@ impl SqliteMetadataStore {
             0 => {
                 // `page_size` MUST be applied before `journal_mode = WAL` on fresh databases.
                 configure_wal_pragmas(&conn, cfg, true)?;
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let tx_version: i32 =
-                    tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-                match tx_version {
-                    0 => {
-                        tx.execute_batch(CREATE_TORRENTS_TABLE_SQL)?;
-                        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
-                        tx.commit()?;
-                    }
-                    CURRENT_SCHEMA_VERSION => {
-                        tx.commit()?;
-                    }
-                    other => {
-                        return Err(StoreError::UnsupportedSchemaVersion {
-                            found: other,
-                            supported: CURRENT_SCHEMA_VERSION,
-                        });
-                    }
-                }
+                ensure_v2_schema_in_tx(&mut conn)?;
+            }
+            1 => {
+                configure_wal_pragmas(&conn, cfg, false)?;
+                ensure_v2_schema_in_tx(&mut conn)?;
             }
             CURRENT_SCHEMA_VERSION => {
                 configure_wal_pragmas(&conn, cfg, false)?;
@@ -208,6 +325,66 @@ impl SqliteMetadataStore {
             conn,
             path: path.to_path_buf(),
         })
+    }
+
+    /// Reconciles a WAL-snapshot `COUNT(*)` with `pending_delta` in a `<1 ms` `BEGIN IMMEDIATE`
+    /// transaction and persists `metadata_stats.torrent_count`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if the singleton `metadata_stats` row is missing,
+    /// unexpected row count is updated, or the reconciled count falls outside `0..=i64::MAX`;
+    /// [`StoreError::IntegerRange`] if an existing `torrent_count` is negative; or
+    /// [`StoreError::Sqlite`] on database failure.
+    pub fn apply_backfilled_torrent_count(
+        &mut self,
+        snap_count: i64,
+        snap_delta: i64,
+    ) -> Result<BackfillOutcome, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let stats_opt: Option<(Option<i64>, i64)> = tx
+            .query_row(
+                "SELECT torrent_count, pending_delta FROM metadata_stats WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((torrent_count_opt, cur_delta)) = stats_opt else {
+            return Err(StoreError::CorruptRow(
+                "missing metadata_stats singleton row".to_owned(),
+            ));
+        };
+        if let Some(raw) = torrent_count_opt {
+            let _ = from_sqlite_nonneg_i64("torrent_count", raw)?;
+            tx.commit()?;
+            return Ok(BackfillOutcome::AlreadyPopulated);
+        }
+
+        let exact_i128 = i128::from(snap_count) + (i128::from(cur_delta) - i128::from(snap_delta));
+        let exact_i64 = i64::try_from(exact_i128)
+            .ok()
+            .filter(|&v| v >= 0)
+            .ok_or_else(|| {
+                StoreError::CorruptRow(format!(
+                    "reconciled torrent_count out of range: {exact_i128} (snap_count={snap_count}, snap_delta={snap_delta}, cur_delta={cur_delta})"
+                ))
+            })?;
+        let torrent_count = from_sqlite_nonneg_i64("torrent_count", exact_i64)?;
+
+        let updated = tx.execute(
+            "UPDATE metadata_stats SET torrent_count = ?1, pending_delta = 0 WHERE id = 1 AND torrent_count IS NULL",
+            [exact_i64],
+        )?;
+        if updated != 1 {
+            return Err(StoreError::CorruptRow(format!(
+                "expected 1 updated metadata_stats row, got {updated}"
+            )));
+        }
+        tx.commit()?;
+        Ok(BackfillOutcome::Backfilled { torrent_count })
     }
 
     /// Atomically appends `prepared` rows in a single `BEGIN IMMEDIATE` transaction and returns
@@ -373,18 +550,20 @@ impl SqliteMetadataStore {
 pub struct SqliteMetadataReader {
     conn: Connection,
     path: PathBuf,
+    schema_version: i32,
 }
 
 impl SqliteMetadataReader {
     /// Opens an existing `metadata.db` strictly read-only without creating any files.
     ///
-    /// Requires `PRAGMA user_version == 1`.
+    /// Requires `PRAGMA user_version` in `1..=CURRENT_SCHEMA_VERSION`.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::InvalidPath`] if `path` is empty, lacks a file name, or is a directory;
     /// [`StoreError::NotFound`] if `path` does not exist; [`StoreError::UnsupportedSchemaVersion`]
-    /// if `user_version != 1`; or [`StoreError::Sqlite`] / [`StoreError::Io`] on underlying errors.
+    /// if `user_version` is outside `1..=2`; or [`StoreError::Sqlite`] / [`StoreError::Io`] on
+    /// underlying errors.
     pub fn open_readonly(path: &Path) -> Result<Self, StoreError> {
         if path.as_os_str().is_empty() || path.file_name().is_none() {
             return Err(StoreError::InvalidPath(path.to_path_buf()));
@@ -409,7 +588,7 @@ impl SqliteMetadataReader {
         conn.pragma_update(None, "query_only", "ON")?;
 
         let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version != CURRENT_SCHEMA_VERSION {
+        if !(1..=CURRENT_SCHEMA_VERSION).contains(&version) {
             return Err(StoreError::UnsupportedSchemaVersion {
                 found: version,
                 supported: CURRENT_SCHEMA_VERSION,
@@ -419,6 +598,7 @@ impl SqliteMetadataReader {
         Ok(Self {
             conn,
             path: path.to_path_buf(),
+            schema_version: version,
         })
     }
 
@@ -491,28 +671,146 @@ impl SqliteMetadataReader {
         query_max_id(&self.conn)
     }
 
-    /// Returns summary statistics (`max_id`, `torrent_count`, `db_size_bytes`) for `metadata.db`.
+    /// Performs an `O(1)` readability check against `torrents` (`SELECT MAX(id) FROM torrents`).
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError::Sqlite`], [`StoreError::IntegerRange`], or [`StoreError::Io`] on failure.
-    pub fn stats(&self) -> Result<MetadataDbStats, StoreError> {
-        let (max_opt, count_raw): (Option<i64>, i64) =
-            self.conn
-                .query_row("SELECT MAX(id), COUNT(*) FROM torrents", [], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?;
-        let max_id = match max_opt {
-            None => 0,
-            Some(v) => TorrentId::try_from_i64(v)?.get(),
+    /// Returns [`StoreError::IntegerRange`] if `MAX(id)` is non-positive, or [`StoreError::Sqlite`]
+    /// on query failure.
+    pub fn health_check(&self) -> Result<(), StoreError> {
+        query_max_id(&self.conn)?;
+        Ok(())
+    }
+
+    /// Captures a WAL-consistent `(COUNT(*), pending_delta)` snapshot in a `BEGIN DEFERRED` read
+    /// transaction for `v1 -> v2` backfill, returning early if `torrent_count` is already
+    /// populated or if cancelled via [`BackfillCancellation`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::UnsupportedSchemaVersion`] if the reader opened a `v1` database,
+    /// [`StoreError::CorruptRow`] if the singleton `metadata_stats` row is missing,
+    /// [`StoreError::IntegerRange`] if `torrent_count` is negative, or [`StoreError::Sqlite`] on
+    /// SQLite query failure (other than cancellation interrupt).
+    pub fn snapshot_count_for_backfill(
+        &self,
+        cancel: &BackfillCancellation,
+    ) -> Result<BackfillSnapshot, StoreError> {
+        if self.schema_version < CURRENT_SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchemaVersion {
+                found: self.schema_version,
+                supported: CURRENT_SCHEMA_VERSION,
+            });
+        }
+
+        let Some(_interrupt_guard) = cancel.register_interrupt(&self.conn) else {
+            return Ok(BackfillSnapshot::Cancelled);
         };
-        let torrent_count = from_sqlite_nonneg_i64("torrent_count", count_raw)?;
+
+        let tx = self.conn.unchecked_transaction()?;
+        let stats_opt: Option<(Option<i64>, i64)> = match tx
+            .query_row(
+                "SELECT torrent_count, pending_delta FROM metadata_stats WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+        {
+            Ok(row) => row,
+            Err(err) if is_operation_interrupted(&err) && cancel.is_cancelled() => {
+                drop(tx);
+                return Ok(BackfillSnapshot::Cancelled);
+            }
+            Err(err) => return Err(StoreError::Sqlite(err)),
+        };
+
+        let Some((torrent_count_opt, snap_delta)) = stats_opt else {
+            return Err(StoreError::CorruptRow(
+                "missing metadata_stats singleton row".to_owned(),
+            ));
+        };
+        if let Some(raw) = torrent_count_opt {
+            let _ = from_sqlite_nonneg_i64("torrent_count", raw)?;
+            drop(tx);
+            return Ok(BackfillSnapshot::AlreadyPopulated);
+        }
+
+        if cancel.is_cancelled() {
+            drop(tx);
+            return Ok(BackfillSnapshot::Cancelled);
+        }
+
+        match tx.query_row("SELECT COUNT(*) FROM torrents", [], |row| {
+            row.get::<_, i64>(0)
+        }) {
+            Ok(snap_count) => {
+                drop(tx);
+                Ok(BackfillSnapshot::Counted {
+                    snap_count,
+                    snap_delta,
+                })
+            }
+            Err(err) if is_operation_interrupted(&err) && cancel.is_cancelled() => {
+                drop(tx);
+                Ok(BackfillSnapshot::Cancelled)
+            }
+            Err(err) => Err(StoreError::Sqlite(err)),
+        }
+    }
+
+    /// Returns `O(1)` summary statistics (`max_id`, `torrent_count`, `db_size_bytes`) for
+    /// `metadata.db`.
+    ///
+    /// On `v2` databases, reads `MAX(id)` and `metadata_stats.torrent_count` in a single
+    /// WAL-consistent query (falling back to `max_id` while `v1 -> v2` backfill is still pending).
+    /// On un-upgraded `v1` databases, returns `max_id` for `torrent_count` in `O(1)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if a `v2` database is missing the singleton
+    /// `metadata_stats` row, [`StoreError::Sqlite`] on SQLite query failure,
+    /// [`StoreError::IntegerRange`] on invalid integer columns, or [`StoreError::Io`] on stat
+    /// failure.
+    pub fn stats(&self) -> Result<MetadataDbStats, StoreError> {
+        let (max_id, torrent_count) = if self.schema_version >= CURRENT_SCHEMA_VERSION {
+            let (max_opt, count_opt): (Option<i64>, Option<i64>) = match self.conn.query_row(
+                "SELECT (SELECT MAX(id) FROM torrents), torrent_count FROM metadata_stats WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ) {
+                Ok(pair) => pair,
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    return Err(StoreError::CorruptRow(
+                        "missing metadata_stats singleton row".to_owned(),
+                    ));
+                }
+                Err(err) => return Err(StoreError::Sqlite(err)),
+            };
+            let max_id = match max_opt {
+                None => 0,
+                Some(v) => TorrentId::try_from_i64(v)?.get(),
+            };
+            let torrent_count = match count_opt {
+                Some(raw) => from_sqlite_nonneg_i64("torrent_count", raw)?,
+                None => max_id,
+            };
+            (max_id, torrent_count)
+        } else {
+            let max_id = query_max_id(&self.conn)?;
+            (max_id, max_id)
+        };
         let db_size_bytes = fs::metadata(&self.path)?.len();
         Ok(MetadataDbStats {
             max_id,
             torrent_count,
             db_size_bytes,
         })
+    }
+
+    /// Returns the observed `PRAGMA user_version` of the opened database.
+    #[must_use]
+    pub const fn schema_version(&self) -> i32 {
+        self.schema_version
     }
 
     /// Returns the filesystem path of the SQLite database file.
@@ -783,6 +1081,58 @@ fn validate_row_layout_flags(
     Ok(())
 }
 
+fn ensure_v2_schema_in_tx(conn: &mut Connection) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx_version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    match tx_version {
+        0 => init_v2_fresh(&tx)?,
+        1 => migrate_v1_to_v2(&tx)?,
+        CURRENT_SCHEMA_VERSION => {}
+        other => {
+            return Err(StoreError::UnsupportedSchemaVersion {
+                found: other,
+                supported: CURRENT_SCHEMA_VERSION,
+            });
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn init_v2_fresh(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute_batch(CREATE_TORRENTS_TABLE_SQL)?;
+    tx.execute_batch(CREATE_METADATA_STATS_SQL)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO metadata_stats (id, torrent_count, pending_delta) VALUES (1, 0, 0)",
+        [],
+    )?;
+    tx.execute_batch(CREATE_TORRENTS_TRIGGERS_SQL)?;
+    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+    Ok(())
+}
+
+fn migrate_v1_to_v2(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute_batch(CREATE_METADATA_STATS_SQL)?;
+    let max_opt: Option<i64> =
+        tx.query_row("SELECT MAX(id) FROM torrents", [], |row| row.get(0))?;
+    let initial_count: Option<i64> = if max_opt.is_none() { Some(0) } else { None };
+    tx.execute(
+        "INSERT OR IGNORE INTO metadata_stats (id, torrent_count, pending_delta) VALUES (1, ?1, 0)",
+        [initial_count],
+    )?;
+    tx.execute_batch(CREATE_TORRENTS_TRIGGERS_SQL)?;
+    tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+    Ok(())
+}
+
+fn is_operation_interrupted(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(ffi_err, _)
+            if ffi_err.code == rusqlite::ErrorCode::OperationInterrupted
+    )
+}
+
 fn configure_wal_pragmas(
     conn: &Connection,
     cfg: &SqliteConfigResolved,
@@ -791,11 +1141,14 @@ fn configure_wal_pragmas(
     if apply_page_size {
         conn.pragma_update(None, "page_size", cfg.page_size.as_u32())?;
     }
-    let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
-    if !mode.eq_ignore_ascii_case("wal") {
-        return Err(StoreError::Io(io::Error::other(format!(
-            "failed to enable SQLite WAL journal_mode: got '{mode}'"
-        ))));
+    let current_mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    if !current_mode.eq_ignore_ascii_case("wal") {
+        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(StoreError::Io(io::Error::other(format!(
+                "failed to enable SQLite WAL journal_mode: got '{mode}'"
+            ))));
+        }
     }
     let sync_mode = match cfg.synchronous {
         SqliteSynchronous::Normal => "NORMAL",
@@ -933,12 +1286,12 @@ mod tests {
             SqliteMetadataReader::open_readonly(&uninit_path),
             Err(StoreError::UnsupportedSchemaVersion {
                 found: 0,
-                supported: 1
+                supported: 2
             })
         ));
 
         // Negative and future user_version values rejected by both store and reader without mutating DB.
-        for bad_ver in [-1_i32, 2] {
+        for bad_ver in [-1_i32, 3] {
             let bad_path = dir.path().join(format!("ver_{bad_ver}.db"));
             let initial_mode: String = {
                 let raw = Connection::open(&bad_path).expect("open raw");
@@ -952,7 +1305,7 @@ mod tests {
                 SqliteMetadataStore::open(&bad_path, &test_sqlite_cfg(SqlitePageSize::B4096)),
                 Err(StoreError::UnsupportedSchemaVersion {
                     found,
-                    supported: 1
+                    supported: 2
                 }) if found == bad_ver
             ));
             let after_mode: String = {
@@ -969,7 +1322,7 @@ mod tests {
                 SqliteMetadataReader::open_readonly(&bad_path),
                 Err(StoreError::UnsupportedSchemaVersion {
                     found,
-                    supported: 1
+                    supported: 2
                 }) if found == bad_ver
             ));
         }
@@ -1511,5 +1864,467 @@ mod tests {
             cs.scan_dht_hashes_after(None),
             Err(StoreError::CorruptRow(_))
         ));
+    }
+
+    fn create_v1_db_with_ids(path: &Path, rows: &[(i64, u8)]) {
+        let conn = Connection::open(path).expect("open v1 db");
+        conn.execute_batch(
+            "PRAGMA user_version = 1;
+             CREATE TABLE torrents (
+                 id            INTEGER PRIMARY KEY,
+                 v1_hash       BLOB,
+                 v2_hash       BLOB,
+                 name          TEXT NOT NULL,
+                 total_size    INTEGER NOT NULL CHECK (total_size >= 0),
+                 file_count    INTEGER NOT NULL CHECK (file_count >= 0),
+                 source        TEXT,
+                 flags         INTEGER NOT NULL,
+                 discovered_at INTEGER NOT NULL CHECK (discovered_at >= 0),
+                 files_zstd    BLOB,
+                 CHECK (
+                     (v1_hash IS NOT NULL OR v2_hash IS NOT NULL)
+                     AND (v1_hash IS NULL OR length(v1_hash) = 20)
+                     AND (v2_hash IS NULL OR length(v2_hash) = 32)
+                     AND length(name) > 0
+                 )
+             );",
+        )
+        .expect("create v1 schema");
+        let single_flag = i64::from(TorrentFlags::IS_SINGLE_FILE.bits());
+        for &(id, seed) in rows {
+            let v1 = [seed; 20];
+            conn.execute(
+                "INSERT INTO torrents (id, v1_hash, v2_hash, name, total_size, file_count, source, flags, discovered_at, files_zstd)
+                 VALUES (?1, ?2, NULL, ?3, 1024, 1, 'dht', ?4, 1700000000, NULL)",
+                params![id, v1.as_slice(), format!("v1_row_{id}"), single_flag],
+            )
+            .expect("insert v1 row");
+        }
+    }
+
+    fn exact_sql_count(conn: &Connection) -> u64 {
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM torrents", [], |row| row.get(0))
+            .expect("count(*)");
+        u64::try_from(count).expect("non-negative count")
+    }
+
+    fn metadata_stats_row(conn: &Connection) -> Option<(Option<i64>, i64)> {
+        conn.query_row(
+            "SELECT torrent_count, pending_delta FROM metadata_stats WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .expect("query metadata_stats")
+    }
+
+    #[test]
+    fn v1_to_v2_instant_migration_empty_and_populated_gapped_ids_and_concurrent_open() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = test_sqlite_cfg(SqlitePageSize::B4096);
+
+        // 1. Empty v1 DB -> v2 initializes (1, 0, 0) immediately without backfill needed.
+        let empty_v1 = dir.path().join("empty_v1.db");
+        create_v1_db_with_ids(&empty_v1, &[]);
+        let store_empty = SqliteMetadataStore::open(&empty_v1, &cfg).expect("upgrade empty v1");
+        assert_eq!(metadata_stats_row(&store_empty.conn), Some((Some(0), 0)));
+        let reader_empty = store_empty.open_reader().expect("reader");
+        assert_eq!(reader_empty.schema_version(), 2);
+        assert_eq!(reader_empty.stats().expect("stats").torrent_count, 0);
+        assert_eq!(
+            reader_empty
+                .snapshot_count_for_backfill(&BackfillCancellation::new())
+                .expect("snapshot"),
+            BackfillSnapshot::AlreadyPopulated
+        );
+
+        // 2. Populated v1 WAL DB with gapped IDs -> v2 sets (1, NULL, 0) in <1 ms, stats() falls back to max_id.
+        let pop_v1 = dir.path().join("pop_v1.db");
+        create_v1_db_with_ids(&pop_v1, &[(1, 1), (2, 2), (7, 3), (15, 4)]);
+        {
+            let conn = Connection::open(&pop_v1).expect("open pop_v1 for wal");
+            let _: String = conn
+                .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+                .expect("enable wal on v1");
+        }
+
+        // Concurrent opens race cleanly on v1 -> v2 upgrade.
+        let p1 = pop_v1.clone();
+        let p2 = pop_v1.clone();
+        let cfg1 = cfg.clone();
+        let cfg2 = cfg.clone();
+        let t1 = std::thread::spawn(move || SqliteMetadataStore::open(&p1, &cfg1));
+        let t2 = std::thread::spawn(move || SqliteMetadataStore::open(&p2, &cfg2));
+        let store_pop = t1.join().expect("t1").expect("open 1");
+        let store_pop2 = t2.join().expect("t2").expect("open 2");
+        drop(store_pop2);
+
+        let user_ver: i32 = store_pop
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(user_ver, CURRENT_SCHEMA_VERSION);
+        assert_eq!(metadata_stats_row(&store_pop.conn), Some((None, 0)));
+
+        let reader_pop = store_pop.open_reader().expect("reader pop");
+        let pre_stats = reader_pop.stats().expect("pre-backfill stats");
+        assert_eq!(pre_stats.max_id, 15);
+        assert_eq!(pre_stats.torrent_count, 15);
+        reader_pop.health_check().expect("health check");
+    }
+
+    #[test]
+    fn open_readonly_supports_v1_and_v2_and_health_check_fails_closed() {
+        let dir = TempDir::new().expect("tempdir");
+        let v1_path = dir.path().join("unupgraded_v1.db");
+        create_v1_db_with_ids(&v1_path, &[(1, 10), (10, 20)]);
+
+        let reader_v1 = SqliteMetadataReader::open_readonly(&v1_path).expect("open v1 readonly");
+        assert_eq!(reader_v1.schema_version(), 1);
+        reader_v1.health_check().expect("v1 health_check");
+        let stats_v1 = reader_v1.stats().expect("v1 O(1) stats");
+        assert_eq!(stats_v1.max_id, 10);
+        assert_eq!(stats_v1.torrent_count, 10);
+        assert!(matches!(
+            reader_v1.snapshot_count_for_backfill(&BackfillCancellation::new()),
+            Err(StoreError::UnsupportedSchemaVersion {
+                found: 1,
+                supported: 2
+            })
+        ));
+
+        // Broken v2 DB missing `torrents` table fails health_check closed.
+        let broken_path = dir.path().join("broken_v2.db");
+        {
+            let conn = Connection::open(&broken_path).expect("open broken");
+            conn.pragma_update(None, "user_version", 2_i32)
+                .expect("set v2");
+        }
+        let broken_reader =
+            SqliteMetadataReader::open_readonly(&broken_path).expect("open broken reader");
+        assert!(matches!(
+            broken_reader.health_check(),
+            Err(StoreError::Sqlite(_))
+        ));
+    }
+
+    #[test]
+    fn backfill_reconciles_concurrent_mutations_and_is_idempotent() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = test_sqlite_cfg(SqlitePageSize::B4096);
+        let db_path = dir.path().join("backfill.db");
+        create_v1_db_with_ids(&db_path, &[(1, 1), (3, 2), (5, 3), (8, 4), (10, 5)]);
+
+        let mut store = SqliteMetadataStore::open(&db_path, &cfg).expect("open upgraded");
+        let reader = store.open_reader().expect("reader");
+        let cancel = BackfillCancellation::new();
+
+        // Snapshot WAL state (5 rows, pending_delta = 0).
+        let snap = reader
+            .snapshot_count_for_backfill(&cancel)
+            .expect("snapshot");
+        let BackfillSnapshot::Counted {
+            snap_count,
+            snap_delta,
+        } = snap
+        else {
+            panic!("expected Counted, got {snap:?}");
+        };
+        assert_eq!(snap_count, 5);
+        assert_eq!(snap_delta, 0);
+
+        // Concurrent mutations after WAL snapshot: insert 3, delete 2 -> exact = 6, pending_delta = +1.
+        let recs: Vec<NewTorrentRecord> = (20_u8..23)
+            .map(|i| v1_record(i, &format!("new_{i}"), StoredFilesLayout::SingleFile))
+            .collect();
+        let prep: Vec<PreparedAppend<'_>> = recs
+            .iter()
+            .map(|r| PreparedAppend::new(r, None).expect("prep"))
+            .collect();
+        store.append_batch(&prep).expect("insert 3");
+        store
+            .conn
+            .execute("DELETE FROM torrents WHERE id IN (1, 5)", [])
+            .expect("delete 2");
+        assert_eq!(metadata_stats_row(&store.conn), Some((None, 1)));
+
+        let outcome = store
+            .apply_backfilled_torrent_count(snap_count, snap_delta)
+            .expect("apply backfill");
+        assert_eq!(outcome, BackfillOutcome::Backfilled { torrent_count: 6 });
+        assert_eq!(metadata_stats_row(&store.conn), Some((Some(6), 0)));
+        assert_eq!(reader.stats().expect("stats").torrent_count, 6);
+        assert_eq!(exact_sql_count(&store.conn), 6);
+
+        // Idempotent second run must not clobber exact count.
+        assert_eq!(
+            store
+                .apply_backfilled_torrent_count(999, 0)
+                .expect("second apply"),
+            BackfillOutcome::AlreadyPopulated
+        );
+        assert_eq!(
+            reader.snapshot_count_for_backfill(&cancel).expect("snap 2"),
+            BackfillSnapshot::AlreadyPopulated
+        );
+        assert_eq!(reader.stats().expect("stats 2").torrent_count, 6);
+
+        // Negative net delta during backfill reconciles cleanly too.
+        let neg_db = dir.path().join("neg_delta.db");
+        create_v1_db_with_ids(&neg_db, &[(1, 1), (2, 2), (3, 3), (4, 4), (5, 5)]);
+        let mut neg_store = SqliteMetadataStore::open(&neg_db, &cfg).expect("open neg");
+        let neg_reader = neg_store.open_reader().expect("neg reader");
+        let BackfillSnapshot::Counted {
+            snap_count: n_count,
+            snap_delta: n_delta,
+        } = neg_reader
+            .snapshot_count_for_backfill(&cancel)
+            .expect("neg snap")
+        else {
+            panic!("expected Counted");
+        };
+        neg_store
+            .conn
+            .execute("DELETE FROM torrents WHERE id IN (1, 2, 3)", [])
+            .expect("delete 3");
+        let r_extra = v1_record(99, "extra", StoredFilesLayout::SingleFile);
+        neg_store
+            .append_batch(&[PreparedAppend::new(&r_extra, None).unwrap()])
+            .expect("insert 1");
+        assert_eq!(metadata_stats_row(&neg_store.conn), Some((None, -2)));
+        assert_eq!(
+            neg_store
+                .apply_backfilled_torrent_count(n_count, n_delta)
+                .expect("apply neg"),
+            BackfillOutcome::Backfilled { torrent_count: 3 }
+        );
+        assert_eq!(neg_reader.stats().expect("neg stats").torrent_count, 3);
+    }
+
+    #[test]
+    fn backfill_cancellation_and_corrupt_metadata_stats_fail_closed() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = test_sqlite_cfg(SqlitePageSize::B4096);
+        let db_path = dir.path().join("cancel.db");
+        create_v1_db_with_ids(&db_path, &[(1, 1), (4, 2)]);
+
+        let mut store = SqliteMetadataStore::open(&db_path, &cfg).expect("open");
+        let reader = store.open_reader().expect("reader");
+
+        // 1. Pre-cancelled token returns Cancelled before running COUNT(*).
+        let early_cancel = BackfillCancellation::new();
+        early_cancel.cancel();
+        assert!(early_cancel.is_cancelled());
+        assert_eq!(
+            reader
+                .snapshot_count_for_backfill(&early_cancel)
+                .expect("early cancel"),
+            BackfillSnapshot::Cancelled
+        );
+        assert_eq!(metadata_stats_row(&store.conn), Some((None, 0)));
+
+        // 2. InterruptHandle interrupts an active SQLite statement (`nVdbeActive > 0`) when cancel() runs.
+        let inflight_cancel = BackfillCancellation::new();
+        {
+            let _guard = inflight_cancel
+                .register_interrupt(&reader.conn)
+                .expect("register interrupt");
+            let mut stmt = reader
+                .conn
+                .prepare("WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM c WHERE x < 10000000) SELECT x FROM c")
+                .expect("prepare recursive query");
+            let mut rows = stmt.query([]).expect("start query");
+            assert_eq!(
+                rows.next()
+                    .expect("first row")
+                    .expect("row present")
+                    .get::<_, i64>(0)
+                    .expect("value"),
+                1
+            );
+            inflight_cancel.cancel();
+            let err = rows
+                .next()
+                .expect_err("registered InterruptHandle must interrupt active SQLite query");
+            assert!(is_operation_interrupted(&err), "unexpected error: {err}");
+        }
+
+        // 3. Out-of-range reconciled count fails closed with CorruptRow.
+        assert!(matches!(
+            store.apply_backfilled_torrent_count(0, 5),
+            Err(StoreError::CorruptRow(_))
+        ));
+        assert!(matches!(
+            store.apply_backfilled_torrent_count(i64::MAX, -1),
+            Err(StoreError::CorruptRow(_))
+        ));
+
+        // 4. Missing metadata_stats row fails closed across stats(), snapshot, and apply.
+        store
+            .conn
+            .execute("DELETE FROM metadata_stats", [])
+            .expect("delete metadata_stats");
+        assert!(matches!(reader.stats(), Err(StoreError::CorruptRow(_))));
+        assert!(matches!(
+            reader.snapshot_count_for_backfill(&BackfillCancellation::new()),
+            Err(StoreError::CorruptRow(_))
+        ));
+        assert!(matches!(
+            store.apply_backfilled_torrent_count(2, 0),
+            Err(StoreError::CorruptRow(_))
+        ));
+    }
+
+    struct TraceStepStats {
+        inserted: bool,
+        deleted: bool,
+    }
+
+    fn run_trace_step(
+        store: &mut SqliteMetadataStore,
+        next_seed: &mut u64,
+        rand_val: u64,
+        insert_threshold: u64,
+        prefix: &str,
+        delete_max: bool,
+    ) -> TraceStepStats {
+        if rand_val % 10 < insert_threshold {
+            let batch_len = usize::try_from((rand_val % 3) + 1).unwrap();
+            let recs: Vec<NewTorrentRecord> = (0..batch_len)
+                .map(|_| {
+                    *next_seed += 1;
+                    let s = u8::try_from(*next_seed % 250 + 1).unwrap();
+                    v1_record(
+                        s,
+                        &format!("{prefix}_{next_seed}"),
+                        StoredFilesLayout::SingleFile,
+                    )
+                })
+                .collect();
+            let prep: Vec<PreparedAppend<'_>> = recs
+                .iter()
+                .map(|r| PreparedAppend::new(r, None).unwrap())
+                .collect();
+            store.append_batch(&prep).expect("trace insert");
+            TraceStepStats {
+                inserted: true,
+                deleted: false,
+            }
+        } else {
+            let query = if delete_max {
+                "SELECT MAX(id) FROM torrents"
+            } else {
+                "SELECT MIN(id) FROM torrents"
+            };
+            let target_id: Option<i64> = store
+                .conn
+                .query_row(query, [], |row| row.get(0))
+                .expect("select target id");
+            if let Some(id) = target_id {
+                store
+                    .conn
+                    .execute("DELETE FROM torrents WHERE id = ?1", [id])
+                    .expect("trace delete");
+                return TraceStepStats {
+                    inserted: false,
+                    deleted: true,
+                };
+            }
+            TraceStepStats {
+                inserted: false,
+                deleted: false,
+            }
+        }
+    }
+
+    #[test]
+    fn differential_parity_trace_interleaved_inserts_deletes_and_wal_backfill() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = test_sqlite_cfg(SqlitePageSize::B4096);
+        let db_path = dir.path().join("trace.db");
+
+        // Seed a populated v1 DB with gapped IDs.
+        create_v1_db_with_ids(&db_path, &[(1, 1), (3, 2), (9, 3)]);
+        let mut store = SqliteMetadataStore::open(&db_path, &cfg).expect("open v1->v2");
+        let reader = store.open_reader().expect("reader");
+        let cancel = BackfillCancellation::new();
+
+        let mut rng: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next_rand = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut next_seed: u64 = 10;
+        let mut seen = [false; 5]; // pre_ins, pre_del, post_ins, post_del, drained
+
+        // Capture WAL snapshot early, then mutate before applying backfill.
+        let BackfillSnapshot::Counted {
+            snap_count,
+            snap_delta,
+        } = reader
+            .snapshot_count_for_backfill(&cancel)
+            .expect("snapshot")
+        else {
+            panic!("expected Counted");
+        };
+
+        for _ in 0..25 {
+            let res = run_trace_step(&mut store, &mut next_seed, next_rand(), 5, "t", false);
+            seen[0] |= res.inserted;
+            seen[1] |= res.deleted;
+            assert_eq!(
+                reader.stats().expect("pre stats").torrent_count,
+                reader.max_id().expect("max_id")
+            );
+        }
+
+        let outcome = store
+            .apply_backfilled_torrent_count(snap_count, snap_delta)
+            .expect("apply backfill");
+        let expected_after_backfill = exact_sql_count(&store.conn);
+        assert_eq!(
+            outcome,
+            BackfillOutcome::Backfilled {
+                torrent_count: expected_after_backfill
+            }
+        );
+        assert_eq!(
+            reader
+                .stats()
+                .expect("stats right after backfill")
+                .torrent_count,
+            expected_after_backfill
+        );
+
+        for step in 0..60 {
+            if step == 40 {
+                store
+                    .conn
+                    .execute("DELETE FROM torrents", [])
+                    .expect("drain all");
+                seen[4] = true;
+            } else {
+                let res = run_trace_step(&mut store, &mut next_seed, next_rand(), 6, "p", true);
+                seen[2] |= res.inserted;
+                seen[3] |= res.deleted;
+            }
+
+            let stats = reader.stats().expect("post stats");
+            let sql_count = exact_sql_count(&store.conn);
+            assert_eq!(stats.max_id, store.max_id().expect("sql max_id"));
+            assert_eq!(
+                stats.torrent_count, sql_count,
+                "step {step} parity mismatch"
+            );
+        }
+
+        assert!(
+            seen.into_iter().all(|flag| flag),
+            "all trace events must occur"
+        );
     }
 }

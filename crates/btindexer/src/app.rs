@@ -25,8 +25,9 @@ use bt_search::{
     SqliteSourceFactory,
 };
 use bt_store::{
-    RebuildStats, SqliteMetadataReader, StoreError, TorrentStore, TorrentWithStats,
-    inspect_derived_watermark, lookup_offline_v1, lookup_offline_v2, rebuild_derived,
+    BackfillCancellation, BackfillOutcome, RebuildStats, SqliteMetadataReader, StoreError,
+    TorrentStore, TorrentWithStats, inspect_derived_watermark, lookup_offline_v1,
+    lookup_offline_v2, rebuild_derived,
 };
 use tokio::sync::watch;
 
@@ -199,8 +200,7 @@ impl HealthService for SqliteHealthService {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let reader = SqliteMetadataReader::open_readonly(&path)?;
-                let _stats = reader.stats()?;
-                Ok::<(), StoreError>(())
+                reader.health_check()
             })
             .await
             .map_err(|err| ApiError::Internal(format!("health task failed: {err}")))??;
@@ -217,13 +217,9 @@ impl HealthService for LiveHealthService {
     fn check(&self) -> ServiceFuture<'_, Result<(), ApiError>> {
         let store = Arc::clone(&self.store);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let reader = store.open_metadata_reader()?;
-                let _stats = reader.stats()?;
-                Ok::<(), StoreError>(())
-            })
-            .await
-            .map_err(|err| ApiError::Internal(format!("health task failed: {err}")))??;
+            tokio::task::spawn_blocking(move || store.health_check())
+                .await
+                .map_err(|err| ApiError::Internal(format!("health task failed: {err}")))??;
             Ok(())
         })
     }
@@ -795,6 +791,31 @@ fn start_daemon_api(
     Some(ApiServer::serve(bound, state, shutdown_tx))
 }
 
+fn spawn_torrent_count_backfill(
+    store: Arc<TorrentStore>,
+    cancel: BackfillCancellation,
+) -> tokio::task::JoinHandle<()> {
+    tokio::task::spawn_blocking(
+        move || match store.backfill_torrent_count_if_needed(&cancel) {
+            Ok(BackfillOutcome::Backfilled { torrent_count }) => {
+                tracing::info!(torrent_count, "backfilled SQLite v2 torrent_count");
+            }
+            Ok(BackfillOutcome::AlreadyPopulated) => {
+                tracing::debug!("SQLite v2 torrent_count already populated");
+            }
+            Ok(BackfillOutcome::Cancelled) => {
+                tracing::debug!("SQLite v2 torrent_count backfill cancelled during shutdown");
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "SQLite v2 torrent_count backfill failed; stats will fall back to max_id until next restart"
+                );
+            }
+        },
+    )
+}
+
 async fn run_serve_daemon_with_shutdown<F: Future<Output = &'static str>>(
     cfg: ResolvedConfig,
     bound_listeners: Option<BoundApiListeners>,
@@ -881,6 +902,9 @@ async fn run_serve_daemon_with_shutdown<F: Future<Output = &'static str>>(
         crawler_metrics,
     );
 
+    let backfill_cancel = BackfillCancellation::new();
+    let backfill_handle = spawn_torrent_count_backfill(Arc::clone(&store), backfill_cancel.clone());
+
     tracing::info!("btindexer daemon ready");
     let sig = shutdown_signal.await;
     tracing::info!(
@@ -888,9 +912,13 @@ async fn run_serve_daemon_with_shutdown<F: Future<Output = &'static str>>(
         "shutdown signal received; starting ordered graceful shutdown"
     );
 
-    // 1. Stop HTTP API & cancel in-progress /v1/search streams first (releases SQLite WAL readers).
+    // 1. Stop HTTP API & cancel background torrent_count backfill (releases SQLite WAL readers).
+    backfill_cancel.cancel();
     if let Some(handle) = api_handle {
         handle.shutdown().await;
+    }
+    if let Err(err) = backfill_handle.await {
+        tracing::warn!(error = %err, "SQLite torrent_count backfill task panicked during shutdown");
     }
 
     // 2. Bounded 4-phase crawler shutdown + final durability flush/checkpoint/sync.
@@ -1537,5 +1565,84 @@ mod tests {
                 "expected {field} in serve logs, got:\n{serve_logs}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn health_services_and_daemon_backfill_lifecycle_and_cancellation() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg_path = write_test_config(&dir, false);
+        let _ = populate_single_torrent(&cfg_path);
+        let cfg = bt_config::load_from_file(&cfg_path)
+            .expect("load config")
+            .config;
+        let db_path = cfg.storage.metadata_db_path.clone();
+
+        // 1. SqliteHealthService succeeds on valid DB and fails closed on missing DB.
+        let ok_health = SqliteHealthService {
+            metadata_db_path: db_path.clone(),
+        };
+        ok_health.check().await.expect("sqlite health ok");
+        let missing_health = SqliteHealthService {
+            metadata_db_path: dir.path().join("missing.db"),
+        };
+        assert!(missing_health.check().await.is_err());
+
+        // 2. LiveHealthService succeeds on live TorrentStore and fails closed if DB disappears.
+        let (store, _) = TorrentStore::open(&cfg.storage).expect("open store");
+        let store = Arc::new(store);
+        let live_health = LiveHealthService {
+            store: Arc::clone(&store),
+        };
+        live_health.check().await.expect("live health ok");
+
+        // 3. spawn_torrent_count_backfill handles both Cancelled and AlreadyPopulated cleanly.
+        let pre_cancelled = BackfillCancellation::new();
+        pre_cancelled.cancel();
+        spawn_torrent_count_backfill(Arc::clone(&store), pre_cancelled)
+            .await
+            .expect("cancelled backfill join");
+
+        spawn_torrent_count_backfill(Arc::clone(&store), BackfillCancellation::new())
+            .await
+            .expect("populated backfill join");
+
+        // Drop store and verify LiveHealthService fails closed when DB file is removed.
+        let broken_dir = TempDir::new().expect("broken dir");
+        let broken_cfg_path = write_test_config(&broken_dir, true);
+        let broken_cfg = bt_config::load_from_file(&broken_cfg_path)
+            .expect("load broken")
+            .config;
+        let (broken_store, _) = TorrentStore::open(&broken_cfg.storage).expect("open broken");
+        let broken_live = LiveHealthService {
+            store: Arc::new(broken_store),
+        };
+        std::fs::remove_file(&broken_cfg.storage.metadata_db_path).expect("remove db");
+        assert!(broken_live.check().await.is_err());
+        drop(broken_live);
+        drop(live_health);
+        drop(store);
+
+        // 4. Full daemon run with populated v2 store executes backfill and shuts down cleanly.
+        let silent_boot = std::net::UdpSocket::bind("127.0.0.1:0").expect("silent boot");
+        let boot_addr = silent_boot.local_addr().expect("boot addr");
+        let daemon_cfg = load_from_str(&daemon_cfg_text(
+            &dir.path().join("data"),
+            alloc_free_v4_port(),
+            boot_addr,
+            true,
+        ))
+        .expect("config")
+        .config;
+
+        run_serve_daemon_with_shutdown(daemon_cfg, None, async { "SIGTERM" })
+            .await
+            .expect("clean daemon shutdown");
+        drop(silent_boot);
+
+        let reader = SqliteMetadataReader::open_readonly(&db_path).expect("final reader");
+        assert_eq!(reader.schema_version(), 2);
+        let final_stats = reader.stats().expect("final stats");
+        assert_eq!(final_stats.max_id, 1);
+        assert_eq!(final_stats.torrent_count, 1);
     }
 }

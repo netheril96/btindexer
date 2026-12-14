@@ -18,8 +18,8 @@ pub use derived::{
 };
 pub use error::StoreError;
 pub use sqlite::{
-    CURRENT_SCHEMA_VERSION, MetadataDbStats, PreparedAppend, SqliteMetadataReader,
-    SqliteMetadataStore, WalCheckpointStats,
+    BackfillCancellation, BackfillOutcome, CURRENT_SCHEMA_VERSION, MetadataDbStats, PreparedAppend,
+    SqliteMetadataReader, SqliteMetadataStore, WalCheckpointStats,
 };
 pub use stats_buffer::{MAX_DIRTY_STATS_ENTRIES, SwarmStatsBackend, SwarmStatsBuffer};
 pub use store::{

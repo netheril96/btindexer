@@ -18,7 +18,8 @@ use bt_protocol::infohash::{InfoHash, InfoHashV1, InfoHashV2};
 use crate::derived::{CommittedTorrentIndex, DerivedStore};
 use crate::error::StoreError;
 use crate::sqlite::{
-    MetadataDbStats, PreparedAppend, SqliteMetadataReader, SqliteMetadataStore, WalCheckpointStats,
+    BackfillCancellation, BackfillOutcome, BackfillSnapshot, MetadataDbStats, PreparedAppend,
+    SqliteMetadataReader, SqliteMetadataStore, WalCheckpointStats,
 };
 use crate::stats_buffer::SwarmStatsBuffer;
 use crate::triage_cache::{ClaimOutcome, Tier1Lookup, TriageCache};
@@ -597,6 +598,49 @@ impl TorrentStore {
         SqliteMetadataReader::open_readonly(&self.metadata_db_path)
     }
 
+    /// Performs an `O(1)` SQLite readability check (`SELECT MAX(id) FROM torrents`) on an
+    /// independent read-only WAL reader without acquiring `self.sqlite`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if opening the read-only WAL reader or `health_check` fails.
+    pub fn health_check(&self) -> Result<(), StoreError> {
+        self.open_metadata_reader()?.health_check()
+    }
+
+    /// Runs the one-time non-blocking `v1 -> v2` `torrent_count` backfill if `metadata_stats`
+    /// still holds `NULL`.
+    ///
+    /// Scans `COUNT(*)` inside a strictly read-only WAL snapshot on an independent
+    /// [`SqliteMetadataReader`] (without holding `self.sqlite`) and reconciles concurrent
+    /// `pending_delta` mutations in a `<1 ms` `BEGIN IMMEDIATE` write transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite, missing-row corruption, or arithmetic range failures.
+    pub fn backfill_torrent_count_if_needed(
+        &self,
+        cancel: &BackfillCancellation,
+    ) -> Result<BackfillOutcome, StoreError> {
+        let reader = self.open_metadata_reader()?;
+        let (snap_count, snap_delta) = match reader.snapshot_count_for_backfill(cancel)? {
+            BackfillSnapshot::AlreadyPopulated => return Ok(BackfillOutcome::AlreadyPopulated),
+            BackfillSnapshot::Cancelled => return Ok(BackfillOutcome::Cancelled),
+            BackfillSnapshot::Counted {
+                snap_count,
+                snap_delta,
+            } => (snap_count, snap_delta),
+        };
+        drop(reader);
+
+        if cancel.is_cancelled() {
+            return Ok(BackfillOutcome::Cancelled);
+        }
+
+        let mut sqlite = self.sqlite.lock().unwrap_or_else(PoisonError::into_inner);
+        sqlite.apply_backfilled_torrent_count(snap_count, snap_delta)
+    }
+
     /// Looks up a torrent by its 20-byte v1 info-hash, returning hydrated metadata and live stats.
     ///
     /// # Errors
@@ -812,8 +856,8 @@ pub fn inspect_derived_watermark(cfg: &StorageConfigResolved) -> Result<Option<u
 ///    `-wal`/`-shm`/`-journal` sidecars, rejecting root `/`, regular files, and symlinks pointing
 ///    into `metadata_db_path`'s directory (`StoreError::UnsafeRebuildPath`) before touching disk.
 /// 2. Acquires exclusive `<derived_dir>.lock` (`StoreError::StoreLocked` if live store is open).
-/// 3. Opens and validates `metadata.db` strictly read-only (`PRAGMA user_version == 1`) **before**
-///    deleting `derived_dir`.
+/// 3. Opens and validates `metadata.db` strictly read-only (`PRAGMA user_version` in `1..=2`)
+///    **before** deleting `derived_dir`.
 /// 4. Recreates `derived_dir`, streams all permanent rows in 4096-row chunks, rebuilds
 ///    `dht_hash_to_id` and `last_indexed_id`, and calls `derived.sync()` (`PersistMode::SyncAll`).
 ///
@@ -1967,7 +2011,7 @@ mod tests {
             rebuild_derived(&safe_cfg),
             Err(StoreError::UnsupportedSchemaVersion {
                 found: 99,
-                supported: 1
+                supported: 2
             })
         ));
         assert_eq!(fs::read(&sentinel).unwrap(), b"keep-me");
@@ -2819,5 +2863,109 @@ mod tests {
         validate_spool_parent_dir(&data_dir, &meta, &derived).expect("data_dir allowed");
         validate_spool_parent_dir(&tmp.path().join("external tmp"), &meta, &derived)
             .expect("external dir allowed");
+    }
+
+    #[test]
+    fn health_check_and_backfill_avoid_sqlite_mutex_and_reconcile_v1_upgrade() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = test_storage_cfg(tmp.path());
+
+        // Seed a v1 DB with gapped IDs (1, 5, 10) -> COUNT(*) = 3, MAX(id) = 10.
+        {
+            let conn = rusqlite::Connection::open(&cfg.metadata_db_path).expect("open v1");
+            conn.execute_batch(
+                "PRAGMA user_version = 1;
+                 CREATE TABLE torrents (
+                     id INTEGER PRIMARY KEY,
+                     v1_hash BLOB,
+                     v2_hash BLOB,
+                     name TEXT NOT NULL,
+                     total_size INTEGER NOT NULL,
+                     file_count INTEGER NOT NULL,
+                     source TEXT,
+                     flags INTEGER NOT NULL,
+                     discovered_at INTEGER NOT NULL,
+                     files_zstd BLOB
+                 );",
+            )
+            .expect("create v1");
+            let single = i64::from(crate::TorrentFlags::IS_SINGLE_FILE.bits());
+            for (id, seed) in [(1_i64, 1_u8), (5, 2), (10, 3)] {
+                conn.execute(
+                    "INSERT INTO torrents (id, v1_hash, v2_hash, name, total_size, file_count, source, flags, discovered_at, files_zstd)
+                     VALUES (?1, ?2, NULL, ?3, 512, 1, 'dht', ?4, 1700000000, NULL)",
+                    rusqlite::params![id, [seed; 20].as_slice(), format!("r_{id}"), single],
+                )
+                .expect("insert v1");
+            }
+        }
+
+        let (store, open_report) = TorrentStore::open(&cfg).expect("open v1->v2 TorrentStore");
+        assert_eq!(open_report.sqlite_max_id, 10);
+        assert_eq!(open_report.replayed_rows, 3);
+
+        // 1. health_check() must NOT acquire `self.sqlite`.
+        {
+            let _held = store.sqlite.lock().unwrap();
+            store
+                .health_check()
+                .expect("health_check must succeed without locking self.sqlite");
+        }
+
+        // 2. Cancelled backfill exits cleanly without locking `self.sqlite` or populating count.
+        let early_cancel = BackfillCancellation::new();
+        early_cancel.cancel();
+        {
+            let _held = store.sqlite.lock().unwrap();
+            assert_eq!(
+                store
+                    .backfill_torrent_count_if_needed(&early_cancel)
+                    .expect("cancelled backfill"),
+                BackfillOutcome::Cancelled
+            );
+        }
+        assert_eq!(
+            store
+                .stats()
+                .expect("pre-backfill stats")
+                .metadata
+                .torrent_count,
+            10
+        );
+
+        // 3. Real backfill reconciles exact count = 3.
+        let cancel = BackfillCancellation::new();
+        assert_eq!(
+            store
+                .backfill_torrent_count_if_needed(&cancel)
+                .expect("backfill"),
+            BackfillOutcome::Backfilled { torrent_count: 3 }
+        );
+        let stats = store.stats().expect("post-backfill stats");
+        assert_eq!(stats.metadata.max_id, 10);
+        assert_eq!(stats.metadata.torrent_count, 3);
+
+        // 4. AlreadyPopulated fast path does NOT acquire `self.sqlite`.
+        {
+            let _held = store.sqlite.lock().unwrap();
+            assert_eq!(
+                store
+                    .backfill_torrent_count_if_needed(&cancel)
+                    .expect("idempotent backfill"),
+                BackfillOutcome::AlreadyPopulated
+            );
+        }
+
+        // 5. Missing/unreadable metadata.db fails health_check closed.
+        drop(store);
+        fs::remove_file(&cfg.metadata_db_path).expect("remove db");
+        let broken_tmp = TempDir::new().expect("broken");
+        let broken_cfg = test_storage_cfg(broken_tmp.path());
+        let (broken_store, _) = TorrentStore::open(&broken_cfg).expect("open broken");
+        fs::remove_file(&broken_cfg.metadata_db_path).expect("remove broken db");
+        assert!(matches!(
+            broken_store.health_check(),
+            Err(StoreError::NotFound(_))
+        ));
     }
 }

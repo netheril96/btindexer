@@ -1098,4 +1098,36 @@ mod tests {
             Err(StoreError::InvalidPath(_))
         ));
     }
+
+    #[test]
+    fn deferred_bulk_store_maintains_v2_exact_torrent_count_parity() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = test_cfg(tmp.path());
+        let spool_dir = tmp.path().join("spool");
+
+        let (mut bulk, _) = DeferredBulkStore::open(&cfg, &spool_dir, None).expect("open bulk");
+        let r1 = make_record(InfoHash::V1(v1_hash(10)), "bulk_1", 1_000, 1);
+        let r2 = make_record(InfoHash::V1(v1_hash(11)), "bulk_2", 1_001, 2);
+        let r_dup = make_record(InfoHash::V1(v1_hash(10)), "bulk_dup", 1_002, 3);
+        let r3 = make_record(InfoHash::V2(v2_hash(12)), "bulk_3", 1_003, 4);
+
+        let out = bulk.persist_batch(&[r1, r2, r_dup, r3]).expect("persist");
+        assert_eq!(out.inserted.len(), 3);
+        assert_eq!(out.skipped_duplicates, 1);
+        bulk.finalize().expect("finalize");
+
+        let reader = SqliteMetadataReader::open_readonly(&cfg.metadata_db_path).expect("reader");
+        assert_eq!(reader.schema_version(), 2);
+        let stats = reader.stats().expect("stats");
+        assert_eq!(stats.max_id, 3);
+        assert_eq!(stats.torrent_count, 3);
+
+        let (store, _) = TorrentStore::open(&cfg).expect("open store");
+        assert_eq!(
+            store
+                .backfill_torrent_count_if_needed(&crate::BackfillCancellation::new())
+                .expect("already populated"),
+            crate::BackfillOutcome::AlreadyPopulated
+        );
+    }
 }
