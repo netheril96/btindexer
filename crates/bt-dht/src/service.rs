@@ -1,19 +1,23 @@
 //! Dual-stack, multi-virtual-node [`DhtService`] coordinator and crawler API.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::num::{NonZeroU8, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bt_config::{DhtConfigResolved, IpFamilies};
+use bt_protocol::dht_nodes_proto::{
+    PersistedBep51Support, PersistedNodeEntry, PersistedNodeSnapshot,
+};
 use bt_protocol::id::{DhtHash, NodeId};
 use bt_protocol::krpc::{AnnouncePort, CompactNodeV4, CompactNodeV6, KrpcResponse, Want};
 use rand::rngs::StdRng;
 use rand::{RngCore, SeedableRng};
 use tokio::sync::{Mutex, mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::addr::{CanonicalAddr, IpFamily, VirtualNodeId};
 use crate::error::{DhtError, RpcError};
@@ -21,7 +25,7 @@ use crate::node::{
     DhtMetrics, DhtMetricsSnapshot, DhtNode, DhtNodeConfig, DhtNodeHandle, LocalCompactTx,
     PassiveEvent, SiblingSnapshots,
 };
-use crate::routing::{Bep51Outcome, NodeSnapshot};
+use crate::routing::{Bep51Outcome, Bep51Support, NodeSnapshot};
 use crate::transport::{TokioUdpTransport, UdpTransport};
 
 const DEFAULT_FIND_NODE_COOLDOWN: Duration = Duration::from_secs(15);
@@ -524,6 +528,30 @@ impl DhtService {
         }
     }
 
+    /// Concurrently snapshots all virtual nodes' live routing tables, deduplicates across
+    /// virtual nodes, ranks contacts best-first per IP family, and truncates each family to
+    /// `max_per_family`.
+    pub async fn snapshot_routing_nodes(
+        &self,
+        max_per_family: NonZeroUsize,
+        now_unix: u64,
+    ) -> PersistedNodeSnapshot {
+        let mut join_set = JoinSet::new();
+        for handle in self.v4_handles.iter().chain(self.v6_handles.iter()) {
+            let handle = handle.clone();
+            join_set.spawn(async move { handle.snapshot_nodes().await });
+        }
+
+        let mut all_snapshots = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(Ok(nodes)) = joined {
+                all_snapshots.extend(nodes);
+            }
+        }
+
+        build_persisted_snapshot(&all_snapshots, max_per_family, Instant::now(), now_unix)
+    }
+
     const fn outbound_want(&self) -> Option<Want> {
         if self.dual_stack {
             Some(Want::Both)
@@ -635,6 +663,90 @@ impl DhtService {
             take_v4 = !take_v4;
         }
         out
+    }
+}
+
+const fn bep51_rank(support: Bep51Support) -> u8 {
+    match support {
+        Bep51Support::Supported => 0,
+        Bep51Support::Unknown => 1,
+        Bep51Support::Unsupported => 2,
+    }
+}
+
+fn snapshot_rank_key(
+    node: &NodeSnapshot,
+) -> (u8, u8, bool, Reverse<Instant>, CanonicalAddr, NodeId) {
+    (
+        node.consecutive_failures,
+        bep51_rank(node.bep51_support),
+        !node.bep42_verified,
+        Reverse(node.last_responded_at),
+        node.addr,
+        node.id,
+    )
+}
+
+/// Deduplicates, filters, ranks best-first per IP family, and truncates routing-table snapshots
+/// into a deterministic [`PersistedNodeSnapshot`] (IPv4 best-first followed by IPv6 best-first).
+#[must_use]
+pub fn build_persisted_snapshot(
+    snapshots: &[NodeSnapshot],
+    max_per_family: NonZeroUsize,
+    now_instant: Instant,
+    now_unix: u64,
+) -> PersistedNodeSnapshot {
+    let mut by_addr: HashMap<CanonicalAddr, NodeSnapshot> = HashMap::with_capacity(snapshots.len());
+    for &node in snapshots {
+        if !node.addr.is_routable_peer() {
+            continue;
+        }
+        by_addr
+            .entry(node.addr)
+            .and_modify(|existing| {
+                if snapshot_rank_key(&node) < snapshot_rank_key(existing) {
+                    *existing = node;
+                }
+            })
+            .or_insert(node);
+    }
+
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for node in by_addr.into_values() {
+        match node.addr.family() {
+            IpFamily::V4 => v4.push(node),
+            IpFamily::V6 => v6.push(node),
+        }
+    }
+
+    v4.sort_unstable_by_key(snapshot_rank_key);
+    v6.sort_unstable_by_key(snapshot_rank_key);
+    v4.truncate(max_per_family.get());
+    v6.truncate(max_per_family.get());
+
+    let mut nodes = Vec::with_capacity(v4.len() + v6.len());
+    for node in v4.into_iter().chain(v6) {
+        let elapsed_secs = now_instant
+            .saturating_duration_since(node.last_responded_at)
+            .as_secs();
+        let bep51_support = match node.bep51_support {
+            Bep51Support::Unknown => PersistedBep51Support::Unknown,
+            Bep51Support::Supported => PersistedBep51Support::Supported,
+            Bep51Support::Unsupported => PersistedBep51Support::Unsupported,
+        };
+        nodes.push(PersistedNodeEntry {
+            id: Some(node.id),
+            addr: node.addr.to_socket_addr(),
+            bep42_verified: node.bep42_verified,
+            bep51_support,
+            last_responded_unix: now_unix.saturating_sub(elapsed_secs),
+        });
+    }
+
+    PersistedNodeSnapshot {
+        saved_at_unix: now_unix,
+        nodes,
     }
 }
 
@@ -1297,6 +1409,148 @@ mod tests {
         assert_eq!(snap, metrics_handle.snapshot());
         assert_eq!(snap.passive_announces_emitted, 2);
         assert!(snap.packets_sent > 0 && snap.packets_received > 0);
+
+        svc_a.shutdown().await;
+        svc_b.shutdown().await;
+    }
+
+    fn make_node_snapshot(
+        id_byte: u8,
+        addr_str: &str,
+        consecutive_failures: u8,
+        bep51_support: Bep51Support,
+        bep42_verified: bool,
+        last_responded_at: Instant,
+    ) -> NodeSnapshot {
+        NodeSnapshot {
+            id: NodeId::new([id_byte; 20]),
+            addr: canonicalize_socket_addr(addr_str.parse().expect("valid addr")),
+            bep42_verified,
+            bep51_support,
+            last_responded_at,
+            next_sample_at: last_responded_at,
+            consecutive_failures,
+        }
+    }
+
+    #[test]
+    fn build_persisted_snapshot_ranks_deduplicates_and_caps() {
+        use Bep51Support::{Supported as Sup, Unknown as Unk, Unsupported as Unsup};
+
+        let base = Instant::now();
+        let older = base;
+        let newer = base + Duration::from_secs(110);
+        let now_instant = base + Duration::from_secs(120);
+        let now_unix = 1_700_000_500;
+
+        let specs = [
+            // Non-routable endpoints must be dropped
+            (0x01, "0.0.0.0:6881", 0, Sup, true, newer),
+            (0x02, "[::]:6881", 0, Sup, true, newer),
+            // Cross-vnode duplicate: worse entry vs better entry at same addr
+            (0x10, "198.51.100.1:6881", 2, Unsup, false, older),
+            (0x11, "198.51.100.1:6881", 0, Sup, true, newer),
+            // Ranking tier checks within IPv4
+            (0x12, "198.51.100.2:6881", 0, Unk, true, newer),
+            (0x13, "198.51.100.3:6881", 0, Unk, false, newer),
+            (0x14, "198.51.100.4:6881", 0, Unsup, true, older),
+            (0x15, "198.51.100.5:6881", 0, Unsup, true, newer),
+            // Tier 5: failures=1 (capped out when max_per_family=5)
+            (0x16, "198.51.100.6:6881", 1, Sup, true, newer),
+            // IPv6 entries: deterministic tie-breaking by addr
+            (0x22, "[2001:db8::2]:6881", 0, Sup, true, newer),
+            (0x21, "[2001:db8::1]:6881", 0, Sup, true, newer),
+        ];
+        let snapshots: Vec<NodeSnapshot> = specs
+            .into_iter()
+            .map(|(id, addr, fail, bep51, bep42, ts)| {
+                make_node_snapshot(id, addr, fail, bep51, bep42, ts)
+            })
+            .collect();
+
+        let snap = build_persisted_snapshot(&snapshots, nz(5), now_instant, now_unix);
+        assert_eq!(snap.saved_at_unix, now_unix);
+
+        let addrs: Vec<String> = snap.nodes.iter().map(|n| n.addr.to_string()).collect();
+        assert_eq!(
+            addrs,
+            vec![
+                "198.51.100.1:6881",
+                "198.51.100.2:6881",
+                "198.51.100.3:6881",
+                "198.51.100.5:6881",
+                "198.51.100.4:6881",
+                "[2001:db8::1]:6881",
+                "[2001:db8::2]:6881",
+            ]
+        );
+        // Deduplication kept the better entry (id 0x11, not 0x10)
+        assert_eq!(snap.nodes[0].id, Some(NodeId::new([0x11; 20])));
+        assert_eq!(snap.nodes[0].last_responded_unix, now_unix - 10);
+        assert_eq!(snap.nodes[4].last_responded_unix, now_unix - 120);
+    }
+
+    #[test]
+    fn build_persisted_snapshot_saturates_monotonic_clock_skew() {
+        let base = Instant::now();
+        let older = base;
+        let now_instant = base + Duration::from_secs(120);
+        let future_skew = now_instant + Duration::from_secs(30);
+        let now_unix = 1_700_000_500;
+
+        let future_snap = build_persisted_snapshot(
+            &[make_node_snapshot(
+                0x21,
+                "[2001:db8::1]:6881",
+                0,
+                Bep51Support::Supported,
+                true,
+                future_skew,
+            )],
+            nz(4),
+            now_instant,
+            now_unix,
+        );
+        assert_eq!(future_snap.nodes[0].last_responded_unix, now_unix);
+
+        let underflow_snap = build_persisted_snapshot(
+            &[make_node_snapshot(
+                0x30,
+                "198.51.100.9:6881",
+                0,
+                Bep51Support::Unknown,
+                false,
+                older,
+            )],
+            nz(4),
+            now_instant,
+            5,
+        );
+        assert_eq!(underflow_snap.nodes[0].last_responded_unix, 0);
+    }
+
+    #[tokio::test]
+    async fn snapshot_routing_nodes_queries_live_loopback_vnodes_concurrently() {
+        let cfg_a = loopback_dual_config(6881, 6881, 1);
+        let (svc_a, _passive_a, _a_v4, _a_v6) = spawn_ephemeral_dual_stack(&cfg_a);
+
+        let cfg_b = loopback_dual_config(6882, 6882, 1);
+        let (svc_b, _passive_b, b_v4, b_v6) = spawn_ephemeral_dual_stack(&cfg_b);
+
+        svc_a
+            .query_ping_on(VirtualNodeId::new(IpFamily::V4, 0), b_v4)
+            .await
+            .expect("v4 ping");
+        svc_a
+            .query_ping_on(VirtualNodeId::new(IpFamily::V6, 0), b_v6)
+            .await
+            .expect("v6 ping");
+
+        let snap = svc_a.snapshot_routing_nodes(nz(10), 1_700_001_234).await;
+        assert_eq!(snap.saved_at_unix, 1_700_001_234);
+        assert_eq!(snap.nodes.len(), 2);
+        assert_eq!(snap.nodes[0].addr, b_v4.to_socket_addr());
+        assert_eq!(snap.nodes[1].addr, b_v6.to_socket_addr());
 
         svc_a.shutdown().await;
         svc_b.shutdown().await;

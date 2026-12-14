@@ -266,6 +266,9 @@ enum NodeCommand {
         id: NodeId,
         tx: oneshot::Sender<Option<NodeSnapshot>>,
     },
+    SnapshotNodes {
+        tx: oneshot::Sender<Vec<NodeSnapshot>>,
+    },
 }
 
 enum OutboundQueryKind {
@@ -641,6 +644,20 @@ impl DhtNodeHandle {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(NodeCommand::RoutingSnapshot { id, tx })
+            .await
+            .map_err(|_| RpcError::Shutdown)?;
+        rx.await.map_err(|_| RpcError::Shutdown)
+    }
+
+    /// Returns snapshots of all contacts currently held in this node's routing table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::Shutdown`] if the node actor has exited.
+    pub async fn snapshot_nodes(&self) -> Result<Vec<NodeSnapshot>, RpcError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(NodeCommand::SnapshotNodes { tx })
             .await
             .map_err(|_| RpcError::Shutdown)?;
         rx.await.map_err(|_| RpcError::Shutdown)
@@ -1176,6 +1193,9 @@ impl<T: UdpTransport> DhtNode<T> {
             }
             NodeCommand::RoutingSnapshot { id, tx } => {
                 let _ = tx.send(self.routing.get(&id));
+            }
+            NodeCommand::SnapshotNodes { tx } => {
+                let _ = tx.send(self.routing.snapshot_all());
             }
         }
     }

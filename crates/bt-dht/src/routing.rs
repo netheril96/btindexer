@@ -193,6 +193,20 @@ impl RoutingTable {
         self.nodes.get(id).map(|rec| rec.to_snapshot(*id))
     }
 
+    /// Returns snapshots of all live nodes across all 160 buckets.
+    #[must_use]
+    pub fn snapshot_all(&self) -> Vec<NodeSnapshot> {
+        let mut out = Vec::with_capacity(self.nodes.len());
+        for bucket in &self.buckets {
+            for id in bucket {
+                if let Some(rec) = self.nodes.get(id) {
+                    out.push(rec.to_snapshot(*id));
+                }
+            }
+        }
+        out
+    }
+
     /// Returns `true` if `id` is present in the routing table.
     #[must_use]
     pub fn contains_id(&self, id: &NodeId) -> bool {
@@ -1281,5 +1295,34 @@ mod tests {
         }
 
         assert!(saw_insert && saw_drop && saw_fail_evict && saw_rekey);
+    }
+
+    #[test]
+    fn snapshot_all_returns_every_contact_across_buckets() {
+        let origin = NodeId::ZERO;
+        let mut table = RoutingTable::new(IpFamily::V4, origin, nz(4), nz(32));
+        assert_eq!(table.snapshot_all(), Vec::new());
+
+        let now = Instant::now();
+        let mut ids = Vec::new();
+        // Place contacts into distinct buckets by toggling different leading bits
+        for i in 0..5u8 {
+            let mut raw = [0u8; 20];
+            raw[usize::from(i)] = 0x80 >> i;
+            let id = NodeId::new(raw);
+            let addr = v4_addr(198, 51, 100, i + 1, 6881 + u16::from(i));
+            assert_eq!(
+                table.upsert_responded(id, addr, now),
+                InsertOutcome::Inserted
+            );
+            ids.push(id);
+        }
+
+        let mut all = table.snapshot_all();
+        assert_eq!(all.len(), ids.len());
+        all.sort_by_key(|n| n.id);
+        ids.sort();
+        let snap_ids: Vec<NodeId> = all.iter().map(|n| n.id).collect();
+        assert_eq!(snap_ids, ids);
     }
 }
