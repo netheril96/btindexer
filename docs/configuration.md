@@ -71,12 +71,12 @@ metainfo {
   disable_tcp: false
   disable_utp: false
   tcp_connect_timeout_ms: 3000
-  utp_connect_timeout_ms: 3000
+  utp_connect_timeout_ms: 1500
   fetch_timeout_ms: 6000
   max_metadata_size_bytes: 4194304 # [16384, 67108864]
   hedged_peers_in_flight: 2        # Must be <= max_peers_per_torrent
   max_peers_per_torrent: 6
-  per_ip_limit { rps: 2.0 burst: 4 }
+  per_ip_limit { rps: 1.0 burst: 2 }
 }
 
 crawler {

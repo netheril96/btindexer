@@ -50,6 +50,12 @@ pub const DEFAULT_SCAN_CHUNK_SIZE: NonZeroUsize = NonZeroUsize::new(4096).unwrap
 /// Default API maximum concurrent searches (`8`).
 pub const DEFAULT_MAX_CONCURRENT_SEARCHES: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 
+/// Default TCP peer connect timeout in milliseconds (`3000 ms`).
+pub const DEFAULT_TCP_CONNECT_TIMEOUT_MS: u64 = 3000;
+
+/// Default uTP peer connect timeout in milliseconds (`1500 ms`).
+pub const DEFAULT_UTP_CONNECT_TIMEOUT_MS: u64 = 1500;
+
 /// Default dual-stack `BitTorrent` DHT bootstrap routers used when `dht.bootstrap_nodes` is empty
 /// and `dht.disable_default_bootstrap_nodes` is `false`.
 pub const DEFAULT_BOOTSTRAP_NODES: &[&str] = &[
@@ -1829,20 +1835,21 @@ fn resolve_metainfo(
         .map(|ms| duration_from_nonzero_millis(ms, "metainfo.utp_connect_timeout_ms"))
         .transpose()?;
 
-    let default_connect = Duration::from_millis(3000);
+    let default_tcp_connect = Duration::from_millis(DEFAULT_TCP_CONNECT_TIMEOUT_MS);
+    let default_utp_connect = Duration::from_millis(DEFAULT_UTP_CONNECT_TIMEOUT_MS);
     let transports = match (disable_tcp, disable_utp) {
         (false, true) => PeerTransports::TcpOnly(TcpTransportConfig {
-            connect_timeout: parsed_tcp_timeout.unwrap_or(default_connect),
+            connect_timeout: parsed_tcp_timeout.unwrap_or(default_tcp_connect),
         }),
         (true, false) => PeerTransports::UtpOnly(UtpTransportConfig {
-            connect_timeout: parsed_utp_timeout.unwrap_or(default_connect),
+            connect_timeout: parsed_utp_timeout.unwrap_or(default_utp_connect),
         }),
         (false, false) => PeerTransports::Both {
             tcp: TcpTransportConfig {
-                connect_timeout: parsed_tcp_timeout.unwrap_or(default_connect),
+                connect_timeout: parsed_tcp_timeout.unwrap_or(default_tcp_connect),
             },
             utp: UtpTransportConfig {
-                connect_timeout: parsed_utp_timeout.unwrap_or(default_connect),
+                connect_timeout: parsed_utp_timeout.unwrap_or(default_utp_connect),
             },
         },
         (true, true) => unreachable!("guarded above"),
@@ -1880,8 +1887,8 @@ fn resolve_metainfo(
 
     let per_ip_limit = resolve_rate_limit(
         raw.and_then(|m| m.per_ip_limit.as_ref()),
-        2.0,
-        4,
+        1.0,
+        2,
         "metainfo.per_ip_limit.rps",
         "metainfo.per_ip_limit.burst",
     )?;
@@ -2247,10 +2254,16 @@ mod tests {
                     connect_timeout: Duration::from_millis(3000)
                 },
                 utp: UtpTransportConfig {
-                    connect_timeout: Duration::from_millis(3000)
+                    connect_timeout: Duration::from_millis(1500)
                 },
             }
         );
+        assert!(
+            (resolved.metainfo.per_ip_limit.rps().get() - 1.0).abs() < f64::EPSILON,
+            "expected default metainfo.per_ip_limit.rps == 1.0, got {}",
+            resolved.metainfo.per_ip_limit.rps().get()
+        );
+        assert_eq!(resolved.metainfo.per_ip_limit.burst().get(), 2);
         assert_eq!(
             resolved.api,
             ApiConfigResolved::Enabled {

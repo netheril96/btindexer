@@ -142,10 +142,26 @@ pub struct MetainfoStatsDto {
     pub tcp_success: u64,
     /// Total metadata fetches succeeded over uTP.
     pub utp_success: u64,
+    /// Total dial attempts initiated against IPv4 peers.
+    pub v4_attempts: u64,
+    /// Total metadata fetches succeeded from IPv4 peers.
+    pub v4_success: u64,
+    /// Total dial attempts initiated against IPv6 peers.
+    pub v6_attempts: u64,
+    /// Total metadata fetches succeeded from IPv6 peers.
+    pub v6_success: u64,
     /// Total candidate peer attempts skipped due to per-IP rate limiting.
     pub rate_limited: u64,
     /// Total transport connect or session exchange timeouts observed.
     pub timeouts: u64,
+    /// Total transport connect/bind/uTP setup errors observed.
+    pub connect_errors: u64,
+    /// Total pre-handshake I/O, handshake mismatch, or extension-bit errors observed.
+    pub handshake_errors: u64,
+    /// Total peers lacking `ut_metadata` support or valid `metadata_size`.
+    pub missing_metadata: u64,
+    /// Total post-handshake I/O, framing, bencode, or piece-assembly protocol errors observed.
+    pub protocol_errors: u64,
     /// Total `ut_metadata` `Reject` responses observed.
     pub peer_rejects: u64,
     /// Total cryptographic hash verification mismatches observed.
@@ -365,8 +381,16 @@ impl From<MetainfoMetricsSnapshot> for MetainfoStatsDto {
             utp_attempts: m.utp_attempts,
             tcp_success: m.tcp_success,
             utp_success: m.utp_success,
+            v4_attempts: m.v4_attempts,
+            v4_success: m.v4_success,
+            v6_attempts: m.v6_attempts,
+            v6_success: m.v6_success,
             rate_limited: m.rate_limited,
             timeouts: m.timeouts,
+            connect_errors: m.connect_errors,
+            handshake_errors: m.handshake_errors,
+            missing_metadata: m.missing_metadata,
+            protocol_errors: m.protocol_errors,
             peer_rejects: m.peer_rejects,
             hash_mismatches: m.hash_mismatches,
             invalid_metainfo: m.invalid_metainfo,
@@ -513,8 +537,16 @@ fn write_metainfo_stats(out: &mut String, metainfo: MetainfoStatsDto) {
     let _ = writeln!(out, "  utp_attempts: {}", metainfo.utp_attempts);
     let _ = writeln!(out, "  tcp_success: {}", metainfo.tcp_success);
     let _ = writeln!(out, "  utp_success: {}", metainfo.utp_success);
+    let _ = writeln!(out, "  v4_attempts: {}", metainfo.v4_attempts);
+    let _ = writeln!(out, "  v4_success: {}", metainfo.v4_success);
+    let _ = writeln!(out, "  v6_attempts: {}", metainfo.v6_attempts);
+    let _ = writeln!(out, "  v6_success: {}", metainfo.v6_success);
     let _ = writeln!(out, "  rate_limited: {}", metainfo.rate_limited);
     let _ = writeln!(out, "  timeouts: {}", metainfo.timeouts);
+    let _ = writeln!(out, "  connect_errors: {}", metainfo.connect_errors);
+    let _ = writeln!(out, "  handshake_errors: {}", metainfo.handshake_errors);
+    let _ = writeln!(out, "  missing_metadata: {}", metainfo.missing_metadata);
+    let _ = writeln!(out, "  protocol_errors: {}", metainfo.protocol_errors);
     let _ = writeln!(out, "  peer_rejects: {}", metainfo.peer_rejects);
     let _ = writeln!(out, "  hash_mismatches: {}", metainfo.hash_mismatches);
     let _ = writeln!(out, "  invalid_metainfo: {}", metainfo.invalid_metainfo);
@@ -865,6 +897,9 @@ mod tests {
         assert!(daemon_text.contains("dirty_stats_entries: 2"));
         assert!(daemon_text.contains("DHT:"));
         assert!(daemon_text.contains("Metainfo:"));
+        assert!(daemon_text.contains("v4_attempts: 0"));
+        assert!(daemon_text.contains("connect_errors: 0"));
+        assert!(daemon_text.contains("protocol_errors: 0"));
         assert!(daemon_text.contains("Crawler:"));
     }
 
@@ -967,13 +1002,27 @@ mod tests {
             utp_attempts: 11,
             tcp_success: 12,
             utp_success: 13,
+            v4_attempts: 19,
+            v4_success: 20,
+            v6_attempts: 21,
+            v6_success: 22,
             rate_limited: 14,
             timeouts: 15,
+            connect_errors: 23,
+            handshake_errors: 24,
+            missing_metadata: 25,
+            protocol_errors: 26,
             peer_rejects: 16,
             hash_mismatches: 17,
             invalid_metainfo: 18,
         });
         assert_eq!(metainfo.tcp_attempts, 10);
+        assert_eq!(metainfo.v4_attempts, 19);
+        assert_eq!(metainfo.v6_success, 22);
+        assert_eq!(metainfo.connect_errors, 23);
+        assert_eq!(metainfo.handshake_errors, 24);
+        assert_eq!(metainfo.missing_metadata, 25);
+        assert_eq!(metainfo.protocol_errors, 26);
         assert_eq!(metainfo.invalid_metainfo, 18);
 
         let crawler = CrawlerStatsDto::from(CrawlerMetricsSnapshot {

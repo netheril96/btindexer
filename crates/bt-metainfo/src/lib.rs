@@ -21,6 +21,7 @@ pub use session::{
     MAX_NON_METADATA_MESSAGES, MAX_PIPELINED_REQUESTS, fetch_metadata_over_stream,
 };
 pub use transport::{
-    DEFAULT_UTP_MAX_LIVE_VSOCKS, EnabledFamilies, NoStream, NoTransport, PeerTransport,
-    TcpPeerTransport, TransportKind, UtpPeerTransport, canonicalize_and_validate_peer_addr,
+    DEFAULT_UTP_MAX_LIVE_VSOCKS, EnabledFamilies, MAX_UTP_CONNECTING_PER_ADDR, NoStream,
+    NoTransport, PeerTransport, TcpPeerTransport, TransportKind, UtpPeerTransport,
+    canonicalize_and_validate_peer_addr,
 };

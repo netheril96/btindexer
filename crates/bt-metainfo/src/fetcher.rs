@@ -10,10 +10,11 @@ use std::time::Duration;
 use bt_config::{PeerTransports, RateLimit, ResolvedConfig};
 use bt_protocol::id::{DhtHash, NodeId};
 use bt_protocol::metainfo::{MetainfoError, ParseOptions, ParsedTorrent};
+use bt_protocol::wire::WireError;
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use rand::RngCore as _;
 
-use crate::error::{FetchError, TransportError};
+use crate::error::{AssemblerError, FetchError, TransportError};
 use crate::limiter::{DEFAULT_MAX_IP_ENTRIES, PerIpLimiter};
 use crate::session::fetch_metadata_over_stream;
 use crate::transport::{
@@ -126,10 +127,26 @@ pub struct MetainfoMetrics {
     pub tcp_success: AtomicU64,
     /// Total metadata fetches succeeded over uTP.
     pub utp_success: AtomicU64,
+    /// Total dial attempts initiated against IPv4 peers.
+    pub v4_attempts: AtomicU64,
+    /// Total metadata fetches succeeded from IPv4 peers.
+    pub v4_success: AtomicU64,
+    /// Total dial attempts initiated against IPv6 peers.
+    pub v6_attempts: AtomicU64,
+    /// Total metadata fetches succeeded from IPv6 peers.
+    pub v6_success: AtomicU64,
     /// Total candidate peer attempts skipped due to per-IP rate limiting.
     pub rate_limited: AtomicU64,
     /// Total transport connect or session exchange timeouts observed.
     pub timeouts: AtomicU64,
+    /// Total transport connect/bind/uTP setup errors observed.
+    pub connect_errors: AtomicU64,
+    /// Total pre-handshake I/O, handshake mismatch, or extension-bit errors observed.
+    pub handshake_errors: AtomicU64,
+    /// Total peers lacking `ut_metadata` support or valid `metadata_size`.
+    pub missing_metadata: AtomicU64,
+    /// Total post-handshake I/O, framing, bencode, or piece-assembly protocol errors observed.
+    pub protocol_errors: AtomicU64,
     /// Total `ut_metadata` `Reject` responses observed.
     pub peer_rejects: AtomicU64,
     /// Total cryptographic hash verification mismatches observed.
@@ -147,8 +164,16 @@ impl MetainfoMetrics {
             utp_attempts: self.utp_attempts.load(Ordering::Relaxed),
             tcp_success: self.tcp_success.load(Ordering::Relaxed),
             utp_success: self.utp_success.load(Ordering::Relaxed),
+            v4_attempts: self.v4_attempts.load(Ordering::Relaxed),
+            v4_success: self.v4_success.load(Ordering::Relaxed),
+            v6_attempts: self.v6_attempts.load(Ordering::Relaxed),
+            v6_success: self.v6_success.load(Ordering::Relaxed),
             rate_limited: self.rate_limited.load(Ordering::Relaxed),
             timeouts: self.timeouts.load(Ordering::Relaxed),
+            connect_errors: self.connect_errors.load(Ordering::Relaxed),
+            handshake_errors: self.handshake_errors.load(Ordering::Relaxed),
+            missing_metadata: self.missing_metadata.load(Ordering::Relaxed),
+            protocol_errors: self.protocol_errors.load(Ordering::Relaxed),
             peer_rejects: self.peer_rejects.load(Ordering::Relaxed),
             hash_mismatches: self.hash_mismatches.load(Ordering::Relaxed),
             invalid_metainfo: self.invalid_metainfo.load(Ordering::Relaxed),
@@ -167,10 +192,26 @@ pub struct MetainfoMetricsSnapshot {
     pub tcp_success: u64,
     /// Total metadata fetches succeeded over uTP.
     pub utp_success: u64,
+    /// Total dial attempts initiated against IPv4 peers.
+    pub v4_attempts: u64,
+    /// Total metadata fetches succeeded from IPv4 peers.
+    pub v4_success: u64,
+    /// Total dial attempts initiated against IPv6 peers.
+    pub v6_attempts: u64,
+    /// Total metadata fetches succeeded from IPv6 peers.
+    pub v6_success: u64,
     /// Total candidate peer attempts skipped due to per-IP rate limiting.
     pub rate_limited: u64,
     /// Total transport connect or session exchange timeouts observed.
     pub timeouts: u64,
+    /// Total transport connect/bind/uTP setup errors observed.
+    pub connect_errors: u64,
+    /// Total pre-handshake I/O, handshake mismatch, or extension-bit errors observed.
+    pub handshake_errors: u64,
+    /// Total peers lacking `ut_metadata` support or valid `metadata_size`.
+    pub missing_metadata: u64,
+    /// Total post-handshake I/O, framing, bencode, or piece-assembly protocol errors observed.
+    pub protocol_errors: u64,
     /// Total `ut_metadata` `Reject` responses observed.
     pub peer_rejects: u64,
     /// Total cryptographic hash verification mismatches observed.
@@ -370,7 +411,7 @@ impl<TcpT, UtpT> MetadataFetcher<TcpT, UtpT> {
         limiter.check_and_take(peer_addr.ip(), now)
     }
 
-    fn record_attempt(&self, kind: TransportKind) {
+    fn record_attempt(&self, kind: TransportKind, canonical_addr: SocketAddr) {
         match kind {
             TransportKind::Tcp => {
                 self.inner
@@ -385,9 +426,23 @@ impl<TcpT, UtpT> MetadataFetcher<TcpT, UtpT> {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
+        match canonical_addr {
+            SocketAddr::V4(_) => {
+                self.inner
+                    .metrics
+                    .v4_attempts
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            SocketAddr::V6(_) => {
+                self.inner
+                    .metrics
+                    .v6_attempts
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
-    fn record_success(&self, kind: TransportKind) {
+    fn record_success(&self, kind: TransportKind, canonical_addr: SocketAddr) {
         match kind {
             TransportKind::Tcp => {
                 self.inner
@@ -402,12 +457,59 @@ impl<TcpT, UtpT> MetadataFetcher<TcpT, UtpT> {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
+        match canonical_addr {
+            SocketAddr::V4(_) => {
+                self.inner
+                    .metrics
+                    .v4_success
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            SocketAddr::V6(_) => {
+                self.inner
+                    .metrics
+                    .v6_success
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     fn record_error(&self, err: &FetchError) {
         match err {
             FetchError::Transport(TransportError::Timeout) | FetchError::Timeout => {
                 self.inner.metrics.timeouts.fetch_add(1, Ordering::Relaxed);
+            }
+            FetchError::Transport(
+                TransportError::Connect(_) | TransportError::Utp(_) | TransportError::Bind(_),
+            ) => {
+                self.inner
+                    .metrics
+                    .connect_errors
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            FetchError::Transport(
+                TransportError::InvalidPeerAddr(_) | TransportError::AddressFamilyDisabled(_),
+            ) => {}
+            FetchError::PreHandshakeIo(_)
+            | FetchError::HandshakeMismatch
+            | FetchError::UnsupportedExtension
+            | FetchError::Wire(WireError::InvalidHandshakeHeader) => {
+                self.inner
+                    .metrics
+                    .handshake_errors
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            FetchError::Wire(
+                WireError::UnsupportedUtMetadata
+                | WireError::InvalidUtMetadataId
+                | WireError::MissingMetadataSize
+                | WireError::InvalidMetadataSize
+                | WireError::MetadataTooLarge { .. },
+            )
+            | FetchError::Assembler(AssemblerError::ExceedsMaxSize { .. }) => {
+                self.inner
+                    .metrics
+                    .missing_metadata
+                    .fetch_add(1, Ordering::Relaxed);
             }
             FetchError::PeerRejected => {
                 self.inner
@@ -427,7 +529,33 @@ impl<TcpT, UtpT> MetadataFetcher<TcpT, UtpT> {
                     .invalid_metainfo
                     .fetch_add(1, Ordering::Relaxed);
             }
-            _ => {}
+            FetchError::PostHandshakeIo(_)
+            | FetchError::MalformedFrame
+            | FetchError::FrameTooLarge
+            | FetchError::TooManyIgnoredFrames
+            | FetchError::DuplicateExtHandshake
+            | FetchError::UnexpectedMetadataBeforeHandshake
+            | FetchError::Wire(
+                WireError::Bencode(_)
+                | WireError::FrameTooLarge
+                | WireError::PayloadNotDict
+                | WireError::InvalidMessageType
+                | WireError::InvalidPiece
+                | WireError::PieceOutOfRange { .. }
+                | WireError::UnexpectedTrailingBytes { .. }
+                | WireError::MissingTotalSize
+                | WireError::InvalidTotalSize
+                | WireError::TotalSizeMismatch { .. }
+                | WireError::PieceLengthMismatch { .. },
+            )
+            | FetchError::Assembler(
+                AssemblerError::AlreadyComplete | AssemblerError::InvalidPiece(_),
+            ) => {
+                self.inner
+                    .metrics
+                    .protocol_errors
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -570,7 +698,7 @@ where
         peer_addr: SocketAddr,
     ) -> Result<(ParsedTorrent, TransportKind), FetchError> {
         let kind = transport.kind();
-        self.record_attempt(kind);
+        self.record_attempt(kind, peer_addr);
 
         let stream = match transport.connect(peer_addr, connect_timeout).await {
             Ok(stream) => stream,
@@ -593,7 +721,7 @@ where
         .await
         {
             Ok(torrent) => {
-                self.record_success(kind);
+                self.record_success(kind, peer_addr);
                 Ok((torrent, kind))
             }
             Err(err) => {
@@ -1421,5 +1549,129 @@ mod tests {
         // Keep stream open briefly until client closes or reads.
         let mut sink = [0u8; 8];
         let _ = stream.read(&mut sink).await;
+    }
+
+    #[tokio::test]
+    async fn metrics_record_v4_v6_attempts_success_and_exhaustive_error_categories() {
+        use bt_protocol::bencode::BencodeError;
+
+        let raw_info = v1_single_info(b"metrics_v4_v6.bin", 512);
+        let expected_hash = sha1_dht(&raw_info);
+
+        let p_v4_fail: SocketAddr = "10.1.0.1:6881".parse().expect("v4 fail");
+        let p_v4_mapped_ok: SocketAddr = "[::ffff:10.1.0.2]:6881".parse().expect("v4 mapped");
+        let p_v6_ok: SocketAddr = "[2001:db8::1]:6881".parse().expect("v6 ok");
+
+        let info_for_handler = raw_info.clone();
+        let tcp = Arc::new(FakePeerTransport::new(TransportKind::Tcp, move |addr| {
+            if addr == p_v4_fail {
+                FakeBehavior::ConnectRefused
+            } else {
+                FakeBehavior::ServeValid {
+                    expected_hash,
+                    raw_info: info_for_handler.clone(),
+                }
+            }
+        }));
+        let fetcher = make_fake_fetcher(
+            ConfiguredTransports::tcp_only(
+                FakeTransportRef(Arc::clone(&tcp)),
+                Duration::from_secs(2),
+            ),
+            EnabledFamilies::DualStack,
+            rate_limit(50.0, 20),
+            1,
+            6,
+        );
+
+        assert!(matches!(
+            fetcher
+                .fetch(expected_hash, &[p_v4_fail, p_v4_mapped_ok])
+                .await,
+            FetchOutcome::Success { .. }
+        ));
+        assert!(matches!(
+            fetcher.fetch(expected_hash, &[p_v6_ok]).await,
+            FetchOutcome::Success { .. }
+        ));
+
+        let snap = fetcher.metrics();
+        assert_eq!(snap.v4_attempts, 2);
+        assert_eq!(snap.v4_success, 1);
+        assert_eq!(snap.v6_attempts, 1);
+        assert_eq!(snap.v6_success, 1);
+        assert_eq!(snap.connect_errors, 1);
+
+        // Verify exhaustive error classification across every category.
+        let io_err = || io::Error::new(io::ErrorKind::ConnectionReset, "reset");
+        let dummy_addr: SocketAddr = "10.0.0.1:6881".parse().expect("addr");
+
+        // No-op pre-dial filters
+        fetcher.record_error(&FetchError::Transport(TransportError::InvalidPeerAddr(
+            dummy_addr,
+        )));
+        fetcher.record_error(&FetchError::Transport(
+            TransportError::AddressFamilyDisabled(dummy_addr),
+        ));
+
+        // Timeouts (+2 -> total 2)
+        fetcher.record_error(&FetchError::Transport(TransportError::Timeout));
+        fetcher.record_error(&FetchError::Timeout);
+
+        // Connect errors (+3 -> total 4 with the 1 from fetch above)
+        fetcher.record_error(&FetchError::Transport(TransportError::Connect(io_err())));
+        fetcher.record_error(&FetchError::Transport(TransportError::Utp(
+            "utp".to_owned(),
+        )));
+        fetcher.record_error(&FetchError::Transport(TransportError::Bind(io_err())));
+
+        // Handshake errors (+4)
+        fetcher.record_error(&FetchError::PreHandshakeIo(io_err()));
+        fetcher.record_error(&FetchError::HandshakeMismatch);
+        fetcher.record_error(&FetchError::UnsupportedExtension);
+        fetcher.record_error(&FetchError::Wire(WireError::InvalidHandshakeHeader));
+
+        // Missing metadata (+6)
+        fetcher.record_error(&FetchError::Wire(WireError::UnsupportedUtMetadata));
+        fetcher.record_error(&FetchError::Wire(WireError::InvalidUtMetadataId));
+        fetcher.record_error(&FetchError::Wire(WireError::MissingMetadataSize));
+        fetcher.record_error(&FetchError::Wire(WireError::InvalidMetadataSize));
+        fetcher.record_error(&FetchError::Wire(WireError::MetadataTooLarge {
+            size: 100,
+            max: 50,
+        }));
+        fetcher.record_error(&FetchError::Assembler(AssemblerError::ExceedsMaxSize {
+            requested: 100,
+            max: 50,
+        }));
+
+        // Peer reject, hash mismatch, invalid metainfo (+1 each)
+        fetcher.record_error(&FetchError::PeerRejected);
+        fetcher.record_error(&FetchError::HashMismatch);
+        fetcher.record_error(&FetchError::InvalidMetainfo(
+            MetainfoError::UnsupportedMetaVersion { version: 99 },
+        ));
+
+        // Protocol errors (+8 representative variants covering Io, Frame, Wire, Assembler)
+        fetcher.record_error(&FetchError::PostHandshakeIo(io_err()));
+        fetcher.record_error(&FetchError::MalformedFrame);
+        fetcher.record_error(&FetchError::FrameTooLarge);
+        fetcher.record_error(&FetchError::TooManyIgnoredFrames);
+        fetcher.record_error(&FetchError::DuplicateExtHandshake);
+        fetcher.record_error(&FetchError::UnexpectedMetadataBeforeHandshake);
+        fetcher.record_error(&FetchError::Wire(WireError::Bencode(
+            BencodeError::TrailingBytes { remaining: 1 },
+        )));
+        fetcher.record_error(&FetchError::Assembler(AssemblerError::AlreadyComplete));
+
+        let final_snap = fetcher.metrics();
+        assert_eq!(final_snap.timeouts, 2);
+        assert_eq!(final_snap.connect_errors, 4);
+        assert_eq!(final_snap.handshake_errors, 4);
+        assert_eq!(final_snap.missing_metadata, 6);
+        assert_eq!(final_snap.peer_rejects, 1);
+        assert_eq!(final_snap.hash_mismatches, 1);
+        assert_eq!(final_snap.invalid_metainfo, 1);
+        assert_eq!(final_snap.protocol_errors, 8);
     }
 }

@@ -1,11 +1,12 @@
 //! Dual-transport (`TCP` and `uTP`) dialing seam with address validation and RAII cleanup.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -21,6 +22,12 @@ use crate::error::TransportError;
 
 /// Default upper bound on concurrent live virtual uTP sockets per [`UtpPeerTransport`].
 pub const DEFAULT_UTP_MAX_LIVE_VSOCKS: usize = 2048;
+
+/// Maximum concurrent in-flight uTP connect handshakes permitted per canonical `SocketAddr`.
+///
+/// Mirrors `librqbit-utp`'s internal `MAX_CONNECTING_PER_ADDR = 4` so excess concurrent dials
+/// fail fast before entering `librqbit-utp`.
+pub const MAX_UTP_CONNECTING_PER_ADDR: usize = 4;
 
 const DEFAULT_UTP_MAX_LIVE_VSOCKS_NZ: NonZeroUsize =
     NonZeroUsize::new(DEFAULT_UTP_MAX_LIVE_VSOCKS).expect("2048 is non-zero");
@@ -298,6 +305,43 @@ impl UtpSockets {
 pub struct UtpPeerTransport {
     sockets: UtpSockets,
     shutdown_token: CancellationToken,
+    connecting_per_addr: Arc<Mutex<HashMap<SocketAddr, usize>>>,
+}
+
+struct UtpConnectSlotGuard {
+    map: Arc<Mutex<HashMap<SocketAddr, usize>>>,
+    addr: SocketAddr,
+}
+
+impl UtpConnectSlotGuard {
+    fn try_acquire(
+        map: &Arc<Mutex<HashMap<SocketAddr, usize>>>,
+        addr: SocketAddr,
+        limit: usize,
+    ) -> Option<Self> {
+        let mut guard = map.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = guard.entry(addr).or_insert(0);
+        if *count >= limit {
+            return None;
+        }
+        *count += 1;
+        Some(Self {
+            map: Arc::clone(map),
+            addr,
+        })
+    }
+}
+
+impl Drop for UtpConnectSlotGuard {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = guard.get_mut(&self.addr) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.remove(&self.addr);
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for UtpPeerTransport {
@@ -376,6 +420,7 @@ impl UtpPeerTransport {
         Ok(Self {
             sockets,
             shutdown_token,
+            connecting_per_addr: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -422,6 +467,15 @@ impl PeerTransport for UtpPeerTransport {
             SocketAddr::V6(_) => self.sockets.v6(),
         }
         .ok_or(TransportError::AddressFamilyDisabled(canonical))?;
+
+        let _connect_slot = UtpConnectSlotGuard::try_acquire(
+            &self.connecting_per_addr,
+            canonical,
+            MAX_UTP_CONNECTING_PER_ADDR,
+        )
+        .ok_or_else(|| {
+            TransportError::Utp("per-address concurrent uTP connect limit reached".to_owned())
+        })?;
 
         let stream = tokio::time::timeout(timeout, socket.connect(canonical))
             .await
@@ -909,5 +963,110 @@ mod tests {
         s.read_exact(&mut buf).await.expect("read");
         assert_eq!(&buf, b"healthy");
         srv_task.await.expect("srv done");
+    }
+
+    #[test]
+    fn utp_connect_slot_guard_enforces_exact_cap_and_cleans_up_on_drop() {
+        let map: Arc<Mutex<HashMap<SocketAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let addr1: SocketAddr = "127.0.0.1:6881".parse().expect("addr1");
+        let addr2: SocketAddr = "127.0.0.1:6882".parse().expect("addr2");
+
+        let mut slots1 = Vec::new();
+        for i in 0..MAX_UTP_CONNECTING_PER_ADDR {
+            let guard = UtpConnectSlotGuard::try_acquire(&map, addr1, MAX_UTP_CONNECTING_PER_ADDR)
+                .unwrap_or_else(|| panic!("slot {i} should succeed"));
+            slots1.push(guard);
+        }
+        assert_eq!(map.lock().unwrap().get(&addr1), Some(&4));
+
+        // 5th concurrent attempt on the same canonical address is rejected.
+        assert!(
+            UtpConnectSlotGuard::try_acquire(&map, addr1, MAX_UTP_CONNECTING_PER_ADDR).is_none()
+        );
+
+        // Distinct address remains independent.
+        let slot2 = UtpConnectSlotGuard::try_acquire(&map, addr2, MAX_UTP_CONNECTING_PER_ADDR)
+            .expect("distinct address slot");
+        assert_eq!(map.lock().unwrap().get(&addr2), Some(&1));
+
+        // Dropping one slot on addr1 frees capacity for another acquisition.
+        slots1.pop();
+        assert_eq!(map.lock().unwrap().get(&addr1), Some(&3));
+        let reacquired = UtpConnectSlotGuard::try_acquire(&map, addr1, MAX_UTP_CONNECTING_PER_ADDR)
+            .expect("reacquire after drop");
+        assert_eq!(map.lock().unwrap().get(&addr1), Some(&4));
+
+        // Dropping all slots removes entries completely so map never leaks.
+        drop(reacquired);
+        drop(slots1);
+        assert!(!map.lock().unwrap().contains_key(&addr1));
+        drop(slot2);
+        assert!(map.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn utp_transport_rejects_fifth_concurrent_connect_without_dialing_and_cleans_up() {
+        let client = Arc::new(UtpPeerTransport::bind(EnabledFamilies::V4Only).expect("bind v4"));
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let addr = blackhole.local_addr().expect("addr");
+        let mapped_addr = SocketAddr::V6(SocketAddrV6::new(
+            Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+            addr.port(),
+            0,
+            0,
+        ));
+
+        // Hold 4 in-flight connects against the canonical address.
+        let mut in_flight = Vec::new();
+        for _ in 0..MAX_UTP_CONNECTING_PER_ADDR {
+            let c = Arc::clone(&client);
+            in_flight.push(tokio::spawn(async move {
+                c.connect(addr, Duration::from_secs(5)).await
+            }));
+        }
+
+        // Wait deterministically until all 4 tasks have entered connecting_per_addr.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while client
+            .connecting_per_addr
+            .lock()
+            .unwrap()
+            .get(&addr)
+            .copied()
+            != Some(MAX_UTP_CONNECTING_PER_ADDR)
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for 4 in-flight uTP connect slots"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        // 5th concurrent connect (even via IPv4-mapped IPv6) fails fast without waiting 5s.
+        let started = tokio::time::Instant::now();
+        let Err(err) = client.connect(mapped_addr, Duration::from_secs(5)).await else {
+            panic!("5th concurrent connect must fail fast");
+        };
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "5th connect should fail immediately, took {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(
+            err,
+            TransportError::Utp(ref msg) if msg == "per-address concurrent uTP connect limit reached"
+        ));
+
+        // Aborting all 4 futures releases every RAII slot and empties the map.
+        for handle in in_flight {
+            handle.abort();
+            let _ = handle.await;
+        }
+        assert!(client.connecting_per_addr.lock().unwrap().is_empty());
+
+        // Subsequent connect against the same address succeeds in acquiring a slot.
+        let res = client.connect(addr, Duration::from_millis(40)).await;
+        assert!(matches!(res, Err(TransportError::Timeout)));
+        assert!(client.connecting_per_addr.lock().unwrap().is_empty());
     }
 }
