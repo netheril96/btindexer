@@ -724,6 +724,24 @@ enum SnapshotPublishState {
     Dirty,
 }
 
+#[derive(Clone, Copy)]
+enum GeneralInboundQuery {
+    Ping,
+    FindNode {
+        target: NodeId,
+        want: Option<Want>,
+    },
+    GetPeers {
+        info_hash: DhtHash,
+        want: Option<Want>,
+    },
+    SampleInfohashes {
+        target: NodeId,
+        want: Option<Want>,
+    },
+    Unknown,
+}
+
 /// Single-owner async DHT actor owning a UDP transport, routing table, peer store,
 /// rotating token manager, BEP 42 voter, and rate limiters.
 pub struct DhtNode<T: UdpTransport> {
@@ -740,6 +758,7 @@ pub struct DhtNode<T: UdpTransport> {
     voter: ExternalIpVoter,
     outbound_ip_limiter: KeyedIpLimiter,
     inbound_global_limiter: TokenBucket,
+    inbound_announce_global_limiter: TokenBucket,
     inbound_per_ip_limiter: KeyedIpLimiter,
     pending: HashMap<(TxId, CanonicalAddr), PendingEntry>,
     local_compact_tx: LocalCompactTx,
@@ -803,6 +822,7 @@ impl<T: UdpTransport> DhtNode<T> {
             voter: ExternalIpVoter::new(cfg.vnode.family),
             outbound_ip_limiter: KeyedIpLimiter::new(cfg.outbound_per_ip_limit),
             inbound_global_limiter: TokenBucket::new(cfg.inbound_global_limit, now),
+            inbound_announce_global_limiter: TokenBucket::new(cfg.inbound_global_limit, now),
             inbound_per_ip_limiter: KeyedIpLimiter::new(cfg.inbound_per_ip_limit),
             pending: HashMap::new(),
             local_compact_tx,
@@ -909,6 +929,48 @@ impl<T: UdpTransport> DhtNode<T> {
         }
     }
 
+    fn try_acquire_inbound_bucket(
+        limiter: &mut TokenBucket,
+        metrics: &DhtMetrics,
+        now: Instant,
+    ) -> bool {
+        if limiter.try_acquire(now) {
+            true
+        } else {
+            metrics.rate_limited_dropped.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    fn dispatch_general_inbound_query(
+        &mut self,
+        origin: NodeId,
+        sender: CanonicalAddr,
+        query: GeneralInboundQuery,
+        now: Instant,
+    ) -> KrpcBodyOut {
+        match query {
+            GeneralInboundQuery::Ping => KrpcBodyOut::Response(empty_response(origin)),
+            GeneralInboundQuery::FindNode { target, want } => {
+                let (nodes, nodes6) = self.build_nodes_for_want(&target, want);
+                let mut resp = empty_response(origin);
+                resp.nodes = nodes;
+                resp.nodes6 = nodes6;
+                KrpcBodyOut::Response(resp)
+            }
+            GeneralInboundQuery::GetPeers { info_hash, want } => {
+                self.handle_inbound_get_peers(origin, sender, info_hash, want, now)
+            }
+            GeneralInboundQuery::SampleInfohashes { target, want } => {
+                self.handle_inbound_sample_infohashes(origin, target, want, now)
+            }
+            GeneralInboundQuery::Unknown => KrpcBodyOut::Error(KrpcError {
+                code: KrpcErrorCode::MethodUnknown,
+                message: "method unknown".to_owned(),
+            }),
+        }
+    }
+
     async fn handle_inbound_query(
         &mut self,
         sender: CanonicalAddr,
@@ -916,9 +978,7 @@ impl<T: UdpTransport> DhtNode<T> {
         query: KrpcQueryIn,
         now: Instant,
     ) {
-        if !self.inbound_per_ip_limiter.try_acquire(sender.ip(), now)
-            || !self.inbound_global_limiter.try_acquire(now)
-        {
+        if !self.inbound_per_ip_limiter.try_acquire(sender.ip(), now) {
             self.metrics
                 .rate_limited_dropped
                 .fetch_add(1, Ordering::Relaxed);
@@ -926,35 +986,69 @@ impl<T: UdpTransport> DhtNode<T> {
         }
 
         let origin = self.routing.origin();
-        let body = match query {
-            KrpcQueryIn::Known(KrpcQueryOut::Ping { .. }) => {
-                KrpcBodyOut::Response(empty_response(origin))
-            }
-            KrpcQueryIn::Known(KrpcQueryOut::FindNode { target, want, .. }) => {
-                let (nodes, nodes6) = self.build_nodes_for_want(&target, want);
-                let mut resp = empty_response(origin);
-                resp.nodes = nodes;
-                resp.nodes6 = nodes6;
-                KrpcBodyOut::Response(resp)
-            }
-            KrpcQueryIn::Known(KrpcQueryOut::GetPeers {
-                info_hash, want, ..
-            }) => self.handle_inbound_get_peers(origin, sender, info_hash, want, now),
-            KrpcQueryIn::Known(KrpcQueryOut::SampleInfohashes { target, want, .. }) => {
-                self.handle_inbound_sample_infohashes(origin, target, want, now)
-            }
+        let general = match query {
             KrpcQueryIn::Known(KrpcQueryOut::AnnouncePeer {
                 info_hash,
                 port,
                 token,
                 ..
-            }) => self.handle_inbound_announce_peer(origin, sender, info_hash, port, &token, now),
-            KrpcQueryIn::Unknown { .. } => KrpcBodyOut::Error(KrpcError {
-                code: KrpcErrorCode::MethodUnknown,
-                message: "method unknown".to_owned(),
-            }),
+            }) => {
+                let body =
+                    if self
+                        .token_manager
+                        .verify(now, &mut self.rng, sender, &info_hash, &token)
+                    {
+                        if !Self::try_acquire_inbound_bucket(
+                            &mut self.inbound_announce_global_limiter,
+                            &self.metrics,
+                            now,
+                        ) {
+                            return;
+                        }
+                        self.record_verified_announce_peer(origin, sender, info_hash, port, now)
+                    } else {
+                        if !Self::try_acquire_inbound_bucket(
+                            &mut self.inbound_global_limiter,
+                            &self.metrics,
+                            now,
+                        ) {
+                            return;
+                        }
+                        KrpcBodyOut::Error(KrpcError {
+                            code: KrpcErrorCode::Protocol,
+                            message: "invalid announce token".to_owned(),
+                        })
+                    };
+                self.send_inbound_reply(sender, tx_id, body, now).await;
+                return;
+            }
+            KrpcQueryIn::Known(KrpcQueryOut::Ping { .. }) => GeneralInboundQuery::Ping,
+            KrpcQueryIn::Known(KrpcQueryOut::FindNode { target, want, .. }) => {
+                GeneralInboundQuery::FindNode { target, want }
+            }
+            KrpcQueryIn::Known(KrpcQueryOut::GetPeers {
+                info_hash, want, ..
+            }) => GeneralInboundQuery::GetPeers { info_hash, want },
+            KrpcQueryIn::Known(KrpcQueryOut::SampleInfohashes { target, want, .. }) => {
+                GeneralInboundQuery::SampleInfohashes { target, want }
+            }
+            KrpcQueryIn::Unknown { .. } => GeneralInboundQuery::Unknown,
         };
 
+        if !Self::try_acquire_inbound_bucket(&mut self.inbound_global_limiter, &self.metrics, now) {
+            return;
+        }
+        let body = self.dispatch_general_inbound_query(origin, sender, general, now);
+        self.send_inbound_reply(sender, tx_id, body, now).await;
+    }
+
+    async fn send_inbound_reply(
+        &mut self,
+        sender: CanonicalAddr,
+        tx_id: TxId,
+        body: KrpcBodyOut,
+        now: Instant,
+    ) {
         let reply = KrpcMessageOut {
             tx_id,
             external_ip: Some(sender.to_socket_addr()),
@@ -1038,46 +1132,35 @@ impl<T: UdpTransport> DhtNode<T> {
         KrpcBodyOut::Response(resp)
     }
 
-    fn handle_inbound_announce_peer(
+    fn record_verified_announce_peer(
         &mut self,
         origin: NodeId,
         sender: CanonicalAddr,
         info_hash: DhtHash,
         port: AnnouncePort,
-        token: &[u8],
         now: Instant,
     ) -> KrpcBodyOut {
-        if self
-            .token_manager
-            .verify(now, &mut self.rng, sender, &info_hash, token)
-        {
-            let announced_peer = resolve_announced_peer(sender, port);
-            if announced_peer.is_routable_peer() {
-                self.peer_store.put_peer(info_hash, announced_peer, now);
-                if self.incoming_announce_harvesting {
-                    let event = PassiveEvent::AnnouncePeer {
-                        info_hash,
-                        peer: announced_peer,
-                        vnode: self.vnode,
-                    };
-                    if self.passive_tx.try_send(event).is_ok() {
-                        self.metrics
-                            .passive_announces_emitted
-                            .fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        self.metrics
-                            .passive_announces_dropped
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
+        let announced_peer = resolve_announced_peer(sender, port);
+        if announced_peer.is_routable_peer() {
+            self.peer_store.put_peer(info_hash, announced_peer, now);
+            if self.incoming_announce_harvesting {
+                let event = PassiveEvent::AnnouncePeer {
+                    info_hash,
+                    peer: announced_peer,
+                    vnode: self.vnode,
+                };
+                if self.passive_tx.try_send(event).is_ok() {
+                    self.metrics
+                        .passive_announces_emitted
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.metrics
+                        .passive_announces_dropped
+                        .fetch_add(1, Ordering::Relaxed);
                 }
             }
-            KrpcBodyOut::Response(empty_response(origin))
-        } else {
-            KrpcBodyOut::Error(KrpcError {
-                code: KrpcErrorCode::Protocol,
-                message: "invalid announce token".to_owned(),
-            })
         }
+        KrpcBodyOut::Response(empty_response(origin))
     }
 
     fn handle_inbound_response(
@@ -2837,5 +2920,314 @@ mod tests {
         let _ = node_v6.task.await;
         assert_eq!(metrics_v6.snapshot().routing_nodes_v6, 0);
         assert_eq!(metrics_v6.snapshot().routing_nodes_v4, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn valid_announce_peer_isolated_from_general_inbound_flood() {
+        let mut cfg = test_config(VirtualNodeId::new(IpFamily::V4, 0));
+        cfg.inbound_global_limit = rate_limit(1.0, 2);
+        cfg.inbound_per_ip_limit = rate_limit(10.0, 10);
+        let (mut node, _) = spawn_test_node(cfg, v4(1, 6881), 8, SiblingSnapshots::default());
+
+        let honest_peer = v4(10, 6881);
+        let honest_id = NodeId::new([0x10; 20]);
+        let info_hash = DhtHash::new([0xaa; 20]);
+        let token = fetch_announce_token(&mut node, honest_peer, honest_id, info_hash, b"tk").await;
+
+        // Refill inbound_global_limiter back to full burst=2.
+        tokio::time::advance(Duration::from_secs(2)).await;
+
+        // Exhaust inbound_global_limiter with FindNode / GetPeers / Ping floods from diverse IPs.
+        let flood_queries = [
+            KrpcQueryOut::FindNode {
+                id: NodeId::new([0x21; 20]),
+                target: NodeId::ZERO,
+                want: None,
+            },
+            KrpcQueryOut::GetPeers {
+                id: NodeId::new([0x22; 20]),
+                info_hash,
+                want: None,
+            },
+            KrpcQueryOut::Ping {
+                id: NodeId::new([0x23; 20]),
+            },
+            KrpcQueryOut::FindNode {
+                id: NodeId::new([0x24; 20]),
+                target: NodeId::ZERO,
+                want: None,
+            },
+            KrpcQueryOut::GetPeers {
+                id: NodeId::new([0x25; 20]),
+                info_hash,
+                want: None,
+            },
+            KrpcQueryOut::Ping {
+                id: NodeId::new([0x26; 20]),
+            },
+        ];
+        for (idx, query) in flood_queries.into_iter().enumerate() {
+            let oct = u8::try_from(20 + idx).expect("fits");
+            node.wire.inject_krpc(
+                &KrpcMessageOut {
+                    tx_id: TxId::new(&[b'f', oct]).expect("tx"),
+                    external_ip: None,
+                    body: KrpcBodyOut::Query(query),
+                },
+                v4(oct, 6881),
+            );
+        }
+        // Only the first 2 flood queries are answered; the remaining 4 are dropped silently.
+        let _ = node.wire.next_sent().await;
+        let _ = node.wire.next_sent().await;
+        tokio::task::yield_now().await;
+        assert!(node.wire.try_recv_sent().is_none());
+        assert_eq!(node.handle.metrics().rate_limited_dropped, 4);
+
+        // Without advancing time, a valid-token AnnouncePeer still succeeds via the dedicated bucket!
+        node.wire.inject_krpc(
+            &KrpcMessageOut {
+                tx_id: TxId::new(b"an").expect("tx"),
+                external_ip: None,
+                body: KrpcBodyOut::Query(KrpcQueryOut::AnnouncePeer {
+                    id: honest_id,
+                    info_hash,
+                    port: AnnouncePort::Explicit(NonZeroU16::new(6882).expect("nz")),
+                    token,
+                }),
+            },
+            honest_peer,
+        );
+        let (reply, target) = node.wire.next_sent().await;
+        assert_eq!(target, honest_peer);
+        assert_eq!(reply.tx_id, TxId::new(b"an").expect("tx"));
+        assert!(matches!(reply.body, KrpcBodyIn::Response(_)));
+        assert_eq!(node.handle.metrics().rate_limited_dropped, 4);
+
+        // PassiveEvent::AnnouncePeer is emitted and peer is stored in peer_store.
+        let ev = node.passive_rx.try_recv().expect("passive announce");
+        let expected_announced = v4(10, 6882);
+        assert_eq!(
+            ev,
+            PassiveEvent::AnnouncePeer {
+                info_hash,
+                peer: expected_announced,
+                vnode: VirtualNodeId::new(IpFamily::V4, 0),
+            }
+        );
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        node.wire.inject_krpc(
+            &KrpcMessageOut {
+                tx_id: TxId::new(b"gp").expect("tx"),
+                external_ip: None,
+                body: KrpcBodyOut::Query(KrpcQueryOut::GetPeers {
+                    id: honest_id,
+                    info_hash,
+                    want: Some(Want::N4),
+                }),
+            },
+            honest_peer,
+        );
+        let (gp_reply, _) = node.wire.next_sent().await;
+        let KrpcBodyIn::Response(gp_resp) = gp_reply.body else {
+            panic!("expected get_peers response");
+        };
+        assert_eq!(gp_resp.values, vec![expected_announced.to_socket_addr()]);
+
+        node.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalid_announce_peer_uses_general_bucket_and_cannot_starve_valid_announces() {
+        let mut cfg = test_config(VirtualNodeId::new(IpFamily::V4, 0));
+        cfg.inbound_global_limit = rate_limit(1.0, 2);
+        cfg.inbound_per_ip_limit = rate_limit(10.0, 10);
+        let (mut node, _) = spawn_test_node(cfg, v4(1, 6881), 8, SiblingSnapshots::default());
+
+        let honest_peer = v4(11, 6881);
+        let honest_id = NodeId::new([0x11; 20]);
+        let info_hash = DhtHash::new([0xbb; 20]);
+        let token = fetch_announce_token(&mut node, honest_peer, honest_id, info_hash, b"tk").await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+
+        // 1) When general bucket has tokens, invalid-token AnnouncePeer returns Protocol error.
+        node.wire.inject_krpc(
+            &KrpcMessageOut {
+                tx_id: TxId::new(b"bad1").expect("tx"),
+                external_ip: None,
+                body: KrpcBodyOut::Query(KrpcQueryOut::AnnouncePeer {
+                    id: NodeId::new([0x31; 20]),
+                    info_hash,
+                    port: AnnouncePort::Implied,
+                    token: b"bogus".to_vec(),
+                }),
+            },
+            v4(31, 6881),
+        );
+        let (err_reply, err_target) = node.wire.next_sent().await;
+        assert_eq!(err_target, v4(31, 6881));
+        assert!(matches!(
+            err_reply.body,
+            KrpcBodyIn::Error(KrpcError {
+                code: KrpcErrorCode::Protocol,
+                ref message,
+            }) if message == "invalid announce token"
+        ));
+
+        // 2) Exhaust the remaining general token with a FindNode.
+        node.wire.inject_krpc(
+            &KrpcMessageOut {
+                tx_id: TxId::new(b"fn").expect("tx"),
+                external_ip: None,
+                body: KrpcBodyOut::Query(KrpcQueryOut::FindNode {
+                    id: NodeId::new([0x32; 20]),
+                    target: NodeId::ZERO,
+                    want: None,
+                }),
+            },
+            v4(32, 6881),
+        );
+        let _ = node.wire.next_sent().await;
+
+        // 3) Spoofed invalid-token AnnouncePeer flood while general bucket is empty must drop
+        //    silently (0 amplification) and NEVER drain inbound_announce_global_limiter.
+        for oct in 40..45u8 {
+            node.wire.inject_krpc(
+                &KrpcMessageOut {
+                    tx_id: TxId::new(&[b's', oct]).expect("tx"),
+                    external_ip: None,
+                    body: KrpcBodyOut::Query(KrpcQueryOut::AnnouncePeer {
+                        id: NodeId::new([oct; 20]),
+                        info_hash,
+                        port: AnnouncePort::Implied,
+                        token: b"spoofed".to_vec(),
+                    }),
+                },
+                v4(oct, 6881),
+            );
+        }
+        tokio::task::yield_now().await;
+        assert!(node.wire.try_recv_sent().is_none());
+        assert_eq!(node.handle.metrics().rate_limited_dropped, 5);
+        assert_eq!(node.handle.metrics().passive_announces_emitted, 0);
+
+        // 4) Immediately send 2 valid-token AnnouncePeers (burst=2) without advancing clock:
+        //    both still succeed because invalid-token floods never touched the announce bucket!
+        for idx in 0..2u8 {
+            node.wire.inject_krpc(
+                &KrpcMessageOut {
+                    tx_id: TxId::new(&[b'v', idx]).expect("tx"),
+                    external_ip: None,
+                    body: KrpcBodyOut::Query(KrpcQueryOut::AnnouncePeer {
+                        id: honest_id,
+                        info_hash,
+                        port: AnnouncePort::Explicit(
+                            NonZeroU16::new(7000 + u16::from(idx)).expect("nz"),
+                        ),
+                        token: token.clone(),
+                    }),
+                },
+                honest_peer,
+            );
+        }
+        let (r1, _) = node.wire.next_sent().await;
+        let (r2, _) = node.wire.next_sent().await;
+        assert!(matches!(r1.body, KrpcBodyIn::Response(_)));
+        assert!(matches!(r2.body, KrpcBodyIn::Response(_)));
+        assert_eq!(node.handle.metrics().passive_announces_emitted, 2);
+
+        node.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn announce_global_and_per_ip_limits_still_drop_excess_valid_announces() {
+        let mut cfg = test_config(VirtualNodeId::new(IpFamily::V4, 0));
+        cfg.inbound_global_limit = rate_limit(1.0, 2);
+        cfg.inbound_per_ip_limit = rate_limit(1.0, 1);
+        let (mut node, _) = spawn_test_node(cfg, v4(1, 6881), 8, SiblingSnapshots::default());
+
+        let info_hash = DhtHash::new([0xcc; 20]);
+        let peer_a = v4(50, 6881);
+        let peer_b = v4(51, 6881);
+        let peer_c = v4(52, 6881);
+        let peer_d = v4(53, 6881);
+
+        // Fetch tokens across distinct IPs, advancing 1s so per-IP (1) & global (2) stay ready.
+        let tok_a =
+            fetch_announce_token(&mut node, peer_a, NodeId::new([0x50; 20]), info_hash, b"ta")
+                .await;
+        let tok_b =
+            fetch_announce_token(&mut node, peer_b, NodeId::new([0x51; 20]), info_hash, b"tb")
+                .await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let tok_c =
+            fetch_announce_token(&mut node, peer_c, NodeId::new([0x52; 20]), info_hash, b"tc")
+                .await;
+        let tok_d =
+            fetch_announce_token(&mut node, peer_d, NodeId::new([0x53; 20]), info_hash, b"td")
+                .await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+
+        // 1) Single-IP burst of 3 valid AnnouncePeers against per_ip burst = 1:
+        //    1 succeeds, 2 drop silently with rate_limited_dropped.
+        for idx in 0..3u8 {
+            node.wire.inject_krpc(
+                &KrpcMessageOut {
+                    tx_id: TxId::new(&[b'p', idx]).expect("tx"),
+                    external_ip: None,
+                    body: KrpcBodyOut::Query(KrpcQueryOut::AnnouncePeer {
+                        id: NodeId::new([0x50; 20]),
+                        info_hash,
+                        port: AnnouncePort::Explicit(
+                            NonZeroU16::new(8000 + u16::from(idx)).expect("nz"),
+                        ),
+                        token: tok_a.clone(),
+                    }),
+                },
+                peer_a,
+            );
+        }
+        let (ok_a, target_a) = node.wire.next_sent().await;
+        assert_eq!(target_a, peer_a);
+        assert!(matches!(ok_a.body, KrpcBodyIn::Response(_)));
+        tokio::task::yield_now().await;
+        assert!(node.wire.try_recv_sent().is_none());
+        assert_eq!(node.handle.metrics().rate_limited_dropped, 2);
+
+        // Refill both buckets completely before testing the announce global cap across IPs.
+        tokio::time::advance(Duration::from_secs(2)).await;
+
+        // 2) Valid AnnouncePeer burst from 3 distinct IPs (b, c, d) against announce global burst = 2:
+        //    2 succeed, 3rd drops silently with rate_limited_dropped.
+        for (peer, id_byte, tok, tag) in [
+            (peer_b, 0x51u8, tok_b, b"ab"),
+            (peer_c, 0x52u8, tok_c, b"ac"),
+            (peer_d, 0x53u8, tok_d, b"ad"),
+        ] {
+            node.wire.inject_krpc(
+                &KrpcMessageOut {
+                    tx_id: TxId::new(tag).expect("tx"),
+                    external_ip: None,
+                    body: KrpcBodyOut::Query(KrpcQueryOut::AnnouncePeer {
+                        id: NodeId::new([id_byte; 20]),
+                        info_hash,
+                        port: AnnouncePort::Implied,
+                        token: tok,
+                    }),
+                },
+                peer,
+            );
+        }
+        let (r_b, _) = node.wire.next_sent().await;
+        let (r_c, _) = node.wire.next_sent().await;
+        assert!(matches!(r_b.body, KrpcBodyIn::Response(_)));
+        assert!(matches!(r_c.body, KrpcBodyIn::Response(_)));
+        tokio::task::yield_now().await;
+        assert!(node.wire.try_recv_sent().is_none());
+        assert_eq!(node.handle.metrics().rate_limited_dropped, 3);
+        assert_eq!(node.handle.metrics().passive_announces_emitted, 3);
+
+        node.shutdown().await;
     }
 }
