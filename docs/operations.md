@@ -4,7 +4,7 @@
 
 Inside `storage.data_dir` (default `./data`):
 
-- **`metadata.db` (plus `-wal` / `-shm`) — Permanent source of truth:** Holds every indexed torrent row, metadata fields, and zstd-compressed top-N file lists. Back up `metadata.db` (either with `btindexer` stopped or using SQLite's online backup API).
+- **`metadata.db` (plus `-wal` / `-shm`) — Permanent source of truth:** Holds every indexed torrent row, metadata fields, zstd-compressed top-N file lists, and (from schema `v2`) the trigger-maintained `metadata_stats` counter table. Upgrading an existing `v1` database to `v2` completes in `<1 ms` on startup, followed by a non-blocking, interruptible background WAL-snapshot backfill of `torrent_count`, keeping `GET /healthz` and `GET /v1/stats` `O(1)`. Back up `metadata.db` (either with `btindexer` stopped or using SQLite's online backup API).
 - **`derived/` and `<derived_dir>.lock` — Disposable derived state:** Fjall LSM keyspaces (`dht_hash_to_id`, `swarm_stats`, `triage_state`, `meta`).
   - On normal daemon startup, `TorrentStore::open` checks `derived`'s `last_indexed_id` against SQLite `max_id` and replays any missing tail rows automatically.
   - If `derived/` is lost, deleted, or corrupted, stop `btindexer serve` and run `btindexer rebuild-derived` (which scans `metadata.db` and rebuilds `derived/` cleanly under `<derived_dir>.lock`).
@@ -16,16 +16,19 @@ Inside `storage.data_dir` (default `./data`):
 
 ## Monitoring & Metric-to-Knob Tuning
 
-When `btindexer serve` is running, poll **`GET /v1/stats`** over HTTP or UDS rather than invoking `btindexer stats` in a shell loop. `GET /v1/stats` avoids spawning processes and includes live `dht`, `metainfo`, and `crawler` snapshots plus in-memory `store` counters (`dirty_stats_entries`, `triage_cache_len`, `in_flight_count`).
+When `btindexer serve` is running, poll **`GET /v1/stats`** over HTTP or UDS rather than invoking `btindexer stats` in a shell loop. `GET /v1/stats` and `GET /healthz` execute in `O(1)` without table scans, avoid spawning processes, and expose live `dht` (`routing_nodes_v4`/`routing_nodes_v6`), `metainfo` (`v4_*`/`v6_*`, `connect_errors`, `handshake_errors`, `missing_metadata`, `protocol_errors`), and `crawler` (`get_peers_fanout_queries`, `get_peers_fanout_peers_found`) diagnostics plus in-memory `store` counters (`dirty_stats_entries`, `triage_cache_len`, `in_flight_count`).
 
 ### Metric-to-Knob Tuning Guide
 
 | Symptom in `GET /v1/stats` | Config Knobs ([configuration.md](configuration.md)) |
 | --- | --- |
+| Low `dht.routing_nodes_v4` or `dht.routing_nodes_v6` | Check host IPv4/IPv6 UDP reachability, `dht.disable_ipv4` / `dht.disable_ipv6`, `dht.bootstrap_nodes`, and `dht.max_nodes_per_family`. |
 | High `dht.outbound_timeouts` or `dht.rate_limited_dropped` | Tune `dht.query_timeout_ms`, `dht.outbound_per_ip_limit`, `dht.inbound_global_limit`, `dht.inbound_per_ip_limit`. |
 | Rising `crawler.discovered_nodes_dropped` or `dht.passive_announces_dropped` | Increase `crawler.channel_capacity`, `dht.max_nodes_per_family`, or `crawler.find_node_concurrency`. |
 | Low `crawler.samples_received` | Adjust `crawler.sample_concurrency`, `dht.bep51_interval_clamp_secs`, `dht.bep51_zero_yield_backoff_secs`. |
-| High `metainfo.timeouts` or `metainfo.rate_limited` | Tune `metainfo.tcp_connect_timeout_ms`, `metainfo.utp_connect_timeout_ms`, `metainfo.fetch_timeout_ms`, `metainfo.hedged_peers_in_flight`, `metainfo.max_peers_per_torrent`, `metainfo.per_ip_limit`, `crawler.metadata_fetch_concurrency`. |
+| High `crawler.get_peers_empty` relative to `crawler.get_peers_fanout_queries` / `crawler.get_peers_fanout_peers_found` | Check `dht.routing_nodes_v4`/`v6` health and `crawler.get_peers_concurrency` (fan-out queries up to 3 closest peers per sparse torrent inside each `get_peers` permit). |
+| High `metainfo.timeouts`, `metainfo.connect_errors`, `metainfo.rate_limited`, or low `metainfo.v4_success`/`metainfo.v6_success` | Tune `metainfo.tcp_connect_timeout_ms` (default `3000`), `metainfo.utp_connect_timeout_ms` (default `1500`), `metainfo.fetch_timeout_ms`, `metainfo.hedged_peers_in_flight`, `metainfo.max_peers_per_torrent`, `metainfo.per_ip_limit` (default `rps: 1.0, burst: 2`, keeping uTP dials beneath the per-address cap of `4`), and `crawler.metadata_fetch_concurrency`. |
+| High `metainfo.handshake_errors`, `metainfo.missing_metadata`, or `metainfo.protocol_errors` | Distinguishes peer handshake/LTEP failures from peers lacking `ut_metadata` or malformed wire frames (typically remote peer churn rather than local socket limits; verify `metainfo.max_metadata_size_bytes` if `missing_metadata` spikes on huge torrents). |
 | Disk write pressure or slow tail flush | Tune `storage.sqlite.persist_batch_size`, `persist_batch_interval_secs`, `wal_checkpoint_interval_secs`, `storage.fjall.write_buffer_mb`, `stats_flush_interval_secs`, and `compaction_workers`. |
 
 ### HDD vs. SSD Notes

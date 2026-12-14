@@ -421,6 +421,30 @@ fn bin_live_serve_search_only_tcp_and_uds_handles_sigterm_cleanly() {
     assert!(search_resp.contains("Ubuntu 24.04 LTS"));
     assert!(!search_resp.contains("Ubuntu 24.10 beta"));
 
+    // Query /healthz and /v1/stats over UDS against v2 store.
+    let health_uds_resp = send_http_request_uds(
+        &uds_path,
+        "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .expect("UDS /healthz");
+    assert!(health_uds_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(health_uds_resp.contains(r#"{"status":"ok"}"#));
+
+    let stats_uds_resp = send_http_request_uds(
+        &uds_path,
+        "GET /v1/stats HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .expect("UDS /v1/stats");
+    assert!(stats_uds_resp.starts_with("HTTP/1.1 200 OK"));
+    let (_, stats_body) = stats_uds_resp
+        .split_once("\r\n\r\n")
+        .expect("HTTP headers/body separator");
+    let stats_json: serde_json::Value = serde_json::from_str(stats_body).expect("UDS stats json");
+    assert_eq!(stats_json["mode"], "search_only");
+    assert_eq!(stats_json["store"]["torrent_count"], 2);
+    assert_eq!(stats_json["store"]["max_id"], 2);
+    assert_eq!(stats_json["store"]["derived_locked"], false);
+
     // Query /v1/torrents/{hash} over UDS -> 501 Not Implemented JSON.
     let v1 = sample_v1();
     let lookup_req =

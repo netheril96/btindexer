@@ -24,18 +24,20 @@ All non-stream error responses (including unmatched routes `404`) return JSON:
 
 #### `GET /healthz`
 
-Checks read readiness against `metadata.db`.
+Performs a lock-free `O(1)` read-readiness check (`SELECT MAX(id) FROM torrents`) against `metadata.db` on an independent read-only SQLite WAL reader without scanning `COUNT(*)`.
 
 - `200 OK`: `{"status":"ok"}` (`HealthDto`)
 - `503 Service Unavailable`: `{"error":"service unavailable","code":"service_unavailable"}`
 
 #### `GET /v1/stats`
 
-Returns a `StatsDto` JSON snapshot:
+Returns a `StatsDto` JSON snapshot in `O(1)` (on SQLite schema `v2`, `torrent_count` is maintained atomically by `metadata_stats` triggers, with automatic non-blocking background WAL-snapshot backfill on `v1 -> v2` upgrade and `O(1)` `max_id` fallback until backfill finishes or on un-upgraded `v1` read-only databases):
 
 - `mode`: `"daemon"` or `"search_only"`
 - `store` (`StoreStatsDto`): `max_id`, `torrent_count`, `db_size_bytes`, `last_indexed_id` (`u64 | null`), `derived_locked` (`bool`), and daemon-only fields (`dirty_stats_entries`, `dropped_stats_updates`, `triage_cache_len`, `in_flight_count` — `null` in `search_only` mode).
-- `dht`, `metainfo`, `crawler`: present only when `mode == "daemon"` (omitted in `search_only` mode).
+- `dht` (`DhtStatsDto`, omitted when `mode == "search_only"`): `packets_sent`, `packets_received`, `malformed_dropped`, `rate_limited_dropped`, `passive_announces_emitted`, `passive_announces_dropped`, `outbound_timeouts`, `bep42_rekeys`, `routing_nodes_v4`, `routing_nodes_v6`.
+- `metainfo` (`MetainfoStatsDto`, omitted when `mode == "search_only"`): `tcp_attempts`, `utp_attempts`, `tcp_success`, `utp_success`, `v4_attempts`, `v4_success`, `v6_attempts`, `v6_success`, `rate_limited`, `timeouts`, `connect_errors`, `handshake_errors`, `missing_metadata`, `protocol_errors`, `peer_rejects`, `hash_mismatches`, `invalid_metainfo`.
+- `crawler` (`CrawlerStatsDto`, omitted when `mode == "search_only"`): `bootstrap_runs`, `bootstrap_errors`, `discovered_nodes_dropped`, `samples_received`, `passive_announces_received`, `triaged_new`, `triaged_known`, `triaged_skipped`, `triage_errors`, `get_peers_ok`, `get_peers_empty`, `get_peers_fanout_queries`, `get_peers_fanout_peers_found`, `metadata_fetched`, `metadata_failed`, `metadata_rate_limited`, `filter_rejected_private`, `filter_rejected_name_short`, `filter_rejected_size_small`, `invalid_record_errors`, `torrents_persisted`, `persist_errors`, `failed_batch_errors`, `banned_batch_errors`, `stats_flushed`, `stats_flush_errors`, `wal_checkpoint_errors`.
 
 #### `GET /v1/torrents/{hash}`
 
