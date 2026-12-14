@@ -4,7 +4,9 @@
 pub mod cli;
 pub mod error;
 pub mod importer;
+pub mod partitioned;
 pub mod pg_config;
+pub mod pg_copy;
 pub mod source;
 pub mod transform;
 
@@ -18,8 +20,18 @@ pub use importer::{
     BitmagnetSource, DryRunSink, ImportCursor, ImportReport, ImportRunError, ImportRunOptions,
     ImportSink, LiveImportSink, SourceBatch, report_exit_code, run_import, write_report,
 };
+pub use partitioned::{
+    AccumulatedBitmagnetBundle, CopyBuckets, DEFAULT_COPY_BUCKETS, MAX_COPY_BUCKETS,
+    MergedBucketChunk, PartitionBucketMerger, PartitionSpill, PartitionSpillWriter,
+};
 pub use pg_config::{
     PgConnConfig, PgConnTarget, PgSslMode, SecretString, redact_dsn, resolve_pg_config,
+};
+pub use pg_copy::{
+    BinaryTuple, MAX_COPY_FIELD_BYTES, PGCOPY_SIGNATURE, PgCopyBinaryDecoder, decode_bool,
+    decode_bytea, decode_file_tuple, decode_i32, decode_i64, decode_nullable_bool,
+    decode_nullable_bytea, decode_nullable_i32, decode_nullable_i64, decode_nullable_text,
+    decode_source_tuple, decode_text, decode_torrent_tuple,
 };
 pub use source::{
     CtidPageRange, MIN_CTID_PG_VERSION_NUM, PostgresBitmagnetSource, build_rustls_config,

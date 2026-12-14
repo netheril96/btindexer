@@ -40,6 +40,10 @@ pub enum ImportError {
     #[error("invalid PostgreSQL DSN: {0}")]
     InvalidDsn(String),
 
+    /// Supplied temporary spill/spool directory collided with storage paths or was invalid (maps to exit `2`).
+    #[error("invalid temporary directory: {0}")]
+    InvalidTempDir(String),
+
     /// Target `bt-store` operation failed (maps to exit `1`).
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -91,6 +95,10 @@ pub enum ImportError {
     /// PostgreSQL returned an unexpected or unparseable server metadata response (maps to exit `1`).
     #[error("invalid PostgreSQL server response: {0}")]
     InvalidServerResponse(String),
+
+    /// Temporary partitioned spill file failed magic, kind, or record framing validation (maps to exit `1`).
+    #[error("corrupt partitioned spill file: {0}")]
+    SpillCorrupt(String),
 }
 
 impl ImportError {
@@ -107,7 +115,8 @@ impl ImportError {
             | Self::InvalidPgPort(_)
             | Self::UnsupportedSslMode(_)
             | Self::UnsupportedClientCert(_)
-            | Self::InvalidDsn(_) => 2,
+            | Self::InvalidDsn(_)
+            | Self::InvalidTempDir(_) => 2,
             Self::Store(_)
             | Self::Io(_)
             | Self::TaskJoin(_)
@@ -117,7 +126,8 @@ impl ImportError {
             | Self::CtidRequiresPg14 { .. }
             | Self::MissingBitmagnetTable { .. }
             | Self::UnknownFilesStatus(_)
-            | Self::InvalidServerResponse(_) => 1,
+            | Self::InvalidServerResponse(_)
+            | Self::SpillCorrupt(_) => 1,
         }
     }
 
@@ -140,6 +150,7 @@ mod tests {
             ImportError::UnsupportedSslMode("allow".to_owned()),
             ImportError::UnsupportedClientCert("PGSSLCERT".to_owned()),
             ImportError::InvalidDsn("empty".to_owned()),
+            ImportError::InvalidTempDir("/data/derived".to_owned()),
             ImportError::InvalidResumeHash(HexParseError::InvalidLength {
                 expected: 40,
                 actual: 4,
@@ -165,6 +176,7 @@ mod tests {
             ImportError::MissingBitmagnetTable { table: "torrents" },
             ImportError::UnknownFilesStatus("bogus".to_owned()),
             ImportError::InvalidServerResponse("bad server_version_num".to_owned()),
+            ImportError::SpillCorrupt("bad magic".to_owned()),
         ];
         for err in runtime_errors {
             assert_eq!(err.exit_code_u8(), 1, "expected exit code 1 for {err}");
