@@ -8,6 +8,7 @@ use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ImportError;
+use crate::partitioned::CopyBuckets;
 
 /// Default PostgreSQL heap page chunk size (`512` pages ≈ 4 MiB).
 pub const DEFAULT_PAGE_CHUNK_SIZE: NonZeroU32 = NonZeroU32::new(512).unwrap();
@@ -36,6 +37,8 @@ pub enum StrategyArg {
     Ctid,
     /// Force deterministic `info_hash` keyset pagination.
     Keyset,
+    /// Sequential `COPY (FORMAT binary)` scan partitioned into hash-prefix spill buckets on disk.
+    CopyPartitioned,
 }
 
 /// Output format for the final import summary report.
@@ -85,9 +88,21 @@ pub struct Cli {
     #[arg(long, value_name = "PATH")]
     pub pg_ssl_root_cert: Option<PathBuf>,
 
-    /// PostgreSQL scan strategy (`auto`, `ctid`, or `keyset`).
+    /// PostgreSQL scan strategy (`auto`, `ctid`, `keyset`, or `copy-partitioned`).
     #[arg(long, value_enum, default_value_t = StrategyArg::Auto)]
     pub strategy: StrategyArg,
+
+    /// Number of hash-prefix spill buckets for `--strategy copy-partitioned` (power of two in `1..=256`, default `32`).
+    #[arg(long, value_name = "BUCKETS")]
+    pub copy_buckets: Option<u16>,
+
+    /// Parent directory for temporary spill/spool files (defaults to `<data_dir>/.btindexer-import-tmp`).
+    #[arg(long, value_name = "PATH")]
+    pub temp_dir: Option<PathBuf>,
+
+    /// Defer Fjall derived-index writes until finalization by spooling sequentially to disk (`bt-store` bulk mode).
+    #[arg(long)]
+    pub defer_derived: bool,
 
     /// Resume a `ctid` scan from this 0-based physical heap page (`< 4294967295`).
     #[arg(long, value_name = "PAGE")]
@@ -158,6 +173,13 @@ pub enum RequestedStrategy {
         /// Optional exclusive lower-bound v1 info-hash.
         resume_after: Option<InfoHashV1>,
     },
+    /// Sequential `COPY (FORMAT binary)` scan partitioned into `buckets` disk buckets.
+    CopyPartitioned {
+        /// Optional exclusive lower-bound v1 info-hash.
+        resume_after: Option<InfoHashV1>,
+        /// Power-of-two bucket count in `1..=256`.
+        buckets: CopyBuckets,
+    },
 }
 
 /// Concrete scan execution plan resolved once server capabilities are known.
@@ -180,6 +202,13 @@ pub enum ExecutionPlan {
         page_size: NonZeroUsize,
         /// Sub-batch slice size for `torrent_files` / `torrents_torrent_sources`.
         files_sub_batch_size: NonZeroUsize,
+    },
+    /// Sequential `COPY (FORMAT binary)` scan partitioned into `buckets` disk buckets.
+    CopyPartitioned {
+        /// Exclusive lower-bound v1 info-hash (`None` on initial scan).
+        resume_after: Option<InfoHashV1>,
+        /// Power-of-two bucket count in `1..=256`.
+        buckets: CopyBuckets,
     },
 }
 
@@ -245,6 +274,39 @@ impl Cli {
             ));
         }
 
+        if self.resume_from_page.is_some() && self.strategy == StrategyArg::CopyPartitioned {
+            return Err(ImportError::Usage(
+                "--resume-from-page cannot be combined with --strategy copy-partitioned".to_owned(),
+            ));
+        }
+
+        if self.copy_buckets.is_some() && self.strategy != StrategyArg::CopyPartitioned {
+            return Err(ImportError::Usage(
+                "--copy-buckets can only be used with --strategy copy-partitioned".to_owned(),
+            ));
+        }
+
+        if self.temp_dir.is_some()
+            && self.strategy != StrategyArg::CopyPartitioned
+            && !self.defer_derived
+        {
+            return Err(ImportError::Usage(
+                "--temp-dir can only be used with --strategy copy-partitioned or --defer-derived"
+                    .to_owned(),
+            ));
+        }
+
+        if self.defer_derived && self.dry_run {
+            return Err(ImportError::Usage(
+                "--defer-derived cannot be combined with --dry-run".to_owned(),
+            ));
+        }
+
+        let copy_buckets = match self.copy_buckets {
+            Some(raw) => CopyBuckets::new(raw)?,
+            None => CopyBuckets::default(),
+        };
+
         if self.resume_from_hash.is_some() && self.strategy == StrategyArg::Ctid {
             return Err(ImportError::Usage(
                 "--resume-from-hash cannot be combined with --strategy ctid".to_owned(),
@@ -296,6 +358,10 @@ impl Cli {
             StrategyArg::Keyset => RequestedStrategy::Keyset {
                 resume_after: resume_hash,
             },
+            StrategyArg::CopyPartitioned => RequestedStrategy::CopyPartitioned {
+                resume_after: resume_hash,
+                buckets: copy_buckets,
+            },
         };
 
         Ok(ValidatedCli {
@@ -327,6 +393,9 @@ mod tests {
         assert_eq!(cli.pg_ssl_mode, None);
         assert_eq!(cli.pg_ssl_root_cert, None);
         assert_eq!(cli.strategy, StrategyArg::Auto);
+        assert_eq!(cli.copy_buckets, None);
+        assert_eq!(cli.temp_dir, None);
+        assert!(!cli.defer_derived);
         assert_eq!(cli.resume_from_page, None);
         assert_eq!(cli.resume_from_hash, None);
         assert_eq!(cli.page_chunk_size.get(), 512);
@@ -524,5 +593,83 @@ mod tests {
                 resume_after: Some(_)
             }
         ));
+    }
+
+    #[test]
+    fn copy_partitioned_and_defer_derived_validation_matrix() {
+        let valid_hash = "0123456789abcdef0123456789abcdef01234567";
+
+        // Invalid combinations all exit 2 (Usage).
+        let invalid_cases: &[&[&str]] = &[
+            &["--strategy", "copy-partitioned", "--copy-buckets", "0"],
+            &["--strategy", "copy-partitioned", "--copy-buckets", "3"],
+            &["--strategy", "copy-partitioned", "--copy-buckets", "17"],
+            &["--strategy", "copy-partitioned", "--copy-buckets", "512"],
+            &["--copy-buckets", "32"],
+            &["--strategy", "keyset", "--copy-buckets", "32"],
+            &["--strategy", "ctid", "--copy-buckets", "32"],
+            &["--strategy", "copy-partitioned", "--resume-from-page", "10"],
+            &["--temp-dir", "/tmp"],
+            &["--strategy", "keyset", "--temp-dir", "/tmp"],
+            &["--defer-derived", "--dry-run"],
+        ];
+        for args in invalid_cases {
+            let err = parse(args).unwrap().validate().unwrap_err();
+            assert_eq!(err.exit_code_u8(), 2, "expected exit 2 for {args:?}");
+            assert!(matches!(err, ImportError::Usage(_)));
+        }
+
+        // Valid copy-partitioned with default buckets and resume-from-hash.
+        let cp_default = parse(&[
+            "--strategy",
+            "copy-partitioned",
+            "--resume-from-hash",
+            valid_hash,
+        ])
+        .unwrap()
+        .validate()
+        .expect("copy-partitioned defaults validate");
+        assert_eq!(
+            cp_default.requested_strategy(),
+            RequestedStrategy::CopyPartitioned {
+                resume_after: Some(valid_hash.parse().unwrap()),
+                buckets: CopyBuckets::new(32).unwrap(),
+            }
+        );
+
+        // Valid copy-partitioned with custom buckets + temp-dir + defer-derived.
+        let cp_custom = parse(&[
+            "--strategy",
+            "copy-partitioned",
+            "--copy-buckets",
+            "64",
+            "--temp-dir",
+            "/var/tmp/import",
+            "--defer-derived",
+        ])
+        .unwrap()
+        .validate()
+        .expect("copy-partitioned custom validates");
+        assert_eq!(
+            cp_custom.requested_strategy(),
+            RequestedStrategy::CopyPartitioned {
+                resume_after: None,
+                buckets: CopyBuckets::new(64).unwrap(),
+            }
+        );
+        assert!(cp_custom.cli().defer_derived);
+
+        // Valid --temp-dir paired with --defer-derived on keyset strategy.
+        let keyset_defer = parse(&[
+            "--strategy",
+            "keyset",
+            "--defer-derived",
+            "--temp-dir",
+            "/var/tmp/import",
+        ])
+        .unwrap()
+        .validate()
+        .expect("keyset + defer-derived + temp-dir validates");
+        assert!(keyset_defer.cli().defer_derived);
     }
 }

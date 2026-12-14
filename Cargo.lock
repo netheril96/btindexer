@@ -369,6 +369,7 @@ dependencies = [
  "bt-protocol",
  "bt-store",
  "clap",
+ "futures-util",
  "rustls",
  "rustls-native-certs",
  "rustls-pemfile",

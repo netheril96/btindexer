@@ -12,15 +12,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bt_protocol::infohash::InfoHashV1;
-use bt_store::{NewTorrentRecord, PersistBatchOutcome, StoreError, TorrentStore};
+use bt_store::{
+    DeferredBulkStore, NewTorrentRecord, PersistBatchOutcome, StoreError, TorrentStore,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::cli::ReportFormat;
 use crate::error::ImportError;
+use crate::partitioned::AccumulatedBitmagnetBundle;
 use crate::transform::{
-    RawBitmagnetBundle, SkipReason, TransformOptions, TransformOutcome, transform_bundle,
+    RawBitmagnetBundle, SkipReason, TransformOptions, TransformOutcome, transform_accumulated,
+    transform_bundle,
 };
 
 const PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(10);
@@ -73,14 +77,49 @@ impl fmt::Display for ImportCursor {
     }
 }
 
-/// A bounded batch of hydrated source rows yielded by a [`BitmagnetSource`].
+/// Homogeneous payload carried by a [`SourceBatch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceBatchItems {
+    /// Hydrated raw bundles from `ctid` or `keyset` scans.
+    Raw(Vec<RawBitmagnetBundle>),
+    /// Pre-accumulated bundles from `copy-partitioned` bucket merges.
+    Accumulated(Vec<AccumulatedBitmagnetBundle>),
+}
+
+/// A bounded batch of hydrated or pre-accumulated source rows yielded by a [`BitmagnetSource`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceBatch {
-    /// Hydrated bitmagnet torrent bundles in this batch (may be empty for `VACUUM`ed page ranges).
-    pub items: Vec<RawBitmagnetBundle>,
+    /// Bitmagnet torrent bundles in this batch (may be empty for `VACUUM`ed page ranges).
+    pub items: SourceBatchItems,
     /// Present ONLY when this batch ends at a clean cursor boundary; intermediate sub-batches
     /// leave this as `None` so resuming never skips uncommitted slices.
     pub committed_boundary: Option<ImportCursor>,
+}
+
+impl SourceBatch {
+    /// Constructs a [`SourceBatch`] from hydrated [`RawBitmagnetBundle`] rows.
+    #[must_use]
+    pub const fn raw(
+        items: Vec<RawBitmagnetBundle>,
+        committed_boundary: Option<ImportCursor>,
+    ) -> Self {
+        Self {
+            items: SourceBatchItems::Raw(items),
+            committed_boundary,
+        }
+    }
+
+    /// Constructs a [`SourceBatch`] from pre-accumulated [`AccumulatedBitmagnetBundle`] rows.
+    #[must_use]
+    pub const fn accumulated(
+        items: Vec<AccumulatedBitmagnetBundle>,
+        committed_boundary: Option<ImportCursor>,
+    ) -> Self {
+        Self {
+            items: SourceBatchItems::Accumulated(items),
+            committed_boundary,
+        }
+    }
 }
 
 /// Narrow async stream abstraction over a bitmagnet source (PostgreSQL or in-memory fake).
@@ -167,6 +206,104 @@ fn finalize_store(store: &TorrentStore) -> Result<(), ImportError> {
     match first_err {
         Some(err) => Err(ImportError::Store(err)),
         None => Ok(()),
+    }
+}
+
+#[derive(Debug)]
+enum DeferredSinkState {
+    Active(Box<DeferredBulkStore>),
+    Finalized,
+    Poisoned,
+}
+
+/// Single-owner deferred persistence sink backed by [`DeferredBulkStore`] via by-value
+/// `tokio::task::spawn_blocking` handoff (zero `Arc`, zero `Mutex`).
+#[derive(Debug)]
+pub struct DeferredImportSink {
+    state: DeferredSinkState,
+}
+
+impl DeferredImportSink {
+    /// Wraps an opened [`DeferredBulkStore`] for deferred Fjall bulk ingestion.
+    #[must_use]
+    pub fn new(store: DeferredBulkStore) -> Self {
+        Self {
+            state: DeferredSinkState::Active(Box::new(store)),
+        }
+    }
+}
+
+impl ImportSink for DeferredImportSink {
+    fn persist_batch(
+        &mut self,
+        records: Vec<NewTorrentRecord>,
+    ) -> Pin<Box<dyn Future<Output = Result<PersistBatchOutcome, ImportError>> + Send + '_>> {
+        Box::pin(async move {
+            let prev = std::mem::replace(&mut self.state, DeferredSinkState::Poisoned);
+            match prev {
+                DeferredSinkState::Finalized => {
+                    self.state = DeferredSinkState::Finalized;
+                    Err(ImportError::Usage(
+                        "DeferredImportSink::persist_batch called after finalize".to_owned(),
+                    ))
+                }
+                DeferredSinkState::Poisoned => Err(ImportError::Usage(
+                    "DeferredImportSink is poisoned after blocking task failure".to_owned(),
+                )),
+                DeferredSinkState::Active(mut store) => {
+                    if records.is_empty() {
+                        self.state = DeferredSinkState::Active(store);
+                        return Ok(PersistBatchOutcome {
+                            inserted: Vec::new(),
+                            skipped_duplicates: 0,
+                        });
+                    }
+                    let join_res = tokio::task::spawn_blocking(move || {
+                        let res = store.persist_batch(&records);
+                        (store, res)
+                    })
+                    .await;
+                    match join_res {
+                        Ok((store, res)) => {
+                            self.state = DeferredSinkState::Active(store);
+                            res.map_err(ImportError::from)
+                        }
+                        Err(join_err) => {
+                            self.state = DeferredSinkState::Poisoned;
+                            Err(ImportError::TaskJoin(join_err))
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn finalize(&mut self) -> Pin<Box<dyn Future<Output = Result<(), ImportError>> + Send + '_>> {
+        Box::pin(async move {
+            let prev = std::mem::replace(&mut self.state, DeferredSinkState::Poisoned);
+            match prev {
+                DeferredSinkState::Finalized => {
+                    self.state = DeferredSinkState::Finalized;
+                    Ok(())
+                }
+                DeferredSinkState::Poisoned => Err(ImportError::Usage(
+                    "DeferredImportSink::finalize called in poisoned state".to_owned(),
+                )),
+                DeferredSinkState::Active(store) => {
+                    let report = tokio::task::spawn_blocking(move || store.finalize()).await??;
+                    self.state = DeferredSinkState::Finalized;
+                    tracing::info!(
+                        pre_gap_replayed_rows = report.pre_gap_replayed_rows,
+                        spool_replayed_rows = report.spool_replayed_rows,
+                        tail_replayed_rows = report.tail_replayed_rows,
+                        sqlite_max_id = report.sqlite_max_id,
+                        derived_last_indexed_id = report.derived_last_indexed_id,
+                        "finalized DeferredBulkStore"
+                    );
+                    Ok(())
+                }
+            }
+        })
     }
 }
 
@@ -328,8 +465,36 @@ struct BatchProcessOutcome {
     interrupted_mid_batch: bool,
 }
 
+enum SourceBatchIter {
+    Raw(std::vec::IntoIter<RawBitmagnetBundle>),
+    Accumulated(std::vec::IntoIter<AccumulatedBitmagnetBundle>),
+}
+
+impl SourceBatchIter {
+    fn from_items(items: SourceBatchItems) -> Self {
+        match items {
+            SourceBatchItems::Raw(v) => Self::Raw(v.into_iter()),
+            SourceBatchItems::Accumulated(v) => Self::Accumulated(v.into_iter()),
+        }
+    }
+
+    fn next_outcome(&mut self, opts: &TransformOptions) -> Option<TransformOutcome> {
+        match self {
+            Self::Raw(iter) => iter.next().map(|bundle| transform_bundle(&bundle, opts)),
+            Self::Accumulated(iter) => iter.next().map(|bundle| {
+                transform_accumulated(
+                    &bundle.torrent,
+                    bundle.collected_files,
+                    bundle.source_acc,
+                    opts,
+                )
+            }),
+        }
+    }
+}
+
 async fn process_batch_items(
-    items: Vec<RawBitmagnetBundle>,
+    items: SourceBatchItems,
     opts: &ImportRunOptions,
     pending_records: &mut Vec<NewTorrentRecord>,
     sink: &mut dyn ImportSink,
@@ -337,7 +502,8 @@ async fn process_batch_items(
     shutdown_rx: &watch::Receiver<bool>,
 ) -> Result<BatchProcessOutcome, ImportError> {
     let batch_size = opts.batch_size.get();
-    for bundle in items {
+    let mut iter = SourceBatchIter::from_items(items);
+    while let Some(outcome) = iter.next_outcome(&opts.transform) {
         if *shutdown_rx.borrow() {
             report.interrupted = true;
             return Ok(BatchProcessOutcome {
@@ -353,7 +519,7 @@ async fn process_batch_items(
         }
 
         report.scanned_rows = report.scanned_rows.saturating_add(1);
-        match transform_bundle(&bundle, &opts.transform) {
+        match outcome {
             TransformOutcome::Accept(record) => {
                 report.accepted_rows = report.accepted_rows.saturating_add(1);
                 pending_records.push(record);
@@ -801,14 +967,14 @@ mod tests {
         let store = Arc::new(store);
 
         let batches = vec![
-            Ok(Some(SourceBatch {
-                items: vec![
+            Ok(Some(SourceBatch::raw(
+                vec![
                     single_bundle(0x11, "Alpha.iso"),
                     no_info_bundle(0x22),
                     multi_bundle(0x33, "Beta.pack"),
                 ],
-                committed_boundary: Some(ImportCursor::CtidPage(512)),
-            })),
+                Some(ImportCursor::CtidPage(512)),
+            ))),
             Ok(None),
         ];
 
@@ -858,14 +1024,14 @@ mod tests {
 
         // Second run on identical source batches must be 100% idempotent (0 new inserts).
         let batches2 = vec![
-            Ok(Some(SourceBatch {
-                items: vec![
+            Ok(Some(SourceBatch::raw(
+                vec![
                     single_bundle(0x11, "Alpha.iso"),
                     no_info_bundle(0x22),
                     multi_bundle(0x33, "Beta.pack"),
                 ],
-                committed_boundary: Some(ImportCursor::CtidPage(512)),
-            })),
+                Some(ImportCursor::CtidPage(512)),
+            ))),
             Ok(None),
         ];
         let mut source2 = FakeBitmagnetSource::from_batches(batches2);
@@ -891,10 +1057,10 @@ mod tests {
         // DryRunSink creates zero files in a clean directory.
         let dry_dir = TempDir::new().expect("dry tempdir");
         let mut source = FakeBitmagnetSource::from_batches(vec![
-            Ok(Some(SourceBatch {
-                items: vec![single_bundle(0x44, "DryRun.bin")],
-                committed_boundary: Some(ImportCursor::CtidPage(1)),
-            })),
+            Ok(Some(SourceBatch::raw(
+                vec![single_bundle(0x44, "DryRun.bin")],
+                Some(ImportCursor::CtidPage(1)),
+            ))),
             Ok(None),
         ]);
         let mut sink = DryRunSink;
@@ -918,18 +1084,18 @@ mod tests {
     #[tokio::test]
     async fn empty_source_batch_mid_stream_does_not_abort_early() {
         let mut source = FakeBitmagnetSource::from_batches(vec![
-            Ok(Some(SourceBatch {
-                items: vec![single_bundle(0x10, "First")],
-                committed_boundary: None,
-            })),
-            Ok(Some(SourceBatch {
-                items: Vec::new(), // VACUUMed page range finishing a boundary
-                committed_boundary: Some(ImportCursor::CtidPage(1024)),
-            })),
-            Ok(Some(SourceBatch {
-                items: vec![single_bundle(0x20, "AfterEmpty")],
-                committed_boundary: Some(ImportCursor::CtidPage(1536)),
-            })),
+            Ok(Some(SourceBatch::raw(
+                vec![single_bundle(0x10, "First")],
+                None,
+            ))),
+            Ok(Some(SourceBatch::raw(
+                Vec::new(), // VACUUMed page range finishing a boundary
+                Some(ImportCursor::CtidPage(1024)),
+            ))),
+            Ok(Some(SourceBatch::raw(
+                vec![single_bundle(0x20, "AfterEmpty")],
+                Some(ImportCursor::CtidPage(1536)),
+            ))),
             Ok(None),
         ]);
         let mut sink = RecordingSink::new();
@@ -949,18 +1115,18 @@ mod tests {
         // Limit 3 lands mid-way through batch 2 (which has 3 items and cursor 1024).
         let make_batches = || {
             vec![
-                Ok(Some(SourceBatch {
-                    items: vec![single_bundle(0x01, "One"), single_bundle(0x02, "Two")],
-                    committed_boundary: Some(ImportCursor::CtidPage(512)),
-                })),
-                Ok(Some(SourceBatch {
-                    items: vec![
+                Ok(Some(SourceBatch::raw(
+                    vec![single_bundle(0x01, "One"), single_bundle(0x02, "Two")],
+                    Some(ImportCursor::CtidPage(512)),
+                ))),
+                Ok(Some(SourceBatch::raw(
+                    vec![
                         single_bundle(0x03, "Three"),
                         single_bundle(0x04, "Four"),
                         single_bundle(0x05, "Five"),
                     ],
-                    committed_boundary: Some(ImportCursor::CtidPage(1024)),
-                })),
+                    Some(ImportCursor::CtidPage(1024)),
+                ))),
                 Ok(None),
             ]
         };
@@ -1003,14 +1169,14 @@ mod tests {
     #[tokio::test]
     async fn source_error_mid_run_flushes_pending_and_calls_finalize_without_masking_error() {
         let mut source = FakeBitmagnetSource::from_batches(vec![
-            Ok(Some(SourceBatch {
-                items: vec![single_bundle(0x01, "Committed")],
-                committed_boundary: Some(ImportCursor::CtidPage(512)),
-            })),
-            Ok(Some(SourceBatch {
-                items: vec![single_bundle(0x02, "PendingSlice")],
-                committed_boundary: None,
-            })),
+            Ok(Some(SourceBatch::raw(
+                vec![single_bundle(0x01, "Committed")],
+                Some(ImportCursor::CtidPage(512)),
+            ))),
+            Ok(Some(SourceBatch::raw(
+                vec![single_bundle(0x02, "PendingSlice")],
+                None,
+            ))),
             Err(ImportError::Io(io::Error::other("pg connection reset"))),
         ]);
         let mut sink = RecordingSink::new();
@@ -1033,14 +1199,14 @@ mod tests {
     #[tokio::test]
     async fn sink_persist_error_does_not_advance_cursor_and_is_not_masked_by_finalize_error() {
         let mut source = FakeBitmagnetSource::from_batches(vec![
-            Ok(Some(SourceBatch {
-                items: vec![single_bundle(0x01, "Batch1")],
-                committed_boundary: Some(ImportCursor::CtidPage(512)),
-            })),
-            Ok(Some(SourceBatch {
-                items: vec![single_bundle(0x02, "Batch2")],
-                committed_boundary: Some(ImportCursor::CtidPage(1024)),
-            })),
+            Ok(Some(SourceBatch::raw(
+                vec![single_bundle(0x01, "Batch1")],
+                Some(ImportCursor::CtidPage(512)),
+            ))),
+            Ok(Some(SourceBatch::raw(
+                vec![single_bundle(0x02, "Batch2")],
+                Some(ImportCursor::CtidPage(1024)),
+            ))),
         ]);
         let mut sink = RecordingSink::new();
         sink.fail_on_persist_call = Some(2);
@@ -1066,14 +1232,14 @@ mod tests {
         let (pending_tx, pending_rx) = tokio::sync::oneshot::channel();
         let mut source = FakeBitmagnetSource {
             steps: VecDeque::from([
-                FakeStep::Batch(Ok(Some(SourceBatch {
-                    items: vec![single_bundle(0x01, "Committed")],
-                    committed_boundary: Some(ImportCursor::CtidPage(512)),
-                }))),
-                FakeStep::Batch(Ok(Some(SourceBatch {
-                    items: vec![single_bundle(0x02, "PartialSlice")],
-                    committed_boundary: None,
-                }))),
+                FakeStep::Batch(Ok(Some(SourceBatch::raw(
+                    vec![single_bundle(0x01, "Committed")],
+                    Some(ImportCursor::CtidPage(512)),
+                )))),
+                FakeStep::Batch(Ok(Some(SourceBatch::raw(
+                    vec![single_bundle(0x02, "PartialSlice")],
+                    None,
+                )))),
                 FakeStep::PendingForever,
             ]),
             on_pending: Some(pending_tx),
@@ -1205,5 +1371,181 @@ mod tests {
             report_exit_code(&report_interrupted, other_err),
             ExitCode::from(1)
         );
+    }
+
+    fn accumulated_from_raw(
+        bundle: RawBitmagnetBundle,
+        opts: &TransformOptions,
+    ) -> AccumulatedBitmagnetBundle {
+        let collected_files = if matches!(
+            bundle.torrent.files_status,
+            BitmagnetFilesStatus::Multi | BitmagnetFilesStatus::OverThreshold
+        ) {
+            let mut acc = crate::transform::MultiFileAccumulator::new(opts);
+            for f in &bundle.files {
+                acc.push(&f.path, f.size);
+            }
+            Some(acc.finish())
+        } else {
+            None
+        };
+        let mut source_acc =
+            crate::transform::SourceAccumulator::new(bundle.torrent.created_at_unix);
+        for s in &bundle.sources {
+            source_acc.push(s);
+        }
+        AccumulatedBitmagnetBundle {
+            torrent: bundle.torrent,
+            collected_files,
+            source_acc,
+        }
+    }
+
+    #[tokio::test]
+    async fn accumulated_batches_with_deferred_sink_limit_sigint_and_resume_preserve_swarm_stats() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = storage_cfg_in(&dir);
+        let spool_parent = dir.path().join(".btindexer-import-tmp");
+        let opts = TransformOptions::default();
+
+        // Run 1: Accumulated batches + DeferredImportSink + mid-batch SIGINT after batch 1 commits.
+        let (pending_tx, pending_rx) = tokio::sync::oneshot::channel();
+        let b1 = single_bundle(0x10, "FirstAccum");
+        let b2 = multi_bundle(0x20, "SecondAccum");
+        let b3 = single_bundle(0x30, "ThirdAccum");
+        let mut source1 = FakeBitmagnetSource {
+            steps: VecDeque::from([
+                FakeStep::Batch(Ok(Some(SourceBatch::accumulated(
+                    vec![accumulated_from_raw(b1, &opts)],
+                    Some(ImportCursor::InfoHash(InfoHashV1::new([0x10; 20]))),
+                )))),
+                FakeStep::Batch(Ok(Some(SourceBatch::accumulated(
+                    vec![accumulated_from_raw(b2.clone(), &opts)],
+                    None,
+                )))),
+                FakeStep::PendingForever,
+            ]),
+            on_pending: Some(pending_tx),
+        };
+        let (bulk1, _) = DeferredBulkStore::open(&cfg, &spool_parent, None).expect("open bulk 1");
+        let mut sink1 = DeferredImportSink::new(bulk1);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let trigger = tokio::spawn(async move {
+            let _ = pending_rx.await;
+            let _ = shutdown_tx.send(true);
+        });
+
+        let rep1 = run_import(
+            &mut source1,
+            &mut sink1,
+            run_opts(10, None, false),
+            &mut rx_from(&mut shutdown_rx),
+        )
+        .await
+        .expect("interrupted run 1 succeeds");
+        let _ = trigger.await;
+        assert!(rep1.interrupted);
+        assert_eq!(rep1.inserted_rows, 2);
+        let cursor = rep1.resume_cursor.expect("committed boundary from batch 1");
+        assert_eq!(cursor, ImportCursor::InfoHash(InfoHashV1::new([0x10; 20])));
+
+        // Run 2: Resume strictly after cursor (overlapping b2 + new b3) with --limit 2!
+        let ImportCursor::InfoHash(bound) = cursor else {
+            panic!("expected InfoHash cursor");
+        };
+        let mut source2 = FakeBitmagnetSource::from_batches(vec![
+            Ok(Some(SourceBatch::accumulated(
+                vec![
+                    accumulated_from_raw(b2, &opts),
+                    accumulated_from_raw(b3, &opts),
+                ],
+                Some(ImportCursor::InfoHash(InfoHashV1::new([0x30; 20]))),
+            ))),
+            Ok(None),
+        ]);
+        let (bulk2, open_rep2) =
+            DeferredBulkStore::open(&cfg, &spool_parent, Some(bound)).expect("open bulk 2");
+        assert_eq!(open_rep2.initial_sqlite_max_id, 2);
+        assert_eq!(open_rep2.loaded_known_hashes, 1); // b2 (0x20) loaded; b1 (0x10 <= bound) skipped!
+        let mut sink2 = DeferredImportSink::new(bulk2);
+        let (_tx2, mut rx2) = watch::channel(false);
+        let rep2 = run_import(
+            &mut source2,
+            &mut sink2,
+            run_opts(10, Some(2), false),
+            &mut rx2,
+        )
+        .await
+        .expect("resumed run 2 succeeds");
+        assert!(!rep2.interrupted);
+        assert_eq!(rep2.scanned_rows, 2);
+        assert_eq!(rep2.inserted_rows, 1);
+        assert_eq!(rep2.deduped_rows, 1);
+
+        let (store, open_store_rep) = TorrentStore::open(&cfg).expect("open final store");
+        assert_eq!(open_store_rep.replayed_rows, 0);
+        assert_eq!(store.stats().unwrap().metadata.torrent_count, 3);
+        let first = store
+            .lookup_by_v1(InfoHashV1::new([0x10; 20]), 1_700_000_000)
+            .unwrap()
+            .expect("first present");
+        assert_eq!(first.stats.unwrap().discovery_peers, 10);
+    }
+
+    fn rx_from(rx: &mut watch::Receiver<bool>) -> watch::Receiver<bool> {
+        rx.clone()
+    }
+
+    #[tokio::test]
+    async fn deferred_import_sink_double_finalize_post_finalize_and_error_recovery() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = storage_cfg_in(&dir);
+        let spool_parent = dir.path().join(".btindexer-import-tmp");
+        let bound = InfoHashV1::new([0x50; 20]);
+
+        // 1. Double finalize() is idempotent; persist_batch() after finalize() fails with Usage.
+        let (bulk, _) = DeferredBulkStore::open(&cfg, &spool_parent, Some(bound)).unwrap();
+        let mut sink = DeferredImportSink::new(bulk);
+        sink.finalize().await.expect("first finalize");
+        sink.finalize()
+            .await
+            .expect("second finalize is idempotent");
+        let after_err = sink.persist_batch(Vec::new()).await.unwrap_err();
+        assert!(matches!(after_err, ImportError::Usage(_)));
+        assert_eq!(after_err.exit_code_u8(), 2);
+
+        // 2. best_effort_finalize_on_error runs when persist_batch returns InvalidRecord (bound violation).
+        let (bulk2, _) = DeferredBulkStore::open(&cfg, &spool_parent, Some(bound)).unwrap();
+        let mut sink2 = DeferredImportSink::new(bulk2);
+        let valid_above = single_bundle(0x60, "ValidAbove");
+        let bad_below = single_bundle(0x10, "BadBelow");
+        let mut source = FakeBitmagnetSource::from_batches(vec![
+            Ok(Some(SourceBatch::raw(
+                vec![valid_above],
+                Some(ImportCursor::InfoHash(InfoHashV1::new([0x60; 20]))),
+            ))),
+            Ok(Some(SourceBatch::raw(
+                vec![bad_below],
+                Some(ImportCursor::InfoHash(InfoHashV1::new([0x10; 20]))),
+            ))),
+            Ok(None),
+        ]);
+        let (_tx, mut rx) = watch::channel(false);
+        let run_err = run_import(&mut source, &mut sink2, run_opts(10, None, false), &mut rx)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            run_err.error,
+            ImportError::Store(StoreError::InvalidRecord(_))
+        ));
+        assert_eq!(run_err.partial_report.inserted_rows, 1);
+
+        // Because best_effort_finalize_on_error finalized sink2, derived/ is caught up & lock is released!
+        let (store, open_rep) = TorrentStore::open(&cfg).expect("open after best-effort finalize");
+        assert_eq!(open_rep.sqlite_max_id, 1);
+        assert_eq!(open_rep.derived_last_indexed_id, 1);
+        assert_eq!(open_rep.replayed_rows, 0);
+        drop(store);
     }
 }

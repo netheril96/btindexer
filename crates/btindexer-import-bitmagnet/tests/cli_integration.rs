@@ -46,6 +46,11 @@ fn bin_contradictory_flags_exit_2() {
             "--dsn",
             "postgres://alice:secret_xyz@127.0.0.1:badport/bitmagnet",
         ],
+        &["--strategy", "copy-partitioned", "--copy-buckets", "3"],
+        &["--copy-buckets", "32"],
+        &["--strategy", "copy-partitioned", "--resume-from-page", "1"],
+        &["--defer-derived", "--dry-run"],
+        &["--temp-dir", "/tmp"],
     ];
 
     for args in cases {
@@ -144,10 +149,75 @@ fn bin_help_and_version_exit_0() {
     assert!(help_text.contains("--strategy"));
     assert!(help_text.contains("--resume-from-page"));
     assert!(help_text.contains("--resume-from-hash"));
+    assert!(help_text.contains("--copy-buckets"));
+    assert!(help_text.contains("--temp-dir"));
+    assert!(help_text.contains("--defer-derived"));
+    assert!(help_text.contains("copy-partitioned"));
 
     let ver = Command::new(BIN)
         .arg("--version")
         .output()
         .expect("version");
     assert_eq!(ver.status.code(), Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn bin_temp_dir_collision_exits_2_before_connecting_to_postgres() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_dir_with_spaces("btindexer import tempdir fail ");
+    let data_dir = dir.path().join("store data");
+    let derived_dir = data_dir.join("derived");
+    fs::create_dir_all(derived_dir.join("nested")).expect("mkdir derived");
+    let cfg_path = write_config(dir.path(), &data_dir);
+
+    let sym_to_derived = dir.path().join("link_to_derived");
+    symlink(&derived_dir, &sym_to_derived).expect("symlink");
+
+    // Bind and drop an ephemeral port so any accidental PG connect attempt would fail with exit 1!
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().expect("local addr").port();
+    drop(listener);
+    let port_str = port.to_string();
+
+    let bad_temp_dirs = [
+        derived_dir.clone(),
+        derived_dir.join("nested"),
+        data_dir.join("metadata.db"),
+        sym_to_derived,
+    ];
+
+    for bad_dir in &bad_temp_dirs {
+        for mode_args in [
+            vec!["--strategy", "copy-partitioned"],
+            vec!["--defer-derived"],
+        ] {
+            let mut cmd = Command::new(BIN);
+            cmd.arg("--config")
+                .arg(&cfg_path)
+                .args(&mode_args)
+                .arg("--temp-dir")
+                .arg(bad_dir)
+                .args([
+                    "--pg-host",
+                    "127.0.0.1",
+                    "--pg-port",
+                    &port_str,
+                    "--pg-ssl-mode",
+                    "disable",
+                ]);
+            let out = cmd.output().expect("run bin");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "expected exit 2 before PG connect for {bad_dir:?} with {mode_args:?}, stderr: {stderr}",
+            );
+            assert!(
+                !data_dir.join("metadata.db").exists(),
+                "metadata.db must not be created on --temp-dir validation failure"
+            );
+        }
+    }
 }

@@ -17,8 +17,9 @@ pub use cli::{
 };
 pub use error::ImportError;
 pub use importer::{
-    BitmagnetSource, DryRunSink, ImportCursor, ImportReport, ImportRunError, ImportRunOptions,
-    ImportSink, LiveImportSink, SourceBatch, report_exit_code, run_import, write_report,
+    BitmagnetSource, DeferredImportSink, DryRunSink, ImportCursor, ImportReport, ImportRunError,
+    ImportRunOptions, ImportSink, LiveImportSink, SourceBatch, SourceBatchItems, report_exit_code,
+    run_import, write_report,
 };
 pub use partitioned::{
     AccumulatedBitmagnetBundle, CopyBuckets, DEFAULT_COPY_BUCKETS, MAX_COPY_BUCKETS,
@@ -34,8 +35,10 @@ pub use pg_copy::{
     decode_source_tuple, decode_text, decode_torrent_tuple,
 };
 pub use source::{
-    CtidPageRange, MIN_CTID_PG_VERSION_NUM, PostgresBitmagnetSource, build_rustls_config,
+    CopyPartitionedSource, CtidPageRange, MIN_CTID_PG_VERSION_NUM, PostgresBitmagnetSource,
+    VerifiedPgClient, build_copy_session_settings, build_rustls_config, connect_verified_client,
     plan_ctid_ranges, resolve_execution_plan, rewrite_dsn_sslmode_for_tokio_postgres,
+    sql_copy_files, sql_copy_sources, sql_copy_torrents,
 };
 pub use transform::{
     BitmagnetFilesStatus, CollectedFiles, MIN_VALID_PUBLISHED_AT, MultiFileAccumulator,

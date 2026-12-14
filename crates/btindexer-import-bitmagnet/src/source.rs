@@ -5,12 +5,13 @@ use std::fs::File;
 use std::future::Future;
 use std::io::BufReader;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::str::FromStr as _;
 use std::sync::Arc;
 
 use bt_protocol::infohash::InfoHashV1;
+use futures_util::TryStreamExt as _;
 use tokio::task::JoinHandle;
 use tokio_postgres::{Client, NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -18,13 +19,17 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use crate::cli::{ExecutionPlan, RequestedStrategy, ValidatedCli};
 use crate::error::ImportError;
 use crate::importer::{BitmagnetSource, ImportCursor, SourceBatch};
+use crate::partitioned::{CopyBuckets, PartitionBucketMerger, PartitionSpillWriter};
 use crate::pg_config::{
     PgConnConfig, PgConnTarget, PgSslMode, is_uri_dsn_pub, percent_decode_uri_value, redact_dsn,
     scan_kv_tokens,
 };
+use crate::pg_copy::{
+    PgCopyBinaryDecoder, decode_file_tuple, decode_source_tuple, decode_torrent_tuple,
+};
 use crate::transform::{
     BitmagnetFilesStatus, RawBitmagnetBundle, RawBitmagnetFile, RawBitmagnetSource,
-    RawBitmagnetTorrent,
+    RawBitmagnetTorrent, TransformOptions,
 };
 
 /// Minimum PostgreSQL `server_version_num` (`14.0`) required for B-tree/TID `ctid` range scans.
@@ -154,6 +159,13 @@ pub fn resolve_execution_plan(
             resume_after,
             page_size: keyset_page_size,
             files_sub_batch_size,
+        }),
+        RequestedStrategy::CopyPartitioned {
+            resume_after,
+            buckets,
+        } => Ok(ExecutionPlan::CopyPartitioned {
+            resume_after,
+            buckets,
         }),
         RequestedStrategy::Auto {
             resume_page,
@@ -420,6 +432,76 @@ impl Drop for ConnTaskGuard {
     }
 }
 
+/// Verified, read-only PostgreSQL client handle paired with its `server_version_num`.
+pub struct VerifiedPgClient {
+    client: Client,
+    conn_guard: ConnTaskGuard,
+    server_version_num: u32,
+}
+
+impl VerifiedPgClient {
+    /// Returns the numeric PostgreSQL server version (`SHOW server_version_num`).
+    #[must_use]
+    pub const fn server_version_num(&self) -> u32 {
+        self.server_version_num
+    }
+}
+
+/// Connects to PostgreSQL with fail-closed TLS/read-only enforcement, parses `server_version_num`,
+/// and verifies that the required `bitmagnet` tables exist in `search_path`.
+///
+/// # Errors
+///
+/// Returns [`ImportError`] on DSN, TLS, connection, server version parsing, or missing table errors.
+pub async fn connect_verified_client(
+    pg_cfg: &PgConnConfig,
+) -> Result<VerifiedPgClient, ImportError> {
+    let pg_config = build_tokio_postgres_config(pg_cfg)?;
+
+    let (client, conn_guard) = match pg_cfg.ssl_mode() {
+        PgSslMode::Disable => {
+            let (client, connection) = pg_config.connect(NoTls).await?;
+            let guard = ConnTaskGuard(tokio::spawn(async move {
+                if let Err(err) = connection.await {
+                    tracing::warn!(error = %err, "PostgreSQL connection terminated with error");
+                }
+            }));
+            (client, guard)
+        }
+        PgSslMode::Prefer | PgSslMode::Require | PgSslMode::VerifyFull => {
+            let tls_config = build_rustls_config(pg_cfg.ssl_root_cert())?;
+            let tls = MakeRustlsConnect::new(tls_config);
+            let (client, connection) = pg_config.connect(tls).await?;
+            let guard = ConnTaskGuard(tokio::spawn(async move {
+                if let Err(err) = connection.await {
+                    tracing::warn!(error = %err, "PostgreSQL TLS connection terminated with error");
+                }
+            }));
+            (client, guard)
+        }
+    };
+
+    client
+        .batch_execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+        .await?;
+
+    let version_row = client.query_one("SHOW server_version_num", &[]).await?;
+    let version_str: String = version_row.try_get(0)?;
+    let server_version_num: u32 = version_str.trim().parse().map_err(|_| {
+        ImportError::InvalidServerResponse(format!(
+            "unexpected server_version_num format from PostgreSQL: {version_str:?}"
+        ))
+    })?;
+
+    verify_bitmagnet_tables(&client).await?;
+
+    Ok(VerifiedPgClient {
+        client,
+        conn_guard,
+        server_version_num,
+    })
+}
+
 struct CtidScanState {
     ranges: VecDeque<CtidPageRange>,
     files_sub_batch_size: usize,
@@ -462,46 +544,9 @@ impl PostgresBitmagnetSource {
         pg_cfg: &PgConnConfig,
         validated: &ValidatedCli,
     ) -> Result<(Self, ExecutionPlan, u32), ImportError> {
+        let verified = connect_verified_client(pg_cfg).await?;
         let cli = validated.cli();
-        let pg_config = build_tokio_postgres_config(pg_cfg)?;
-
-        let (client, conn_guard) = match pg_cfg.ssl_mode() {
-            PgSslMode::Disable => {
-                let (client, connection) = pg_config.connect(NoTls).await?;
-                let guard = ConnTaskGuard(tokio::spawn(async move {
-                    if let Err(err) = connection.await {
-                        tracing::warn!(error = %err, "PostgreSQL connection terminated with error");
-                    }
-                }));
-                (client, guard)
-            }
-            PgSslMode::Prefer | PgSslMode::Require | PgSslMode::VerifyFull => {
-                let tls_config = build_rustls_config(pg_cfg.ssl_root_cert())?;
-                let tls = MakeRustlsConnect::new(tls_config);
-                let (client, connection) = pg_config.connect(tls).await?;
-                let guard = ConnTaskGuard(tokio::spawn(async move {
-                    if let Err(err) = connection.await {
-                        tracing::warn!(error = %err, "PostgreSQL TLS connection terminated with error");
-                    }
-                }));
-                (client, guard)
-            }
-        };
-
-        client
-            .batch_execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
-            .await?;
-
-        let version_row = client.query_one("SHOW server_version_num", &[]).await?;
-        let version_str: String = version_row.try_get(0)?;
-        let server_version_num: u32 = version_str.trim().parse().map_err(|_| {
-            ImportError::InvalidServerResponse(format!(
-                "unexpected server_version_num format from PostgreSQL: {version_str:?}"
-            ))
-        })?;
-
-        verify_bitmagnet_tables(&client).await?;
-
+        let server_version_num = verified.server_version_num();
         let plan = resolve_execution_plan(
             validated.requested_strategy(),
             server_version_num,
@@ -509,6 +554,24 @@ impl PostgresBitmagnetSource {
             cli.files_sub_batch_size,
             cli.keyset_page_size,
         )?;
+        let source = Self::from_connected(verified, plan, cli.skip_sources).await?;
+        Ok((source, plan, server_version_num))
+    }
+
+    /// Initializes a [`PostgresBitmagnetSource`] from an already-verified PostgreSQL client and
+    /// resolved `Ctid` / `Keyset` [`ExecutionPlan`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImportError::Usage`] if `plan` is [`ExecutionPlan::CopyPartitioned`], or
+    /// [`ImportError::Postgres`] if querying `pg_relation_size('torrents')` fails.
+    pub async fn from_connected(
+        verified: VerifiedPgClient,
+        plan: ExecutionPlan,
+        skip_sources: bool,
+    ) -> Result<Self, ImportError> {
+        let client = verified.client;
+        let conn_guard = verified.conn_guard;
 
         let state = match plan {
             ExecutionPlan::Ctid {
@@ -544,18 +607,19 @@ impl PostgresBitmagnetSource {
                 buffered_boundary_hash: None,
                 exhausted: false,
             }),
+            ExecutionPlan::CopyPartitioned { .. } => {
+                return Err(ImportError::Usage(
+                    "CopyPartitioned plan must use CopyPartitionedSource".to_owned(),
+                ));
+            }
         };
 
-        Ok((
-            Self {
-                client,
-                _conn_guard: conn_guard,
-                skip_sources: cli.skip_sources,
-                state,
-            },
-            plan,
-            server_version_num,
-        ))
+        Ok(Self {
+            client,
+            _conn_guard: conn_guard,
+            skip_sources,
+            state,
+        })
     }
 }
 
@@ -684,10 +748,7 @@ async fn next_ctid_batch(
                 None
             };
             let items = hydrate_sub_batch(client, slice, skip_sources).await?;
-            return Ok(Some(SourceBatch {
-                items,
-                committed_boundary,
-            }));
+            return Ok(Some(SourceBatch::raw(items, committed_boundary)));
         }
 
         let Some(range) = ctid.ranges.pop_front() else {
@@ -705,10 +766,10 @@ async fn next_ctid_batch(
         };
 
         if rows.is_empty() {
-            return Ok(Some(SourceBatch {
-                items: Vec::new(),
-                committed_boundary: range.end_exclusive.map(ImportCursor::CtidPage),
-            }));
+            return Ok(Some(SourceBatch::raw(
+                Vec::new(),
+                range.end_exclusive.map(ImportCursor::CtidPage),
+            )));
         }
 
         ctid.buffered_torrents.reserve(rows.len());
@@ -737,10 +798,7 @@ async fn next_keyset_batch(
                 None
             };
             let items = hydrate_sub_batch(client, slice, skip_sources).await?;
-            return Ok(Some(SourceBatch {
-                items,
-                committed_boundary,
-            }));
+            return Ok(Some(SourceBatch::raw(items, committed_boundary)));
         }
 
         if keyset.exhausted {
@@ -785,6 +843,360 @@ impl BitmagnetSource for PostgresBitmagnetSource {
                 }
                 ScanState::Keyset(keyset) => {
                     next_keyset_batch(&self.client, self.skip_sources, keyset).await
+                }
+            }
+        })
+    }
+}
+
+/// Builds session-local `SET LOCAL` statements disabling random-I/O scan plans for `COPY`,
+/// gating `SET LOCAL jit = off` on PostgreSQL `>= 11` (`server_version_num >= 110_000`).
+#[must_use]
+pub fn build_copy_session_settings(server_version_num: u32) -> Vec<&'static str> {
+    let mut stmts = vec![
+        "SET LOCAL enable_indexscan = off",
+        "SET LOCAL enable_indexonlyscan = off",
+        "SET LOCAL enable_bitmapscan = off",
+    ];
+    if server_version_num >= 110_000 {
+        stmts.push("SET LOCAL jit = off");
+    }
+    stmts
+}
+
+/// Builds the `COPY (...) TO STDOUT (FORMAT binary)` SQL statement for `torrents`, formatting
+/// any optional `WHERE info_hash > decode('<40-hex>', 'hex')` strictly from validated [`InfoHashV1`].
+#[must_use]
+pub fn sql_copy_torrents(resume_after: Option<InfoHashV1>) -> String {
+    match resume_after {
+        None => "COPY (SELECT info_hash, name, size, private, files_status::text, files_count, FLOOR(EXTRACT(EPOCH FROM created_at))::bigint FROM torrents) TO STDOUT (FORMAT binary)".to_owned(),
+        Some(bound) => format!(
+            "COPY (SELECT info_hash, name, size, private, files_status::text, files_count, FLOOR(EXTRACT(EPOCH FROM created_at))::bigint FROM torrents WHERE info_hash > decode('{bound}', 'hex')) TO STDOUT (FORMAT binary)"
+        ),
+    }
+}
+
+/// Builds the `COPY (...) TO STDOUT (FORMAT binary)` SQL statement for `torrents_torrent_sources`.
+#[must_use]
+pub fn sql_copy_sources(resume_after: Option<InfoHashV1>) -> String {
+    match resume_after {
+        None => "COPY (SELECT info_hash, seeders, leechers, FLOOR(EXTRACT(EPOCH FROM published_at))::bigint, FLOOR(EXTRACT(EPOCH FROM created_at))::bigint FROM torrents_torrent_sources) TO STDOUT (FORMAT binary)".to_owned(),
+        Some(bound) => format!(
+            "COPY (SELECT info_hash, seeders, leechers, FLOOR(EXTRACT(EPOCH FROM published_at))::bigint, FLOOR(EXTRACT(EPOCH FROM created_at))::bigint FROM torrents_torrent_sources WHERE info_hash > decode('{bound}', 'hex')) TO STDOUT (FORMAT binary)"
+        ),
+    }
+}
+
+/// Builds the `COPY (...) TO STDOUT (FORMAT binary)` SQL statement for `torrent_files`.
+#[must_use]
+pub fn sql_copy_files(resume_after: Option<InfoHashV1>) -> String {
+    match resume_after {
+        None => "COPY (SELECT info_hash, path, size FROM torrent_files) TO STDOUT (FORMAT binary)"
+            .to_owned(),
+        Some(bound) => format!(
+            "COPY (SELECT info_hash, path, size FROM torrent_files WHERE info_hash > decode('{bound}', 'hex')) TO STDOUT (FORMAT binary)"
+        ),
+    }
+}
+
+struct CopySpillConfig {
+    client: Client,
+    conn_guard: ConnTaskGuard,
+    server_version_num: u32,
+    temp_dir: PathBuf,
+    buckets: CopyBuckets,
+    resume_after: Option<InfoHashV1>,
+    skip_sources: bool,
+    emit_batch_size: NonZeroUsize,
+    transform_opts: TransformOptions,
+}
+
+enum CopyPartitionedState {
+    Spilling(CopySpillConfig),
+    Merging(PartitionBucketMerger),
+    Transitioning,
+    Done,
+}
+
+/// Cancel-safe RAII [`BitmagnetSource`] executing 3 sequential `COPY (FORMAT binary)` passes
+/// into `K` disk spill buckets inside one `REPEATABLE READ READ ONLY` snapshot, then merging one
+/// bucket at a time via `spawn_blocking` in strictly ascending `info_hash` order.
+pub struct CopyPartitionedSource {
+    state: CopyPartitionedState,
+}
+
+impl CopyPartitionedSource {
+    /// Constructs a [`CopyPartitionedSource`] from an already-verified PostgreSQL client.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_connected(
+        verified: VerifiedPgClient,
+        temp_dir: PathBuf,
+        buckets: CopyBuckets,
+        resume_after: Option<InfoHashV1>,
+        skip_sources: bool,
+        emit_batch_size: NonZeroUsize,
+        transform_opts: TransformOptions,
+    ) -> Self {
+        Self {
+            state: CopyPartitionedState::Spilling(CopySpillConfig {
+                client: verified.client,
+                conn_guard: verified.conn_guard,
+                server_version_num: verified.server_version_num,
+                temp_dir,
+                buckets,
+                resume_after,
+                skip_sources,
+                emit_batch_size,
+                transform_opts,
+            }),
+        }
+    }
+
+    /// Connects to PostgreSQL and initializes a [`CopyPartitionedSource`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImportError`] on connection, TLS, or schema verification failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect(
+        pg_cfg: &PgConnConfig,
+        temp_dir: PathBuf,
+        buckets: CopyBuckets,
+        resume_after: Option<InfoHashV1>,
+        skip_sources: bool,
+        emit_batch_size: NonZeroUsize,
+        transform_opts: TransformOptions,
+    ) -> Result<Self, ImportError> {
+        let verified = connect_verified_client(pg_cfg).await?;
+        Ok(Self::from_connected(
+            verified,
+            temp_dir,
+            buckets,
+            resume_after,
+            skip_sources,
+            emit_batch_size,
+            transform_opts,
+        ))
+    }
+}
+
+async fn run_writer_op<F>(
+    writer: PartitionSpillWriter,
+    op: F,
+) -> Result<PartitionSpillWriter, ImportError>
+where
+    F: FnOnce(&mut PartitionSpillWriter) -> Result<(), ImportError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let mut w = writer;
+        op(&mut w)?;
+        Ok::<_, ImportError>(w)
+    })
+    .await?
+}
+
+async fn execute_copy_spill(cfg: CopySpillConfig) -> Result<PartitionBucketMerger, ImportError> {
+    let CopySpillConfig {
+        client,
+        conn_guard,
+        server_version_num,
+        temp_dir,
+        buckets,
+        resume_after,
+        skip_sources,
+        emit_batch_size,
+        transform_opts,
+    } = cfg;
+
+    client
+        .batch_execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    for stmt in build_copy_session_settings(server_version_num) {
+        client.batch_execute(stmt).await?;
+    }
+
+    let mut writer = tokio::task::spawn_blocking(move || {
+        PartitionSpillWriter::new(&temp_dir, buckets, skip_sources, resume_after)
+    })
+    .await??;
+
+    // Pass 1: torrents
+    writer = run_writer_op(writer, PartitionSpillWriter::start_torrents_pass).await?;
+    writer = stream_copy_pass(
+        &client,
+        &sql_copy_torrents(resume_after),
+        7,
+        writer,
+        |w, dec, chunk| {
+            dec.feed(chunk, |tup| {
+                let row = decode_torrent_tuple(tup)?;
+                w.write_torrent(&row)
+            })
+        },
+    )
+    .await?;
+    writer = run_writer_op(writer, PartitionSpillWriter::finish_torrents_pass).await?;
+
+    // Pass 2: sources (omitted completely when --skip-sources is active)
+    if !skip_sources {
+        writer = run_writer_op(writer, PartitionSpillWriter::start_sources_pass).await?;
+        writer = stream_copy_pass(
+            &client,
+            &sql_copy_sources(resume_after),
+            5,
+            writer,
+            |w, dec, chunk| {
+                dec.feed(chunk, |tup| {
+                    let (hash, src) = decode_source_tuple(tup)?;
+                    w.write_source(hash, &src)
+                })
+            },
+        )
+        .await?;
+        writer = run_writer_op(writer, PartitionSpillWriter::finish_sources_pass).await?;
+    }
+
+    // Pass 3: files
+    writer = run_writer_op(writer, PartitionSpillWriter::start_files_pass).await?;
+    writer = stream_copy_pass(
+        &client,
+        &sql_copy_files(resume_after),
+        3,
+        writer,
+        |w, dec, chunk| {
+            dec.feed(chunk, |tup| {
+                let (hash, path, size) = decode_file_tuple(tup)?;
+                w.write_file(hash, path, size)
+            })
+        },
+    )
+    .await?;
+
+    let spill = tokio::task::spawn_blocking(move || {
+        writer.finish_files_pass()?;
+        writer.into_spill()
+    })
+    .await??;
+
+    client.batch_execute("COMMIT").await?;
+    drop(client);
+    drop(conn_guard);
+
+    Ok(PartitionBucketMerger::new(
+        spill,
+        emit_batch_size,
+        transform_opts,
+    ))
+}
+
+async fn stream_copy_pass<F>(
+    client: &Client,
+    sql: &str,
+    expected_fields: usize,
+    mut writer: PartitionSpillWriter,
+    mut handle_chunk: F,
+) -> Result<PartitionSpillWriter, ImportError>
+where
+    F: FnMut(&mut PartitionSpillWriter, &mut PgCopyBinaryDecoder, &[u8]) -> Result<(), ImportError>
+        + Send
+        + 'static,
+{
+    const CHUNK_COALESCE_BYTES: usize = 512 * 1024;
+
+    let stream = client.copy_out(sql).await?;
+    futures_util::pin_mut!(stream);
+    let mut decoder = PgCopyBinaryDecoder::with_expected_fields(expected_fields);
+    let mut pending_chunks = Vec::new();
+    let mut pending_bytes = 0_usize;
+
+    while let Some(chunk) = stream.try_next().await? {
+        pending_bytes += chunk.len();
+        pending_chunks.push(chunk);
+        if pending_bytes >= CHUNK_COALESCE_BYTES {
+            let batch = std::mem::take(&mut pending_chunks);
+            pending_bytes = 0;
+            let (w, d, f, res) = tokio::task::spawn_blocking(move || {
+                let mut w = writer;
+                let mut d = decoder;
+                let mut f = handle_chunk;
+                let mut res = Ok(());
+                for bytes in &batch {
+                    if let Err(err) = f(&mut w, &mut d, bytes) {
+                        res = Err(err);
+                        break;
+                    }
+                }
+                (w, d, f, res)
+            })
+            .await?;
+            writer = w;
+            decoder = d;
+            handle_chunk = f;
+            res?;
+        }
+    }
+
+    if !pending_chunks.is_empty() {
+        let (w, d, _f, res) = tokio::task::spawn_blocking(move || {
+            let mut w = writer;
+            let mut d = decoder;
+            let mut f = handle_chunk;
+            let mut res = Ok(());
+            for bytes in &pending_chunks {
+                if let Err(err) = f(&mut w, &mut d, bytes) {
+                    res = Err(err);
+                    break;
+                }
+            }
+            (w, d, f, res)
+        })
+        .await?;
+        writer = w;
+        decoder = d;
+        res?;
+    }
+
+    decoder.finish()?;
+    Ok(writer)
+}
+
+impl BitmagnetSource for CopyPartitionedSource {
+    fn next_batch(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<SourceBatch>, ImportError>> + Send + '_>> {
+        Box::pin(async move {
+            loop {
+                let prev = std::mem::replace(&mut self.state, CopyPartitionedState::Transitioning);
+                match prev {
+                    CopyPartitionedState::Done | CopyPartitionedState::Transitioning => {
+                        self.state = CopyPartitionedState::Done;
+                        return Ok(None);
+                    }
+                    CopyPartitionedState::Spilling(cfg) => {
+                        let merger = execute_copy_spill(cfg).await?;
+                        self.state = CopyPartitionedState::Merging(merger);
+                    }
+                    CopyPartitionedState::Merging(mut merger) => {
+                        let (merger, chunk_res) = tokio::task::spawn_blocking(move || {
+                            let res = merger.next_chunk();
+                            (merger, res)
+                        })
+                        .await?;
+                        match chunk_res? {
+                            None => {
+                                self.state = CopyPartitionedState::Done;
+                                return Ok(None);
+                            }
+                            Some((bundles, boundary)) => {
+                                self.state = CopyPartitionedState::Merging(merger);
+                                return Ok(Some(SourceBatch::accumulated(
+                                    bundles,
+                                    boundary.map(ImportCursor::InfoHash),
+                                )));
+                            }
+                        }
+                    }
                 }
             }
         })
@@ -1004,6 +1416,68 @@ mod tests {
                 files_sub_batch_size: sub,
             }
         );
+    }
+
+    #[test]
+    fn resolve_execution_plan_allows_copy_partitioned_on_pg13() {
+        let chunk = NonZeroU32::new(512).unwrap();
+        let sub = NonZeroUsize::new(2_000).unwrap();
+        let keyset = NonZeroUsize::new(2_000).unwrap();
+        let hash = InfoHashV1::new([0xaa; 20]);
+        let buckets = CopyBuckets::new(64).unwrap();
+
+        let plan_copy_pg13 = resolve_execution_plan(
+            RequestedStrategy::CopyPartitioned {
+                resume_after: Some(hash),
+                buckets,
+            },
+            130_000,
+            chunk,
+            sub,
+            keyset,
+        )
+        .expect("CopyPartitioned allowed on PG < 14");
+        assert_eq!(
+            plan_copy_pg13,
+            ExecutionPlan::CopyPartitioned {
+                resume_after: Some(hash),
+                buckets,
+            }
+        );
+    }
+
+    #[test]
+    fn copy_session_settings_and_sql_builders_gate_jit_and_format_validated_hash() {
+        let pg10 = build_copy_session_settings(100_999);
+        assert_eq!(
+            pg10,
+            vec![
+                "SET LOCAL enable_indexscan = off",
+                "SET LOCAL enable_indexonlyscan = off",
+                "SET LOCAL enable_bitmapscan = off",
+            ]
+        );
+        let pg11 = build_copy_session_settings(110_000);
+        assert_eq!(
+            pg11,
+            vec![
+                "SET LOCAL enable_indexscan = off",
+                "SET LOCAL enable_indexonlyscan = off",
+                "SET LOCAL enable_bitmapscan = off",
+                "SET LOCAL jit = off",
+            ]
+        );
+
+        let bound: InfoHashV1 = "146711cda9ebf557f6663ed1d17896c37af994e7".parse().unwrap();
+        assert!(!sql_copy_torrents(None).contains("WHERE"));
+        assert!(!sql_copy_sources(None).contains("WHERE"));
+        assert!(!sql_copy_files(None).contains("WHERE"));
+
+        let expected_pred =
+            "WHERE info_hash > decode('146711cda9ebf557f6663ed1d17896c37af994e7', 'hex')";
+        assert!(sql_copy_torrents(Some(bound)).contains(expected_pred));
+        assert!(sql_copy_sources(Some(bound)).contains(expected_pred));
+        assert!(sql_copy_files(Some(bound)).contains(expected_pred));
     }
 
     #[test]

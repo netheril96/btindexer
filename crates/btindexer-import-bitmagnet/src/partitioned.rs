@@ -75,7 +75,7 @@ impl CopyBuckets {
 }
 
 /// Bitmagnet torrent row paired with pre-accumulated child files and source metadata.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccumulatedBitmagnetBundle {
     /// Parent row from `torrents`.
     pub torrent: RawBitmagnetTorrent,
@@ -100,12 +100,12 @@ enum SpillPhase {
 /// `info_hash`-prefix buckets inside a unique RAII `TempDir`.
 #[derive(Debug)]
 pub struct PartitionSpillWriter {
+    active_writers: Vec<BufWriter<File>>,
     temp_dir: TempDir,
     buckets: CopyBuckets,
     skip_sources: bool,
     resume_after: Option<InfoHashV1>,
     phase: SpillPhase,
-    active_writers: Vec<BufWriter<File>>,
 }
 
 impl PartitionSpillWriter {
@@ -681,9 +681,13 @@ fn read_record_start<R: Read, const N: usize>(
     label: &str,
 ) -> Result<Option<[u8; N]>, ImportError> {
     let mut buf = [0u8; N];
-    let first = reader.read(&mut buf[..1])?;
-    if first == 0 {
-        return Ok(None);
+    loop {
+        match reader.read(&mut buf[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(ImportError::Io(err)),
+        }
     }
     if N > 1 {
         read_exact_spill(reader, &mut buf[1..], label)?;
