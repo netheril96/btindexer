@@ -1,6 +1,6 @@
 //! CLI command dispatch, read/live API service adapters, signal handling, and daemon lifecycle.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bt_config::{
-    ApiConfigResolved, ConfigSource, DEFAULT_MAX_CONCURRENT_SEARCHES, DEFAULT_SCAN_CHUNK_SIZE,
-    DhtConfigResolved, HostResources, LoadOutcome, NodePersistenceConfig, ResolvedConfig,
-    StorageConfigResolved, SysHostProbe,
+    ApiConfigResolved, ApiListeners, ConfigSource, DEFAULT_MAX_CONCURRENT_SEARCHES,
+    DEFAULT_SCAN_CHUNK_SIZE, DhtConfigResolved, HostResources, LoadOutcome, NodePersistenceConfig,
+    ResolvedConfig, StorageConfigResolved, SysHostProbe,
 };
 use bt_crawler::{
     Crawler, CrawlerMetrics, CrawlerShutdownReport, LiveCrawlerDht, LiveCrawlerFetcher,
@@ -44,6 +44,7 @@ use crate::dto::{
 use crate::error::{ApiError, AppError, LookupError};
 use crate::logging::init_logging;
 use crate::server::{ApiServer, ApiServerHandle, BoundApiListeners};
+use crate::uds_client::UdsClient;
 
 fn current_unix_secs() -> u64 {
     SystemTime::now()
@@ -77,7 +78,6 @@ pub(crate) struct CliEnv {
     pub(crate) btindexer_config: Option<OsString>,
     pub(crate) xdg_config_home: Option<OsString>,
     pub(crate) home: Option<OsString>,
-    #[allow(dead_code)] // Consumed by UDS socket discovery in Commit 4.
     pub(crate) xdg_runtime_dir: Option<OsString>,
     pub(crate) system_config_path: Option<PathBuf>,
 }
@@ -493,9 +493,33 @@ pub(crate) async fn run_cli_with_env<W: Write>(
             include_files,
             limit,
             format,
-        } => run_search(&cfg, &query, include_files, limit, format, out).await,
-        Command::Lookup { hash, format } => run_lookup(&cfg, &hash, format, out).await,
-        Command::Stats { format } => run_stats(&cfg, format, out).await,
+            offline,
+            socket,
+        } => {
+            run_search(
+                &cfg,
+                env,
+                &query,
+                include_files,
+                limit,
+                format,
+                offline,
+                socket.as_deref(),
+                out,
+            )
+            .await
+        }
+        Command::Lookup {
+            hash,
+            format,
+            offline,
+            socket,
+        } => run_lookup(&cfg, env, &hash, format, offline, socket.as_deref(), out).await,
+        Command::Stats {
+            format,
+            offline,
+            socket,
+        } => run_stats(&cfg, env, format, offline, socket.as_deref(), out).await,
         Command::RebuildDerived => run_rebuild_derived(&cfg, out).await,
         Command::Serve { search_only } => run_serve(cfg, &host, &config_source, search_only).await,
     }
@@ -511,17 +535,134 @@ fn run_config_dump<W: Write>(cfg: &ResolvedConfig, out: &mut W) -> Result<(), Ap
     write_and_flush(out, text.as_bytes())
 }
 
+fn resolve_uds_socket_path(
+    explicit_socket: Option<&Path>,
+    api: &ApiConfigResolved,
+    xdg_runtime_dir: Option<&OsStr>,
+) -> Result<PathBuf, AppError> {
+    if let Some(path) = explicit_socket {
+        let raw = path.as_os_str();
+        if raw.is_empty() || raw.as_encoded_bytes().contains(&0) {
+            return Err(AppError::Usage(
+                "--socket path must be non-empty and must not contain NUL bytes".to_owned(),
+            ));
+        }
+        return Ok(path.to_path_buf());
+    }
+
+    if let ApiConfigResolved::Enabled {
+        listeners: ApiListeners::UnixOnly(unix) | ApiListeners::Both { unix, .. },
+        ..
+    } = api
+    {
+        return Ok(unix.path.as_path().to_path_buf());
+    }
+
+    if let Some(dir) = xdg_runtime_dir
+        && !dir.is_empty()
+    {
+        let dir_path = Path::new(dir);
+        if dir_path.is_absolute() {
+            return Ok(dir_path.join("btindexer").join("api.sock"));
+        }
+    }
+
+    Err(AppError::Usage(
+        "no Unix domain socket configured for online mode; pass `--socket <PATH>`, configure `api.listen_unix`, set an absolute `XDG_RUNTIME_DIR`, or pass `--offline`".to_owned(),
+    ))
+}
+
+fn write_search_hit<W: Write>(
+    dto: &TorrentDto,
+    format: SearchFormat,
+    first_text_record: &mut bool,
+    out: &mut W,
+) -> Result<(), AppError> {
+    match format {
+        SearchFormat::Text => {
+            if !*first_text_record {
+                write_all_checked(out, b"\n")?;
+            }
+            *first_text_record = false;
+            let rendered = format_torrent_text(dto);
+            write_and_flush(out, rendered.as_bytes())
+        }
+        SearchFormat::Ndjson => {
+            let mut line = serde_json::to_vec(dto)?;
+            line.push(b'\n');
+            write_and_flush(out, &line)
+        }
+    }
+}
+
+fn write_torrent_output<W: Write>(
+    dto: &TorrentDto,
+    format: OutputFormat,
+    out: &mut W,
+) -> Result<(), AppError> {
+    match format {
+        OutputFormat::Text => {
+            let rendered = format_torrent_text(dto);
+            write_and_flush(out, rendered.as_bytes())
+        }
+        OutputFormat::Json => {
+            let mut bytes = serde_json::to_vec_pretty(dto)?;
+            bytes.push(b'\n');
+            write_and_flush(out, &bytes)
+        }
+    }
+}
+
+fn write_stats_output<W: Write>(
+    stats: &StatsDto,
+    format: OutputFormat,
+    out: &mut W,
+) -> Result<(), AppError> {
+    match format {
+        OutputFormat::Text => {
+            let rendered = format_stats_text(stats);
+            write_and_flush(out, rendered.as_bytes())
+        }
+        OutputFormat::Json => {
+            let mut bytes = serde_json::to_vec_pretty(stats)?;
+            bytes.push(b'\n');
+            write_and_flush(out, &bytes)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_search<W: Write>(
     cfg: &ResolvedConfig,
+    env: &CliEnv,
     raw_query: &str,
     include_files: bool,
     limit: Option<NonZeroUsize>,
     format: SearchFormat,
+    offline: bool,
+    socket: Option<&Path>,
     out: &mut W,
 ) -> Result<(), AppError> {
-    // Validation-before-I/O: parse query before touching SQLite.
+    // Validation-before-I/O: parse query before resolving UDS or touching SQLite.
     let parsed_query =
         ParsedQuery::parse(raw_query).map_err(|err| AppError::InvalidQuery(err.to_string()))?;
+
+    if offline && socket.is_some() {
+        return Err(AppError::Usage(
+            "--offline and --socket cannot be used together".to_owned(),
+        ));
+    }
+
+    if !offline {
+        let socket_path =
+            resolve_uds_socket_path(socket, &cfg.api, env.xdg_runtime_dir.as_deref())?;
+        let mut first_text_record = true;
+        return UdsClient::new(socket_path)
+            .search_stream(raw_query, include_files, limit, |dto| {
+                write_search_hit(&dto, format, &mut first_text_record, out)
+            })
+            .await;
+    }
 
     let (scan_chunk_size, max_concurrent_searches) = match &cfg.api {
         ApiConfigResolved::Enabled {
@@ -551,26 +692,9 @@ async fn run_search<W: Write>(
     while let Some(item) = rx.recv().await {
         let hit = item?;
         let dto = TorrentDto::from(hit);
-        match format {
-            SearchFormat::Text => {
-                if !first_text_record {
-                    write_all_checked(out, b"\n")?;
-                }
-                first_text_record = false;
-                let rendered = format_torrent_text(&dto);
-                if let Err(err) = write_and_flush(out, rendered.as_bytes()) {
-                    drop(rx);
-                    return Err(err);
-                }
-            }
-            SearchFormat::Ndjson => {
-                let mut line = serde_json::to_vec(&dto)?;
-                line.push(b'\n');
-                if let Err(err) = write_and_flush(out, &line) {
-                    drop(rx);
-                    return Err(err);
-                }
-            }
+        if let Err(err) = write_search_hit(&dto, format, &mut first_text_record, out) {
+            drop(rx);
+            return Err(err);
         }
     }
 
@@ -579,12 +703,29 @@ async fn run_search<W: Write>(
 
 async fn run_lookup<W: Write>(
     cfg: &ResolvedConfig,
+    env: &CliEnv,
     raw_hash: &str,
     format: OutputFormat,
+    offline: bool,
+    socket: Option<&Path>,
     out: &mut W,
 ) -> Result<(), AppError> {
-    // Validation-before-I/O: validate 40/64 hex before opening storage.
+    // Validation-before-I/O: validate 40/64 hex before resolving UDS or opening storage.
     let parsed_hash = parse_lookup_hash(raw_hash)?;
+
+    if offline && socket.is_some() {
+        return Err(AppError::Usage(
+            "--offline and --socket cannot be used together".to_owned(),
+        ));
+    }
+
+    if !offline {
+        let socket_path =
+            resolve_uds_socket_path(socket, &cfg.api, env.xdg_runtime_dir.as_deref())?;
+        let dto = UdsClient::new(socket_path).lookup(parsed_hash).await?;
+        return write_torrent_output(&dto, format, out);
+    }
+
     let storage = cfg.storage.clone();
     let now_unix = current_unix_secs();
 
@@ -600,7 +741,7 @@ async fn run_lookup<W: Write>(
         Err(StoreError::StoreLocked(path)) => {
             tracing::error!(
                 lock_path = %path.display(),
-                "store lock is held by another running btindexer instance; query GET /v1/torrents/{{hash}} on the HTTP API instead"
+                "store lock is held by another running btindexer instance; omit `--offline` to query GET /v1/torrents/{{hash}} over the Unix domain socket instead"
             );
             return Err(AppError::Store(StoreError::StoreLocked(path)));
         }
@@ -612,40 +753,35 @@ async fn run_lookup<W: Write>(
     };
 
     let dto = TorrentDto::from(item);
-    match format {
-        OutputFormat::Text => {
-            let rendered = format_torrent_text(&dto);
-            write_and_flush(out, rendered.as_bytes())
-        }
-        OutputFormat::Json => {
-            let mut bytes = serde_json::to_vec_pretty(&dto)?;
-            bytes.push(b'\n');
-            write_and_flush(out, &bytes)
-        }
-    }
+    write_torrent_output(&dto, format, out)
 }
 
 async fn run_stats<W: Write>(
     cfg: &ResolvedConfig,
+    env: &CliEnv,
     format: OutputFormat,
+    offline: bool,
+    socket: Option<&Path>,
     out: &mut W,
 ) -> Result<(), AppError> {
-    let storage = cfg.storage.clone();
-    let stats = tokio::task::spawn_blocking(move || collect_readonly_stats(&storage))
-        .await
-        .map_err(|err| AppError::Io(io::Error::other(err)))??;
-
-    match format {
-        OutputFormat::Text => {
-            let rendered = format_stats_text(&stats);
-            write_and_flush(out, rendered.as_bytes())
-        }
-        OutputFormat::Json => {
-            let mut bytes = serde_json::to_vec_pretty(&stats)?;
-            bytes.push(b'\n');
-            write_and_flush(out, &bytes)
-        }
+    if offline && socket.is_some() {
+        return Err(AppError::Usage(
+            "--offline and --socket cannot be used together".to_owned(),
+        ));
     }
+
+    let stats = if offline {
+        let storage = cfg.storage.clone();
+        tokio::task::spawn_blocking(move || collect_readonly_stats(&storage))
+            .await
+            .map_err(|err| AppError::Io(io::Error::other(err)))??
+    } else {
+        let socket_path =
+            resolve_uds_socket_path(socket, &cfg.api, env.xdg_runtime_dir.as_deref())?;
+        UdsClient::new(socket_path).stats().await?
+    };
+
+    write_stats_output(&stats, format, out)
 }
 
 async fn run_rebuild_derived<W: Write>(cfg: &ResolvedConfig, out: &mut W) -> Result<(), AppError> {
@@ -1258,6 +1394,8 @@ mod tests {
             config: Some(dir.path().join("does-not-exist.textproto")),
             command: Command::Stats {
                 format: OutputFormat::Text,
+                offline: true,
+                socket: None,
             },
         };
         let err = run_cli_with_env(missing_cfg, &CliEnv::empty(), &mut Vec::new())
@@ -1283,6 +1421,8 @@ mod tests {
                 include_files: false,
                 limit: None,
                 format: SearchFormat::Ndjson,
+                offline: true,
+                socket: None,
             },
         };
         let err = run_cli_with_env(bad_search, &CliEnv::empty(), &mut Vec::new())
@@ -1297,6 +1437,8 @@ mod tests {
             command: Command::Lookup {
                 hash: "badhash".to_owned(),
                 format: OutputFormat::Text,
+                offline: true,
+                socket: None,
             },
         };
         let err = run_cli_with_env(bad_lookup, &CliEnv::empty(), &mut Vec::new())
@@ -1311,6 +1453,8 @@ mod tests {
             command: Command::Lookup {
                 hash: "0123456789abcdef0123456789abcdef01234567".to_owned(),
                 format: OutputFormat::Text,
+                offline: true,
+                socket: None,
             },
         };
         let err = run_cli_with_env(missing_db_lookup, &CliEnv::empty(), &mut Vec::new())
@@ -1323,6 +1467,8 @@ mod tests {
             config: Some(cfg_path),
             command: Command::Stats {
                 format: OutputFormat::Json,
+                offline: true,
+                socket: None,
             },
         };
         let err = run_cli_with_env(missing_db_stats, &CliEnv::empty(), &mut Vec::new())
@@ -1350,13 +1496,19 @@ mod tests {
                 include_files: false,
                 limit: None,
                 format: SearchFormat::Ndjson,
+                offline: true,
+                socket: None,
             },
             Command::Lookup {
                 hash: v1.to_string(),
                 format: OutputFormat::Json,
+                offline: true,
+                socket: None,
             },
             Command::Stats {
                 format: OutputFormat::Text,
+                offline: true,
+                socket: None,
             },
             Command::RebuildDerived,
         ] {
@@ -2093,5 +2245,244 @@ mod tests {
             CliEnv::from_process().system_config_path,
             Some(PathBuf::from(bt_config::SYSTEM_CONFIG_PATH))
         );
+    }
+
+    #[test]
+    fn resolve_uds_socket_path_priority_matrix_and_validation() {
+        use bt_config::{UnixSocketConfig, UnixSocketMode, UnixSocketPath};
+
+        let unix_only = ApiConfigResolved::Enabled {
+            listeners: ApiListeners::UnixOnly(UnixSocketConfig {
+                path: UnixSocketPath::parse("/run/bt/cfg.sock").expect("uds"),
+                mode: UnixSocketMode::DEFAULT,
+            }),
+            scan_chunk_size: DEFAULT_SCAN_CHUNK_SIZE,
+            max_concurrent_searches: DEFAULT_MAX_CONCURRENT_SEARCHES,
+        };
+        let both = ApiConfigResolved::Enabled {
+            listeners: ApiListeners::Both {
+                tcp: "127.0.0.1:8080".parse().expect("tcp"),
+                unix: UnixSocketConfig {
+                    path: UnixSocketPath::parse("/run/bt/both.sock").expect("uds"),
+                    mode: UnixSocketMode::DEFAULT,
+                },
+            },
+            scan_chunk_size: DEFAULT_SCAN_CHUNK_SIZE,
+            max_concurrent_searches: DEFAULT_MAX_CONCURRENT_SEARCHES,
+        };
+        let tcp_only = ApiConfigResolved::Enabled {
+            listeners: ApiListeners::TcpOnly("127.0.0.1:8080".parse().expect("tcp")),
+            scan_chunk_size: DEFAULT_SCAN_CHUNK_SIZE,
+            max_concurrent_searches: DEFAULT_MAX_CONCURRENT_SEARCHES,
+        };
+
+        // 1. Explicit --socket wins over UnixOnly/Both and XDG_RUNTIME_DIR.
+        assert_eq!(
+            resolve_uds_socket_path(
+                Some(Path::new("/tmp/explicit.sock")),
+                &unix_only,
+                Some(OsStr::new("/run/user/1000")),
+            )
+            .expect("explicit"),
+            PathBuf::from("/tmp/explicit.sock")
+        );
+
+        // 2. Empty or NUL-containing --socket rejected with AppError::Usage (exit 2).
+        for bad in [Path::new(""), Path::new("/tmp/bad\0.sock")] {
+            let err =
+                resolve_uds_socket_path(Some(bad), &unix_only, None).expect_err("invalid --socket");
+            assert!(matches!(err, AppError::Usage(_)));
+            assert_eq!(err.exit_code_u8(), 2);
+        }
+
+        // 3. Config UnixOnly and Both win over XDG_RUNTIME_DIR.
+        assert_eq!(
+            resolve_uds_socket_path(None, &unix_only, Some(OsStr::new("/run/user/1000")))
+                .expect("unix_only"),
+            PathBuf::from("/run/bt/cfg.sock")
+        );
+        assert_eq!(
+            resolve_uds_socket_path(None, &both, Some(OsStr::new("/run/user/1000"))).expect("both"),
+            PathBuf::from("/run/bt/both.sock")
+        );
+
+        // 4. TcpOnly / Disabled fall back to absolute XDG_RUNTIME_DIR/btindexer/api.sock.
+        for no_uds_api in [&tcp_only, &ApiConfigResolved::Disabled] {
+            assert_eq!(
+                resolve_uds_socket_path(None, no_uds_api, Some(OsStr::new("/run/user/1000")))
+                    .expect("xdg_runtime_dir"),
+                PathBuf::from("/run/user/1000/btindexer/api.sock")
+            );
+            for bad_xdg in [None, Some(OsStr::new("")), Some(OsStr::new("relative/run"))] {
+                let err = resolve_uds_socket_path(None, no_uds_api, bad_xdg)
+                    .expect_err("no uds path available");
+                assert!(matches!(err, AppError::Usage(_)));
+                assert_eq!(err.exit_code_u8(), 2);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn online_validation_before_io_rejects_bad_query_and_hash_without_socket() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg_path = write_test_config(&dir, true);
+
+        let bad_search = Cli {
+            config: Some(cfg_path.clone()),
+            command: Command::Search {
+                query: "\"unclosed".to_owned(),
+                include_files: false,
+                limit: None,
+                format: SearchFormat::Text,
+                offline: false,
+                socket: None,
+            },
+        };
+        let err = run_cli_with_env(bad_search, &CliEnv::empty(), &mut Vec::new())
+            .await
+            .expect_err("bad query must fail before UDS resolution");
+        assert!(matches!(err, AppError::InvalidQuery(_)));
+        assert_eq!(err.exit_code_u8(), 2);
+
+        let bad_hash = Cli {
+            config: Some(cfg_path),
+            command: Command::Lookup {
+                hash: "not_hex".to_owned(),
+                format: OutputFormat::Json,
+                offline: false,
+                socket: None,
+            },
+        };
+        let err = run_cli_with_env(bad_hash, &CliEnv::empty(), &mut Vec::new())
+            .await
+            .expect_err("bad hash must fail before UDS resolution");
+        assert!(matches!(err, AppError::ParseHash(_)));
+        assert_eq!(err.exit_code_u8(), 2);
+    }
+
+    #[cfg(unix)]
+    async fn run_with_empty_env(cfg_path: &Path, command: Command) -> Vec<u8> {
+        let mut out = Vec::new();
+        run_cli_with_env(
+            Cli {
+                config: Some(cfg_path.to_path_buf()),
+                command,
+            },
+            &CliEnv::empty(),
+            &mut out,
+        )
+        .await
+        .expect("run_cli_with_env succeeds");
+        out
+    }
+
+    #[cfg(unix)]
+    fn online_query_commands(hash: &str, text: bool) -> [Command; 3] {
+        let search_fmt = if text {
+            SearchFormat::Text
+        } else {
+            SearchFormat::Ndjson
+        };
+        let out_fmt = if text {
+            OutputFormat::Text
+        } else {
+            OutputFormat::Json
+        };
+        [
+            Command::Search {
+                query: "ubuntu".to_owned(),
+                include_files: false,
+                limit: None,
+                format: search_fmt,
+                offline: false,
+                socket: None,
+            },
+            Command::Stats {
+                format: out_fmt,
+                offline: false,
+                socket: None,
+            },
+            Command::Lookup {
+                hash: hash.to_owned(),
+                format: out_fmt,
+                offline: false,
+                socket: None,
+            },
+        ]
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn online_search_stats_lookup_and_broken_pipe_against_live_api_server() {
+        let dir = TempDir::new().expect("tempdir");
+        let uds_dir = tempfile::Builder::new()
+            .prefix("btapp_")
+            .tempdir_in("/tmp")
+            .expect("short /tmp dir");
+        let sock_path = uds_dir.path().join("api.sock");
+        let cfg_path = dir.path().join("btindexer.textproto");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "storage {{\n  data_dir: \"{}\"\n}}\napi {{\n  listen_unix: \"{}\"\n}}\n",
+                dir.path().join("data").display(),
+                sock_path.display()
+            ),
+        )
+        .expect("write cfg");
+        let v1 = populate_single_torrent(&cfg_path);
+
+        let cfg = bt_config::load_from_file(&cfg_path)
+            .expect("load cfg")
+            .config;
+        let ApiConfigResolved::Enabled { listeners, .. } = &cfg.api else {
+            panic!("expected enabled api");
+        };
+        let bound = ApiServer::bind(listeners).await.expect("bind");
+        let (server_stop_tx, server_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            run_serve_search_only_with_shutdown(cfg, bound, async move {
+                let _ = server_stop_rx.await;
+                "SIGTERM"
+            })
+            .await
+        });
+
+        let [search_cmd, stats_cmd, lookup_cmd] = online_query_commands(&v1.to_string(), false);
+        let hit: TorrentDto =
+            serde_json::from_slice(&run_with_empty_env(&cfg_path, search_cmd).await)
+                .expect("search json");
+        assert_eq!(hit.name, "Ubuntu 24.04");
+
+        let stats_dto: StatsDto =
+            serde_json::from_slice(&run_with_empty_env(&cfg_path, stats_cmd).await)
+                .expect("stats json");
+        assert_eq!(stats_dto.store.torrent_count, 1);
+
+        let looked: TorrentDto =
+            serde_json::from_slice(&run_with_empty_env(&cfg_path, lookup_cmd).await)
+                .expect("lookup json");
+        assert_eq!(looked.name, "Ubuntu 24.04");
+
+        for cmd in online_query_commands(&v1.to_string(), true) {
+            let err = run_cli_with_env(
+                Cli {
+                    config: Some(cfg_path.clone()),
+                    command: cmd,
+                },
+                &CliEnv::empty(),
+                &mut BrokenPipeWriter,
+            )
+            .await
+            .expect_err("broken pipe expected");
+            assert!(matches!(err, AppError::BrokenPipe));
+            assert_eq!(err.exit_code_u8(), 0);
+        }
+
+        let _ = server_stop_tx.send(());
+        server_task
+            .await
+            .expect("join")
+            .expect("clean server shutdown");
     }
 }

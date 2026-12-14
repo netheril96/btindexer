@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::error::ParseHashError;
 
-/// `BitTorrent` DHT metadata indexer daemon and offline query CLI.
+/// `BitTorrent` DHT metadata indexer daemon and UDS/offline query CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(version, about)]
 pub struct Cli {
@@ -51,7 +51,7 @@ pub enum Command {
         #[arg(long)]
         search_only: bool,
     },
-    /// Stream matching torrents directly from `metadata.db` (safe concurrently with `serve`).
+    /// Search indexed torrents (queries the running daemon over UDS by default, or reads `metadata.db` with `--offline`).
     #[command(after_help = SEARCH_AFTER_HELP)]
     Search {
         /// Boolean substring query (implicit/explicit AND, OR, NOT, parentheses, and `"..."` quotes).
@@ -65,22 +65,40 @@ pub enum Command {
         /// Output format (`text` or `ndjson`).
         #[arg(long, value_enum, default_value_t = SearchFormat::Text)]
         format: SearchFormat,
+        /// Read `metadata.db` directly from disk instead of connecting over the Unix domain socket.
+        #[arg(long, conflicts_with = "socket")]
+        offline: bool,
+        /// Override the Unix domain socket path for online mode.
+        #[arg(long, value_name = "PATH", conflicts_with = "offline")]
+        socket: Option<PathBuf>,
     },
-    /// Look up a single torrent offline by 40-hex v1 or 64-hex v2 info-hash.
+    /// Look up a single torrent by 40-hex v1 or 64-hex v2 info-hash (online UDS by default, or `--offline`).
     Lookup {
         /// 40-character v1 or 64-character v2 hexadecimal info-hash.
         hash: String,
         /// Output format (`text` or `json`).
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
+        /// Read `metadata.db` and `derived/` directly from disk instead of connecting over the Unix domain socket.
+        #[arg(long, conflicts_with = "socket")]
+        offline: bool,
+        /// Override the Unix domain socket path for online mode.
+        #[arg(long, value_name = "PATH", conflicts_with = "offline")]
+        socket: Option<PathBuf>,
     },
     /// Rebuild the derived Fjall index from permanent `metadata.db`.
     RebuildDerived,
-    /// Print storage and derived-index statistics.
+    /// Print server, storage, and index statistics (online UDS by default, or `--offline`).
     Stats {
         /// Output format (`text` or `json`).
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
+        /// Read `metadata.db` and `derived/` directly from disk instead of connecting over the Unix domain socket.
+        #[arg(long, conflicts_with = "socket")]
+        offline: bool,
+        /// Override the Unix domain socket path for online mode.
+        #[arg(long, value_name = "PATH", conflicts_with = "offline")]
+        socket: Option<PathBuf>,
     },
     /// Configuration inspection commands.
     Config {
@@ -179,6 +197,8 @@ mod tests {
                 include_files: false,
                 limit: None,
                 format: SearchFormat::Text,
+                offline: false,
+                socket: None,
             }
         );
 
@@ -191,6 +211,7 @@ mod tests {
             "25",
             "--format",
             "ndjson",
+            "--offline",
         ])
         .expect("search with flags");
         assert_eq!(
@@ -200,6 +221,8 @@ mod tests {
                 include_files: true,
                 limit: Some(NonZeroUsize::new(25).expect("non-zero")),
                 format: SearchFormat::Ndjson,
+                offline: true,
+                socket: None,
             }
         );
     }
@@ -221,16 +244,28 @@ mod tests {
             Command::Lookup {
                 hash: hash.to_owned(),
                 format: OutputFormat::Text,
+                offline: false,
+                socket: None,
             }
         );
 
-        let lookup_json = Cli::try_parse_from(["btindexer", "lookup", hash, "--format", "json"])
-            .expect("lookup json");
+        let lookup_json = Cli::try_parse_from([
+            "btindexer",
+            "lookup",
+            hash,
+            "--format",
+            "json",
+            "--socket",
+            "/tmp/a.sock",
+        ])
+        .expect("lookup json");
         assert_eq!(
             lookup_json.command,
             Command::Lookup {
                 hash: hash.to_owned(),
                 format: OutputFormat::Json,
+                offline: false,
+                socket: Some(PathBuf::from("/tmp/a.sock")),
             }
         );
 
@@ -242,15 +277,20 @@ mod tests {
             stats_default.command,
             Command::Stats {
                 format: OutputFormat::Text,
+                offline: false,
+                socket: None,
             }
         );
 
         let stats_json =
-            Cli::try_parse_from(["btindexer", "stats", "--format", "json"]).expect("stats json");
+            Cli::try_parse_from(["btindexer", "stats", "--format", "json", "--offline"])
+                .expect("stats json");
         assert_eq!(
             stats_json.command,
             Command::Stats {
                 format: OutputFormat::Json,
+                offline: true,
+                socket: None,
             }
         );
 
@@ -273,6 +313,8 @@ mod tests {
             before.command,
             Command::Stats {
                 format: OutputFormat::Text,
+                offline: false,
+                socket: None,
             }
         );
 
@@ -428,18 +470,24 @@ mod tests {
                 include_files: false,
                 limit: None,
                 format: SearchFormat::Text,
+                offline: false,
+                socket: None,
             },
             Command::Search {
                 query: r#""Ubuntu 24.04" (iso OR sha256sums)"#.to_owned(),
                 include_files: false,
                 limit: None,
                 format: SearchFormat::Text,
+                offline: false,
+                socket: None,
             },
             Command::Search {
                 query: r#"dungeons and dragons NOT "a \"sample\"""#.to_owned(),
                 include_files: false,
                 limit: Some(NonZeroUsize::new(20).expect("non-zero")),
                 format: SearchFormat::Text,
+                offline: false,
+                socket: None,
             },
         ];
 
@@ -455,6 +503,71 @@ mod tests {
                     panic!("example query {query:?} failed bt-search parse: {e}")
                 });
             }
+        }
+    }
+
+    #[test]
+    fn clap_offline_and_socket_flags_parse_and_conflict_on_search_stats_lookup() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+
+        // `--socket` accepted cleanly for search, stats, lookup.
+        assert_eq!(
+            Cli::try_parse_from(["btindexer", "search", "ubuntu", "--socket", "/tmp/a.sock"])
+                .expect("search --socket")
+                .command,
+            Command::Search {
+                query: "ubuntu".to_owned(),
+                include_files: false,
+                limit: None,
+                format: SearchFormat::Text,
+                offline: false,
+                socket: Some(PathBuf::from("/tmp/a.sock")),
+            }
+        );
+        assert_eq!(
+            Cli::try_parse_from(["btindexer", "stats", "--socket", "/tmp/a.sock"])
+                .expect("stats --socket")
+                .command,
+            Command::Stats {
+                format: OutputFormat::Text,
+                offline: false,
+                socket: Some(PathBuf::from("/tmp/a.sock")),
+            }
+        );
+        assert_eq!(
+            Cli::try_parse_from(["btindexer", "lookup", hash, "--offline"])
+                .expect("lookup --offline")
+                .command,
+            Command::Lookup {
+                hash: hash.to_owned(),
+                format: OutputFormat::Text,
+                offline: true,
+                socket: None,
+            }
+        );
+
+        // `--offline` + `--socket` rejected as argument conflict across all three commands.
+        for args in [
+            vec![
+                "btindexer",
+                "search",
+                "ubuntu",
+                "--offline",
+                "--socket",
+                "/tmp/a.sock",
+            ],
+            vec!["btindexer", "stats", "--offline", "--socket", "/tmp/a.sock"],
+            vec![
+                "btindexer",
+                "lookup",
+                hash,
+                "--offline",
+                "--socket",
+                "/tmp/a.sock",
+            ],
+        ] {
+            let err = Cli::try_parse_from(args).expect_err("offline + socket must conflict");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
         }
     }
 }

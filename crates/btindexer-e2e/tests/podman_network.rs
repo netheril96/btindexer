@@ -901,7 +901,7 @@ fn verify_live_cli_and_offline_durability(
         podman,
         paths,
         images,
-        &["lookup", &bravo_v2, "--format", "json"],
+        &["lookup", "--offline", &bravo_v2, "--format", "json"],
     )?;
     let bravo_offline: TorrentDto = serde_json::from_str(&bravo_json).expect("offline lookup JSON");
     assert_eq!(bravo_offline.v2_hash.as_deref(), Some(bravo_v2.as_str()));
@@ -912,13 +912,13 @@ fn verify_live_cli_and_offline_durability(
         podman,
         paths,
         images,
-        &["lookup", &charlie_v1, "--format", "json"],
+        &["lookup", "--offline", &charlie_v1, "--format", "json"],
     )?;
     let c2_json = run_offline_btindexer(
         podman,
         paths,
         images,
-        &["lookup", &charlie_v2, "--format", "json"],
+        &["lookup", "--offline", &charlie_v2, "--format", "json"],
     )?;
     let c1: TorrentDto = serde_json::from_str(&c1_json).expect("offline charlie v1");
     let c2: TorrentDto = serde_json::from_str(&c2_json).expect("offline charlie v2");

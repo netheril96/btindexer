@@ -169,6 +169,18 @@ fn bin_config_dump_emits_valid_reparseable_textproto() {
     assert_eq!(reparsed.config.storage.data_dir, data_dir);
 }
 
+fn run_btindexer_json(args: &[&str]) -> serde_json::Value {
+    let out = btindexer_cmd().args(args).output().expect("run btindexer");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "expected exit 0 for {:?}, stderr: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("valid json stdout")
+}
+
 #[test]
 fn bin_populated_store_search_lookup_stats_and_rebuild_with_lock_contention() {
     let dir = temp_dir_with_spaces("btindexer bin store ");
@@ -179,94 +191,85 @@ fn bin_populated_store_search_lookup_stats_and_rebuild_with_lock_contention() {
     // Hold `<derived_dir>.lock` live while running concurrent search & stats!
     let live_store = populate_store(&cfg_path);
 
-    // 1. Concurrent `search "ubuntu NOT beta" --format ndjson`
-    let search_out = btindexer_cmd()
-        .args([
-            "--config",
-            cfg_str,
-            "search",
-            "ubuntu NOT beta",
-            "--include-files",
-            "--format",
-            "ndjson",
-        ])
-        .output()
-        .expect("run search");
-    assert_eq!(search_out.status.code(), Some(0));
-    let search_stdout = String::from_utf8(search_out.stdout).expect("utf8");
-    let lines: Vec<&str> = search_stdout.lines().collect();
-    assert_eq!(lines.len(), 1);
-    let hit: serde_json::Value = serde_json::from_str(lines[0]).expect("hit json");
+    // 1. Concurrent `search --offline "ubuntu NOT beta" --format ndjson`
+    let hit = run_btindexer_json(&[
+        "--config",
+        cfg_str,
+        "search",
+        "--offline",
+        "ubuntu NOT beta",
+        "--include-files",
+        "--format",
+        "ndjson",
+    ]);
     assert_eq!(hit["name"], "Ubuntu 24.04 LTS");
     assert_eq!(hit["files"].as_array().expect("files").len(), 2);
 
-    // 2. Concurrent `stats --format json` reports derived_locked=true
-    let stats_out = btindexer_cmd()
-        .args(["--config", cfg_str, "stats", "--format", "json"])
-        .output()
-        .expect("run stats");
-    assert_eq!(stats_out.status.code(), Some(0));
-    let stats_json: serde_json::Value =
-        serde_json::from_slice(&stats_out.stdout).expect("stats json");
+    // 2. Concurrent `stats --offline --format json` reports derived_locked=true
+    let stats_json = run_btindexer_json(&[
+        "--config",
+        cfg_str,
+        "stats",
+        "--offline",
+        "--format",
+        "json",
+    ]);
     assert_eq!(stats_json["mode"], "search_only");
     assert_eq!(stats_json["store"]["torrent_count"], 2);
     assert_eq!(stats_json["store"]["derived_locked"], true);
 
-    // 3. `rebuild-derived` and `lookup` fail with exit 1 while live_store holds lock
+    // 3. `rebuild-derived` and `lookup --offline` fail with exit 1 while live_store holds lock
     let rebuild_locked = btindexer_cmd()
         .args(["--config", cfg_str, "rebuild-derived"])
         .output()
         .expect("run rebuild locked");
     assert_eq!(rebuild_locked.status.code(), Some(1));
     assert_eq!(rebuild_locked.stdout, [] as [u8; 0]);
-    let locked_stderr = String::from_utf8_lossy(&rebuild_locked.stderr);
-    assert!(locked_stderr.contains("store lock"));
+    assert!(String::from_utf8_lossy(&rebuild_locked.stderr).contains("store lock"));
 
+    let v1_str = sample_v1().to_string();
+    let v2_str = sample_v2().to_string();
     let lookup_locked = btindexer_cmd()
-        .args(["--config", cfg_str, "lookup", &sample_v1().to_string()])
+        .args(["--config", cfg_str, "lookup", "--offline", &v1_str])
         .output()
         .expect("run lookup locked");
     assert_eq!(lookup_locked.status.code(), Some(1));
     assert_eq!(lookup_locked.stdout, [] as [u8; 0]);
-    let lookup_locked_stderr = String::from_utf8_lossy(&lookup_locked.stderr);
-    assert!(lookup_locked_stderr.contains("GET /v1/torrents/"));
+    assert!(String::from_utf8_lossy(&lookup_locked.stderr).contains("GET /v1/torrents/"));
 
-    // Release live store lock for offline commands.
     drop(live_store);
 
-    // 4. `lookup` v1, v2, and missing hash
-    let v1_out = btindexer_cmd()
-        .args([
-            "--config",
-            cfg_str,
-            "lookup",
-            &sample_v1().to_string(),
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run lookup v1");
-    assert_eq!(v1_out.status.code(), Some(0));
-    let v1_json: serde_json::Value = serde_json::from_slice(&v1_out.stdout).expect("v1 json");
+    // 4. `lookup --offline` v1, v2, and missing hash
+    let v1_json = run_btindexer_json(&[
+        "--config",
+        cfg_str,
+        "lookup",
+        "--offline",
+        &v1_str,
+        "--format",
+        "json",
+    ]);
     assert_eq!(v1_json["name"], "Ubuntu 24.04 LTS");
 
-    let v2_out = btindexer_cmd()
-        .args([
-            "--config",
-            cfg_str,
-            "lookup",
-            &sample_v2().to_string(),
-            "--format",
-            "json",
-        ])
-        .output()
-        .expect("run lookup v2");
-    assert_eq!(v2_out.status.code(), Some(0));
-    let v2_json: serde_json::Value = serde_json::from_slice(&v2_out.stdout).expect("v2 json");
+    let v2_json = run_btindexer_json(&[
+        "--config",
+        cfg_str,
+        "lookup",
+        "--offline",
+        &v2_str,
+        "--format",
+        "json",
+    ]);
     assert_eq!(v2_json["name"], "Ubuntu 24.10 beta");
 
     let missing_out = btindexer_cmd()
-        .args(["--config", cfg_str, "lookup", &missing_v1().to_string()])
+        .args([
+            "--config",
+            cfg_str,
+            "lookup",
+            "--offline",
+            &missing_v1().to_string(),
+        ])
         .output()
         .expect("run lookup missing");
     assert_eq!(missing_out.status.code(), Some(1));
@@ -309,31 +312,37 @@ fn bin_non_creating_offline_and_validation_before_io_exit_codes() {
         .expect("run serve search-only disabled");
     assert_eq!(search_only_disabled.status.code(), Some(2));
 
-    // 3. Invalid query / invalid hash on missing DB -> exit 2 & zero created files
+    // 3. Invalid query / invalid hash on missing DB (both offline and online) -> exit 2 & zero created files
     let bad_search = btindexer_cmd()
-        .args(["--config", cfg_str, "search", "\"unclosed"])
+        .args(["--config", cfg_str, "search", "--offline", "\"unclosed"])
         .output()
         .expect("run bad search");
     assert_eq!(bad_search.status.code(), Some(2));
     assert!(!data_dir.exists());
 
     let bad_hash = btindexer_cmd()
-        .args(["--config", cfg_str, "lookup", "not_hex"])
+        .args(["--config", cfg_str, "lookup", "--offline", "not_hex"])
         .output()
         .expect("run bad lookup");
     assert_eq!(bad_hash.status.code(), Some(2));
     assert!(!data_dir.exists());
 
-    // 4. Valid lookup / stats on missing DB -> exit 1 & zero created files
+    // 4. Valid offline lookup / stats on missing DB -> exit 1 & zero created files
     let missing_db_lookup = btindexer_cmd()
-        .args(["--config", cfg_str, "lookup", &sample_v1().to_string()])
+        .args([
+            "--config",
+            cfg_str,
+            "lookup",
+            "--offline",
+            &sample_v1().to_string(),
+        ])
         .output()
         .expect("run missing db lookup");
     assert_eq!(missing_db_lookup.status.code(), Some(1));
     assert!(!data_dir.exists());
 
     let missing_db_stats = btindexer_cmd()
-        .args(["--config", cfg_str, "stats"])
+        .args(["--config", cfg_str, "stats", "--offline"])
         .output()
         .expect("run missing db stats");
     assert_eq!(missing_db_stats.status.code(), Some(1));
@@ -539,6 +548,227 @@ fn bin_serve_search_only_aborts_fast_when_locked_or_derived_missing() {
         missing_stderr.contains("rebuild-derived"),
         "expected rebuild-derived hint on stderr, got:\n{missing_stderr}"
     );
+}
+
+#[cfg(unix)]
+fn wait_for_uds_healthz(uds_path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(resp) = send_http_request_uds(
+            uds_path,
+            "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        ) && resp.starts_with("HTTP/1.1 200 OK")
+            && resp.contains(r#"{"status":"ok"}"#)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for UDS /healthz at {}",
+            uds_path.display()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn bin_online_uds_search_stats_lookup_socket_override_and_zero_flag_discovery() {
+    let dir = temp_dir_with_spaces("btindexer online uds ");
+    let data_dir = dir.path().join("data");
+    let uds_dir = tempfile::Builder::new()
+        .prefix("bti_on_")
+        .tempdir_in("/tmp")
+        .expect("short /tmp dir");
+    let uds_path = uds_dir.path().join("api.sock");
+
+    let xdg_root = dir.path().join("xdg");
+    let xdg_app_dir = xdg_root.join("btindexer");
+    fs::create_dir_all(&xdg_app_dir).expect("mkdir xdg");
+    let cfg_path = xdg_app_dir.join("btindexer.textproto");
+    fs::write(
+        &cfg_path,
+        format!(
+            "storage {{\n  data_dir: \"{}\"\n}}\napi {{\n  listen_unix: \"{}\"\n}}\n",
+            data_dir.display(),
+            uds_path.display()
+        ),
+    )
+    .expect("write xdg cfg");
+    let live = populate_store(&cfg_path);
+    drop(live);
+
+    let child = btindexer_cmd()
+        .args([
+            "--config",
+            cfg_path.to_str().expect("utf8 cfg"),
+            "serve",
+            "--search-only",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve");
+    let mut child_guard = ChildGuard::new(child);
+    wait_for_uds_healthz(&uds_path);
+
+    let cfg_str = cfg_path.to_str().expect("utf8");
+    let v1_str = sample_v1().to_string();
+    let v2_str = sample_v2().to_string();
+
+    // 1. Default online mode with `--config`: search, stats, lookup (v1, v2, missing).
+    let hit = run_btindexer_json(&[
+        "--config",
+        cfg_str,
+        "search",
+        "ubuntu NOT beta",
+        "--include-files",
+        "--format",
+        "ndjson",
+    ]);
+    assert_eq!(hit["name"], "Ubuntu 24.04 LTS");
+    assert_eq!(hit["files"].as_array().expect("files").len(), 2);
+
+    let stats_json = run_btindexer_json(&["--config", cfg_str, "stats", "--format", "json"]);
+    assert_eq!(stats_json["store"]["torrent_count"], 2);
+
+    let v2_json = run_btindexer_json(&["--config", cfg_str, "lookup", &v2_str, "--format", "json"]);
+    assert_eq!(v2_json["name"], "Ubuntu 24.10 beta");
+
+    let lookup_missing = btindexer_cmd()
+        .args(["--config", cfg_str, "lookup", &missing_v1().to_string()])
+        .output()
+        .expect("online lookup missing");
+    assert_eq!(lookup_missing.status.code(), Some(1));
+
+    // 2. Zero-flag discovery via XDG_CONFIG_HOME (no --config, no --socket, no --offline).
+    let zero_flag_lookup = btindexer_cmd()
+        .env("XDG_CONFIG_HOME", &xdg_root)
+        .args(["lookup", &v1_str, "--format", "json"])
+        .output()
+        .expect("zero-flag lookup");
+    assert_eq!(zero_flag_lookup.status.code(), Some(0));
+    let v1_json: serde_json::Value =
+        serde_json::from_slice(&zero_flag_lookup.stdout).expect("zero-flag v1");
+    assert_eq!(v1_json["name"], "Ubuntu 24.04 LTS");
+
+    // 3. Explicit `--socket <PATH>` override with disabled-API config.
+    let disabled_cfg = write_config(dir.path(), &data_dir, None, None, true);
+    let override_json = run_btindexer_json(&[
+        "--config",
+        disabled_cfg.to_str().expect("utf8"),
+        "stats",
+        "--socket",
+        uds_path.to_str().expect("utf8"),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(override_json["store"]["torrent_count"], 2);
+
+    let pid_str = child_guard.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid_str])
+            .status()
+            .expect("kill")
+            .success()
+    );
+    assert_eq!(child_guard.wait_status().code(), Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn bin_online_uds_xdg_runtime_dir_fallback_and_fail_fast_errors() {
+    let dir = temp_dir_with_spaces("btindexer xdg runtime ");
+    let data_dir = dir.path().join("data");
+    let runtime_dir = tempfile::Builder::new()
+        .prefix("bti_rt_")
+        .tempdir_in("/tmp")
+        .expect("short /tmp dir");
+    let sock_path = runtime_dir.path().join("btindexer").join("api.sock");
+    let cfg_path = write_config(dir.path(), &data_dir, None, Some(&sock_path), false);
+    let live = populate_store(&cfg_path);
+    drop(live);
+
+    let child = btindexer_cmd()
+        .args([
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+            "serve",
+            "--search-only",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve");
+    let mut child_guard = ChildGuard::new(child);
+    wait_for_uds_healthz(&sock_path);
+
+    // 1. XDG_RUNTIME_DIR fallback when config has no UDS listener.
+    let disabled_dir = dir.path().join("disabled_cfg");
+    fs::create_dir_all(&disabled_dir).expect("mkdir disabled_cfg");
+    let disabled_cfg = write_config(&disabled_dir, &data_dir, None, None, true);
+    let xdg_rt_out = btindexer_cmd()
+        .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .args([
+            "--config",
+            disabled_cfg.to_str().expect("utf8"),
+            "stats",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("stats via XDG_RUNTIME_DIR");
+    assert_eq!(xdg_rt_out.status.code(), Some(0));
+    let stats_json: serde_json::Value =
+        serde_json::from_slice(&xdg_rt_out.stdout).expect("stats json");
+    assert_eq!(stats_json["store"]["torrent_count"], 2);
+
+    // Stop server so UDS becomes unreachable.
+    let pid_str = child_guard.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid_str])
+            .status()
+            .expect("kill")
+            .success()
+    );
+    assert_eq!(child_guard.wait_status().code(), Some(0));
+
+    // 2. Unreachable UDS fails fast (exit 1) with no silent disk fallback and actionable hints.
+    let unreachable = btindexer_cmd()
+        .args(["--config", cfg_path.to_str().expect("utf8"), "stats"])
+        .output()
+        .expect("unreachable UDS stats");
+    assert_eq!(unreachable.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&unreachable.stderr);
+    assert!(stderr.contains("--socket"), "got:\n{stderr}");
+    assert!(stderr.contains("--offline"), "got:\n{stderr}");
+
+    // 3. Contradictory `--offline --socket`, empty `--socket ""`, and online invalid query/hash -> exit 2.
+    let conflict = btindexer_cmd()
+        .args(["stats", "--offline", "--socket", "/tmp/a.sock"])
+        .output()
+        .expect("offline + socket");
+    assert_eq!(conflict.status.code(), Some(2));
+
+    let empty_socket = btindexer_cmd()
+        .args(["stats", "--socket", ""])
+        .output()
+        .expect("empty socket");
+    assert_eq!(empty_socket.status.code(), Some(2));
+
+    let bad_query = btindexer_cmd()
+        .args(["search", "\"unclosed"])
+        .output()
+        .expect("online bad query");
+    assert_eq!(bad_query.status.code(), Some(2));
+
+    let bad_hash = btindexer_cmd()
+        .args(["lookup", "not_hex"])
+        .output()
+        .expect("online bad hash");
+    assert_eq!(bad_hash.status.code(), Some(2));
 }
 
 #[test]
