@@ -444,3 +444,40 @@ fn bin_live_serve_search_only_tcp_and_uds_handles_sigterm_cleanly() {
         "UDS socket must be unlinked after SIGTERM shutdown"
     );
 }
+
+#[test]
+fn bin_search_help_renders_query_syntax_cheat_sheet() {
+    let output = Command::new(BIN)
+        .args(["search", "--help"])
+        .output()
+        .expect("run search --help");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.stderr, [] as [u8; 0]);
+
+    let stdout = String::from_utf8(output.stdout).expect("utf8 help stdout");
+    for expected in [
+        "Usage: btindexer search",
+        "Query syntax:",
+        "Case-insensitive literal substring match",
+        "stored file paths",
+        "implicit AND",
+        "(...) > NOT > AND / space > OR",
+        "Lowercase and, or, not",
+        "Must start after start/whitespace/( and end before",
+        "end/whitespace/).",
+        r#"\" and \\"#,
+        "ASCII control chars are rejected (except whitespace outside",
+        "4 KiB",
+        "depth: 32",
+        "terms: 64",
+        "Examples:",
+        "btindexer search 'ubuntu 24.04 NOT beta'",
+        r#"btindexer search '"Ubuntu 24.04" (iso OR sha256sums)'"#,
+        r#"btindexer search 'dungeons and dragons NOT "a \"sample\""' --limit 20"#,
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "missing {expected:?} in search --help output:\n{stdout}"
+        );
+    }
+}

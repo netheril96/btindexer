@@ -21,6 +21,27 @@ pub struct Cli {
     pub command: Command,
 }
 
+const SEARCH_AFTER_HELP: &str = r#"Query syntax:
+  Matching:    Case-insensitive literal substring match across torrent name
+               and stored file paths. No regex or wildcards; punctuation
+               (-, *, :, .) is literal.
+  Terms:       Whitespace separates terms with implicit AND.
+  Operators:   Uppercase AND, OR, NOT and (...) grouping.
+               Precedence: (...) > NOT > AND / space > OR.
+               Lowercase and, or, not are matched as literal terms.
+  Quotes:      "..." matches literal spaces, parentheses, or operator keywords.
+               Must start after start/whitespace/( and end before
+               end/whitespace/). Only \" and \\ escapes are allowed inside
+               quotes; "" is rejected.
+  Limits:      ASCII control chars are rejected (except whitespace outside
+               quotes). Max query length: 4 KiB; max ( / NOT depth: 32;
+               max terms: 64.
+
+Examples:
+  btindexer search 'ubuntu 24.04 NOT beta'
+  btindexer search '"Ubuntu 24.04" (iso OR sha256sums)'
+  btindexer search 'dungeons and dragons NOT "a \"sample\""' --limit 20"#;
+
 /// Top-level `btindexer` subcommands.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Command {
@@ -31,6 +52,7 @@ pub enum Command {
         search_only: bool,
     },
     /// Stream matching torrents directly from `metadata.db` (safe concurrently with `serve`).
+    #[command(after_help = SEARCH_AFTER_HELP)]
     Search {
         /// Boolean substring query (implicit/explicit AND, OR, NOT, parentheses, and `"..."` quotes).
         query: String,
@@ -324,5 +346,115 @@ mod tests {
             parse_lookup_hash(&utf8_40_bytes).expect_err("utf8 40 bytes"),
             ParseHashError::InvalidHex(HexParseError::InvalidHexChar { index: 0, .. })
         ));
+    }
+
+    fn split_posix_single_quoted(line: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        let mut current = String::new();
+        let mut in_token = false;
+        let mut in_single_quote = false;
+
+        for ch in line.chars() {
+            if in_single_quote {
+                if ch == '\'' {
+                    in_single_quote = false;
+                } else {
+                    current.push(ch);
+                }
+            } else if ch == '\'' {
+                in_single_quote = true;
+                in_token = true;
+            } else if ch.is_whitespace() {
+                if in_token {
+                    args.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            } else {
+                current.push(ch);
+                in_token = true;
+            }
+        }
+        assert!(!in_single_quote, "unclosed single quote in {line:?}");
+        if in_token {
+            args.push(current);
+        }
+        args
+    }
+
+    #[test]
+    fn clap_search_help_renders_query_syntax_and_valid_examples() {
+        let err = Cli::try_parse_from(["btindexer", "search", "--help"])
+            .expect_err("search --help displays help");
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+
+        let help = err.to_string();
+        for expected in [
+            "Query syntax:",
+            "Case-insensitive literal substring match",
+            "stored file paths",
+            "No regex or wildcards",
+            "implicit AND",
+            "Uppercase AND, OR, NOT",
+            "(...) > NOT > AND / space > OR",
+            "Lowercase and, or, not",
+            "Must start after start/whitespace/( and end before",
+            "end/whitespace/).",
+            r#"\" and \\"#,
+            r#""" is rejected"#,
+            "ASCII control chars are rejected (except whitespace outside",
+            "4 KiB",
+            "max ( / NOT depth: 32",
+            "max terms: 64",
+            "Examples:",
+            "btindexer search 'ubuntu 24.04 NOT beta'",
+            r#"btindexer search '"Ubuntu 24.04" (iso OR sha256sums)'"#,
+            r#"btindexer search 'dungeons and dragons NOT "a \"sample\""' --limit 20"#,
+        ] {
+            assert!(help.contains(expected), "missing {expected:?} in:\n{help}");
+        }
+
+        // Extract every `btindexer search ...` example directly from SEARCH_AFTER_HELP,
+        // split its POSIX single-quoted arguments, parse via clap, and validate with bt-search.
+        let example_lines: Vec<&str> = SEARCH_AFTER_HELP
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("btindexer search "))
+            .collect();
+        assert_eq!(example_lines.len(), 3);
+
+        let expected_commands = [
+            Command::Search {
+                query: "ubuntu 24.04 NOT beta".to_owned(),
+                include_files: false,
+                limit: None,
+                format: SearchFormat::Text,
+            },
+            Command::Search {
+                query: r#""Ubuntu 24.04" (iso OR sha256sums)"#.to_owned(),
+                include_files: false,
+                limit: None,
+                format: SearchFormat::Text,
+            },
+            Command::Search {
+                query: r#"dungeons and dragons NOT "a \"sample\"""#.to_owned(),
+                include_files: false,
+                limit: Some(NonZeroUsize::new(20).expect("non-zero")),
+                format: SearchFormat::Text,
+            },
+        ];
+
+        for (line, expected_cmd) in example_lines.iter().zip(expected_commands) {
+            let argv = split_posix_single_quoted(line);
+            let parsed_cli = Cli::try_parse_from(&argv)
+                .unwrap_or_else(|e| panic!("example {line:?} failed clap parse: {e}"));
+            assert_eq!(parsed_cli.config, None);
+            assert_eq!(parsed_cli.command, expected_cmd);
+
+            if let Command::Search { query, .. } = parsed_cli.command {
+                bt_search::ParsedQuery::parse(&query).unwrap_or_else(|e| {
+                    panic!("example query {query:?} failed bt-search parse: {e}")
+                });
+            }
+        }
     }
 }
