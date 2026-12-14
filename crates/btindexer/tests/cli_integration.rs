@@ -43,6 +43,15 @@ impl Drop for ChildGuard {
     }
 }
 
+fn btindexer_cmd() -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.env_remove("BTINDEXER_CONFIG")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("HOME")
+        .env_remove("XDG_RUNTIME_DIR");
+    cmd
+}
+
 fn temp_dir_with_spaces(prefix: &str) -> TempDir {
     tempfile::Builder::new()
         .prefix(prefix)
@@ -144,7 +153,7 @@ fn bin_config_dump_emits_valid_reparseable_textproto() {
     let data_dir = dir.path().join("store data");
     let cfg_path = write_config(dir.path(), &data_dir, None, None, false);
 
-    let output = Command::new(BIN)
+    let output = btindexer_cmd()
         .args([
             "--config",
             cfg_path.to_str().expect("utf8"),
@@ -171,7 +180,7 @@ fn bin_populated_store_search_lookup_stats_and_rebuild_with_lock_contention() {
     let live_store = populate_store(&cfg_path);
 
     // 1. Concurrent `search "ubuntu NOT beta" --format ndjson`
-    let search_out = Command::new(BIN)
+    let search_out = btindexer_cmd()
         .args([
             "--config",
             cfg_str,
@@ -192,7 +201,7 @@ fn bin_populated_store_search_lookup_stats_and_rebuild_with_lock_contention() {
     assert_eq!(hit["files"].as_array().expect("files").len(), 2);
 
     // 2. Concurrent `stats --format json` reports derived_locked=true
-    let stats_out = Command::new(BIN)
+    let stats_out = btindexer_cmd()
         .args(["--config", cfg_str, "stats", "--format", "json"])
         .output()
         .expect("run stats");
@@ -204,7 +213,7 @@ fn bin_populated_store_search_lookup_stats_and_rebuild_with_lock_contention() {
     assert_eq!(stats_json["store"]["derived_locked"], true);
 
     // 3. `rebuild-derived` and `lookup` fail with exit 1 while live_store holds lock
-    let rebuild_locked = Command::new(BIN)
+    let rebuild_locked = btindexer_cmd()
         .args(["--config", cfg_str, "rebuild-derived"])
         .output()
         .expect("run rebuild locked");
@@ -213,7 +222,7 @@ fn bin_populated_store_search_lookup_stats_and_rebuild_with_lock_contention() {
     let locked_stderr = String::from_utf8_lossy(&rebuild_locked.stderr);
     assert!(locked_stderr.contains("store lock"));
 
-    let lookup_locked = Command::new(BIN)
+    let lookup_locked = btindexer_cmd()
         .args(["--config", cfg_str, "lookup", &sample_v1().to_string()])
         .output()
         .expect("run lookup locked");
@@ -226,7 +235,7 @@ fn bin_populated_store_search_lookup_stats_and_rebuild_with_lock_contention() {
     drop(live_store);
 
     // 4. `lookup` v1, v2, and missing hash
-    let v1_out = Command::new(BIN)
+    let v1_out = btindexer_cmd()
         .args([
             "--config",
             cfg_str,
@@ -241,7 +250,7 @@ fn bin_populated_store_search_lookup_stats_and_rebuild_with_lock_contention() {
     let v1_json: serde_json::Value = serde_json::from_slice(&v1_out.stdout).expect("v1 json");
     assert_eq!(v1_json["name"], "Ubuntu 24.04 LTS");
 
-    let v2_out = Command::new(BIN)
+    let v2_out = btindexer_cmd()
         .args([
             "--config",
             cfg_str,
@@ -256,7 +265,7 @@ fn bin_populated_store_search_lookup_stats_and_rebuild_with_lock_contention() {
     let v2_json: serde_json::Value = serde_json::from_slice(&v2_out.stdout).expect("v2 json");
     assert_eq!(v2_json["name"], "Ubuntu 24.10 beta");
 
-    let missing_out = Command::new(BIN)
+    let missing_out = btindexer_cmd()
         .args(["--config", cfg_str, "lookup", &missing_v1().to_string()])
         .output()
         .expect("run lookup missing");
@@ -265,7 +274,7 @@ fn bin_populated_store_search_lookup_stats_and_rebuild_with_lock_contention() {
     assert_ne!(missing_out.stderr, [] as [u8; 0]);
 
     // 5. Offline `rebuild-derived` succeeds
-    let rebuild_ok = Command::new(BIN)
+    let rebuild_ok = btindexer_cmd()
         .args(["--config", cfg_str, "rebuild-derived"])
         .output()
         .expect("run rebuild ok");
@@ -283,7 +292,7 @@ fn bin_non_creating_offline_and_validation_before_io_exit_codes() {
     let cfg_str = cfg_path.to_str().expect("utf8 cfg");
 
     // 1. Missing --config -> exit 2
-    let missing_cfg = Command::new(BIN)
+    let missing_cfg = btindexer_cmd()
         .args([
             "--config",
             dir.path().join("missing.textproto").to_str().expect("utf8"),
@@ -294,21 +303,21 @@ fn bin_non_creating_offline_and_validation_before_io_exit_codes() {
     assert_eq!(missing_cfg.status.code(), Some(2));
 
     // 2. serve --search-only with disable_api: true -> exit 2
-    let search_only_disabled = Command::new(BIN)
+    let search_only_disabled = btindexer_cmd()
         .args(["--config", cfg_str, "serve", "--search-only"])
         .output()
         .expect("run serve search-only disabled");
     assert_eq!(search_only_disabled.status.code(), Some(2));
 
     // 3. Invalid query / invalid hash on missing DB -> exit 2 & zero created files
-    let bad_search = Command::new(BIN)
+    let bad_search = btindexer_cmd()
         .args(["--config", cfg_str, "search", "\"unclosed"])
         .output()
         .expect("run bad search");
     assert_eq!(bad_search.status.code(), Some(2));
     assert!(!data_dir.exists());
 
-    let bad_hash = Command::new(BIN)
+    let bad_hash = btindexer_cmd()
         .args(["--config", cfg_str, "lookup", "not_hex"])
         .output()
         .expect("run bad lookup");
@@ -316,14 +325,14 @@ fn bin_non_creating_offline_and_validation_before_io_exit_codes() {
     assert!(!data_dir.exists());
 
     // 4. Valid lookup / stats on missing DB -> exit 1 & zero created files
-    let missing_db_lookup = Command::new(BIN)
+    let missing_db_lookup = btindexer_cmd()
         .args(["--config", cfg_str, "lookup", &sample_v1().to_string()])
         .output()
         .expect("run missing db lookup");
     assert_eq!(missing_db_lookup.status.code(), Some(1));
     assert!(!data_dir.exists());
 
-    let missing_db_stats = Command::new(BIN)
+    let missing_db_stats = btindexer_cmd()
         .args(["--config", cfg_str, "stats"])
         .output()
         .expect("run missing db stats");
@@ -380,7 +389,7 @@ fn bin_live_serve_search_only_tcp_and_uds_handles_sigterm_cleanly() {
     let live_store = populate_store(&cfg_path);
     drop(live_store);
 
-    let child = Command::new(BIN)
+    let child = btindexer_cmd()
         .args([
             "--config",
             cfg_path.to_str().expect("utf8 cfg"),
@@ -471,7 +480,7 @@ fn bin_live_serve_search_only_tcp_and_uds_handles_sigterm_cleanly() {
 
 #[test]
 fn bin_search_help_renders_query_syntax_cheat_sheet() {
-    let output = Command::new(BIN)
+    let output = btindexer_cmd()
         .args(["search", "--help"])
         .output()
         .expect("run search --help");
@@ -764,4 +773,167 @@ fn static_deploy_quadlet_and_config_are_valid() {
             ..
         } if unix.path.as_str() == "/run/btindexer/api.sock" && unix.mode.get() == 0o600
     ));
+}
+
+fn parse_dumped_data_dir(output: std::process::Output) -> PathBuf {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "expected exit 0, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    bt_config::load_from_str(&stdout)
+        .expect("dumped textproto parses")
+        .config
+        .storage
+        .data_dir
+}
+
+#[test]
+fn bin_config_dump_discovers_env_xdg_home_and_explicit_overrides() {
+    let dir = temp_dir_with_spaces("btindexer bin discovery ");
+
+    let explicit_data = dir.path().join("explicit data");
+    let explicit_cfg = write_config(dir.path(), &explicit_data, None, None, true);
+
+    let env_dir = dir.path().join("env cfg");
+    fs::create_dir_all(&env_dir).expect("mkdir env");
+    let env_data = dir.path().join("env data");
+    let env_cfg = write_config(&env_dir, &env_data, None, None, true);
+
+    let xdg_root = dir.path().join("xdg root");
+    let xdg_app_dir = xdg_root.join("btindexer");
+    fs::create_dir_all(&xdg_app_dir).expect("mkdir xdg");
+    let xdg_data = dir.path().join("xdg data");
+    fs::write(
+        xdg_app_dir.join("btindexer.textproto"),
+        format!("storage {{\n  data_dir: \"{}\"\n}}\n", xdg_data.display()),
+    )
+    .expect("write xdg cfg");
+
+    let home_root = dir.path().join("home root");
+    let home_app_dir = home_root.join(".config").join("btindexer");
+    fs::create_dir_all(&home_app_dir).expect("mkdir home");
+    let home_data = dir.path().join("home data");
+    fs::write(
+        home_app_dir.join("btindexer.textproto"),
+        format!("storage {{\n  data_dir: \"{}\"\n}}\n", home_data.display()),
+    )
+    .expect("write home cfg");
+
+    // 1. Explicit --config overrides BTINDEXER_CONFIG and XDG_CONFIG_HOME.
+    let out = btindexer_cmd()
+        .env("BTINDEXER_CONFIG", &env_cfg)
+        .env("XDG_CONFIG_HOME", &xdg_root)
+        .env("HOME", &home_root)
+        .args([
+            "--config",
+            explicit_cfg.to_str().expect("utf8"),
+            "config",
+            "dump",
+        ])
+        .output()
+        .expect("explicit override");
+    assert_eq!(parse_dumped_data_dir(out), explicit_data);
+
+    // 2. BTINDEXER_CONFIG valid -> loads env config.
+    let out = btindexer_cmd()
+        .env("BTINDEXER_CONFIG", &env_cfg)
+        .env("XDG_CONFIG_HOME", &xdg_root)
+        .env("HOME", &home_root)
+        .args(["config", "dump"])
+        .output()
+        .expect("valid BTINDEXER_CONFIG");
+    assert_eq!(parse_dumped_data_dir(out), env_data);
+
+    // 3. XDG_CONFIG_HOME/btindexer/btindexer.textproto valid -> loads XDG config.
+    let out = btindexer_cmd()
+        .env("XDG_CONFIG_HOME", &xdg_root)
+        .env("HOME", &home_root)
+        .args(["config", "dump"])
+        .output()
+        .expect("valid XDG_CONFIG_HOME");
+    assert_eq!(parse_dumped_data_dir(out), xdg_data);
+
+    // 4. HOME/.config/btindexer/btindexer.textproto used when XDG_CONFIG_HOME is unset or relative.
+    let out_unset = btindexer_cmd()
+        .env("HOME", &home_root)
+        .args(["config", "dump"])
+        .output()
+        .expect("HOME with unset XDG");
+    assert_eq!(parse_dumped_data_dir(out_unset), home_data);
+
+    let out_rel = btindexer_cmd()
+        .env("XDG_CONFIG_HOME", "relative/xdg")
+        .env("HOME", &home_root)
+        .args(["config", "dump"])
+        .output()
+        .expect("HOME with relative XDG");
+    assert_eq!(parse_dumped_data_dir(out_rel), home_data);
+}
+
+#[test]
+fn bin_config_dump_fails_fast_on_missing_env_malformed_xdg_and_dangling_symlink() {
+    let dir = temp_dir_with_spaces("btindexer bin cfg err ");
+
+    let xdg_root = dir.path().join("valid xdg");
+    let xdg_app_dir = xdg_root.join("btindexer");
+    fs::create_dir_all(&xdg_app_dir).expect("mkdir xdg");
+    fs::write(
+        xdg_app_dir.join("btindexer.textproto"),
+        format!(
+            "storage {{\n  data_dir: \"{}\"\n}}\n",
+            dir.path().join("data").display()
+        ),
+    )
+    .expect("write valid xdg cfg");
+
+    // 1. Missing BTINDEXER_CONFIG -> exit 2 (never falls back to XDG).
+    let missing_env = btindexer_cmd()
+        .env("BTINDEXER_CONFIG", dir.path().join("missing.textproto"))
+        .env("XDG_CONFIG_HOME", &xdg_root)
+        .args(["config", "dump"])
+        .output()
+        .expect("missing BTINDEXER_CONFIG");
+    assert_eq!(missing_env.status.code(), Some(2));
+    assert_eq!(missing_env.stdout, [] as [u8; 0]);
+
+    // 2. Malformed XDG config -> exit 2 (fail-fast).
+    let bad_xdg_root = dir.path().join("bad xdg");
+    let bad_xdg_app_dir = bad_xdg_root.join("btindexer");
+    fs::create_dir_all(&bad_xdg_app_dir).expect("mkdir bad xdg");
+    fs::write(
+        bad_xdg_app_dir.join("btindexer.textproto"),
+        "unknown_field: 1\n",
+    )
+    .expect("write malformed xdg cfg");
+    let bad_xdg_out = btindexer_cmd()
+        .env("XDG_CONFIG_HOME", &bad_xdg_root)
+        .args(["config", "dump"])
+        .output()
+        .expect("malformed XDG config");
+    assert_eq!(bad_xdg_out.status.code(), Some(2));
+    assert_eq!(bad_xdg_out.stdout, [] as [u8; 0]);
+
+    // 3. Dangling symlink at XDG config path -> exit 2 (fail-fast).
+    #[cfg(unix)]
+    {
+        let symlink_xdg_root = dir.path().join("symlink xdg");
+        let symlink_xdg_app_dir = symlink_xdg_root.join("btindexer");
+        fs::create_dir_all(&symlink_xdg_app_dir).expect("mkdir symlink xdg");
+        std::os::unix::fs::symlink(
+            dir.path().join("nonexistent_target.textproto"),
+            symlink_xdg_app_dir.join("btindexer.textproto"),
+        )
+        .expect("create dangling symlink");
+
+        let symlink_out = btindexer_cmd()
+            .env("XDG_CONFIG_HOME", &symlink_xdg_root)
+            .args(["config", "dump"])
+            .output()
+            .expect("dangling symlink XDG config");
+        assert_eq!(symlink_out.status.code(), Some(2));
+        assert_eq!(symlink_out.stdout, [] as [u8; 0]);
+    }
 }

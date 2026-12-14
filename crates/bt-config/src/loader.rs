@@ -1,6 +1,7 @@
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use prost_reflect::text_format::FormatOptions;
 use prost_reflect::{DynamicMessage, MessageDescriptor, ReflectMessage, Value};
@@ -14,11 +15,144 @@ use crate::resolved::{ResolvedConfig, resolve_storage_paths, resolve_with_resour
 /// Maximum accepted configuration file size (`4 MiB`).
 pub const MAX_CONFIG_BYTES: usize = 4 * 1024 * 1024;
 
+/// Environment variable overriding default configuration discovery.
+pub const CONFIG_ENV_VAR: &str = "BTINDEXER_CONFIG";
+
+/// Default configuration filename searched under user and system config directories.
+pub const DEFAULT_CONFIG_FILENAME: &str = "btindexer.textproto";
+
+/// System-wide and container default configuration file path.
+pub const SYSTEM_CONFIG_PATH: &str = "/etc/btindexer/btindexer.textproto";
+
 /// Combined result of loading configuration and probing host resources.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadOutcome {
     pub config: ResolvedConfig,
     pub host: HostResources,
+}
+
+/// Origin of a loaded configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigSource {
+    /// Loaded from an explicit `--config <PATH>` argument.
+    Explicit(PathBuf),
+    /// Loaded from the `BTINDEXER_CONFIG` environment variable.
+    EnvVar(PathBuf),
+    /// Discovered at a standard default configuration path.
+    Discovered(PathBuf),
+    /// No configuration file present; resolved from built-in hardware auto-tuned defaults.
+    BuiltinDefaults,
+}
+
+fn non_empty_absolute_path(raw: Option<&OsStr>) -> Option<&Path> {
+    let val = raw?;
+    if val.is_empty() {
+        return None;
+    }
+    let path = Path::new(val);
+    path.is_absolute().then_some(path)
+}
+
+/// Builds the ordered list of default configuration file candidates.
+///
+/// Order:
+/// 1. `$XDG_CONFIG_HOME/btindexer/btindexer.textproto` when `xdg_config_home` is non-empty and
+///    absolute; otherwise `$HOME/.config/btindexer/btindexer.textproto` when `home` is non-empty
+///    and absolute.
+/// 2. [`SYSTEM_CONFIG_PATH`] (`/etc/btindexer/btindexer.textproto`).
+#[must_use]
+pub fn default_config_candidates(
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(2);
+    if let Some(xdg) = non_empty_absolute_path(xdg_config_home) {
+        candidates.push(xdg.join("btindexer").join(DEFAULT_CONFIG_FILENAME));
+    } else if let Some(home_dir) = non_empty_absolute_path(home) {
+        candidates.push(
+            home_dir
+                .join(".config")
+                .join("btindexer")
+                .join(DEFAULT_CONFIG_FILENAME),
+        );
+    }
+    candidates.push(PathBuf::from(SYSTEM_CONFIG_PATH));
+    candidates
+}
+
+/// Resolves and loads configuration across `--config`, `BTINDEXER_CONFIG`, default candidate
+/// paths, and built-in defaults using a custom [`HostProbe`].
+///
+/// Precedence:
+/// 1. `explicit` (`--config <PATH>`): fails fast on any error.
+/// 2. `env_config` (`BTINDEXER_CONFIG`, when set and non-empty): fails fast on any error.
+/// 3. `candidates`: loads the first existing file; fails fast on any non-`NotFound` error or on a
+///    dangling symlink where `File::open` reports `NotFound` while `symlink_metadata` succeeds.
+/// 4. Built-in hardware auto-tuned defaults (`""`).
+///
+/// # Errors
+///
+/// Returns [`ConfigError`] if an explicit/env config fails to load, a discovered candidate is a
+/// dangling symlink or fails to read/parse/validate, or built-in defaults fail to resolve.
+pub fn load_with_default_paths_and_probe(
+    explicit: Option<&Path>,
+    env_config: Option<&OsStr>,
+    candidates: &[PathBuf],
+    probe: &impl HostProbe,
+) -> Result<(LoadOutcome, ConfigSource), ConfigError> {
+    if let Some(path) = explicit {
+        let outcome = load_from_file_with_probe(path, probe)?;
+        return Ok((outcome, ConfigSource::Explicit(path.to_path_buf())));
+    }
+
+    if let Some(raw) = env_config.filter(|val| !val.is_empty()) {
+        let path = Path::new(raw);
+        let outcome = load_from_file_with_probe(path, probe)?;
+        return Ok((outcome, ConfigSource::EnvVar(path.to_path_buf())));
+    }
+
+    for candidate in candidates {
+        match load_from_file_with_probe(candidate, probe) {
+            Ok(outcome) => return Ok((outcome, ConfigSource::Discovered(candidate.clone()))),
+            Err(err) => {
+                let is_not_found = matches!(
+                    &err,
+                    ConfigError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound
+                );
+                // Only advance past genuinely absent paths; dangling symlinks and any other
+                // error (permission denied, directory, BOM, syntax, constraint) fail fast.
+                if is_not_found && std::fs::symlink_metadata(candidate).is_err() {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    let outcome = load_from_str_with_probe("", probe)?;
+    Ok((outcome, ConfigSource::BuiltinDefaults))
+}
+
+/// Resolves and loads configuration from `--config`, `BTINDEXER_CONFIG`, `$XDG_CONFIG_HOME` /
+/// `$HOME`, [`SYSTEM_CONFIG_PATH`], or built-in hardware auto-tuned defaults using [`SysHostProbe`].
+///
+/// # Errors
+///
+/// Returns [`ConfigError`] if an explicit/env config fails to load, a discovered candidate is a
+/// dangling symlink or fails to read/parse/validate, or built-in defaults fail to resolve.
+pub fn load_with_default_paths(
+    explicit: Option<&Path>,
+) -> Result<(LoadOutcome, ConfigSource), ConfigError> {
+    let env_config = std::env::var_os(CONFIG_ENV_VAR);
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME");
+    let home = std::env::var_os("HOME");
+    let candidates = default_config_candidates(xdg_config_home.as_deref(), home.as_deref());
+    load_with_default_paths_and_probe(
+        explicit,
+        env_config.as_deref(),
+        &candidates,
+        &SysHostProbe::new(),
+    )
 }
 
 /// Loads, validates, and auto-tunes configuration from a `.textproto` file using [`SysHostProbe`].
@@ -460,5 +594,197 @@ mod tests {
             PeerTransports::UtpOnly(_)
         ));
         assert_eq!(v6_utp_disabled_api.config.api, ApiConfigResolved::Disabled);
+    }
+
+    #[test]
+    fn default_config_candidates_respects_absolute_xdg_home_and_system_fallback() {
+        let sys = PathBuf::from(SYSTEM_CONFIG_PATH);
+
+        // 1. Absolute XDG takes precedence over absolute HOME.
+        assert_eq!(
+            default_config_candidates(
+                Some(OsStr::new("/tmp/xdg config")),
+                Some(OsStr::new("/home/alice")),
+            ),
+            vec![
+                PathBuf::from("/tmp/xdg config/btindexer/btindexer.textproto"),
+                sys.clone(),
+            ]
+        );
+
+        // 2. Relative or empty XDG falls back to absolute HOME.
+        for bad_xdg in [None, Some(OsStr::new("")), Some(OsStr::new("relative/xdg"))] {
+            assert_eq!(
+                default_config_candidates(bad_xdg, Some(OsStr::new("/home/alice"))),
+                vec![
+                    PathBuf::from("/home/alice/.config/btindexer/btindexer.textproto"),
+                    sys.clone(),
+                ]
+            );
+        }
+
+        // 3. Relative/empty HOME is ignored -> system path only.
+        for bad_home in [None, Some(OsStr::new("")), Some(OsStr::new("home/alice"))] {
+            assert_eq!(default_config_candidates(None, bad_home), vec![sys.clone()]);
+            assert_eq!(
+                default_config_candidates(Some(OsStr::new("relative/xdg")), bad_home),
+                vec![sys.clone()]
+            );
+        }
+    }
+
+    #[test]
+    fn load_with_default_paths_and_probe_precedence_and_defaults() {
+        let dir = tempfile::Builder::new()
+            .prefix("bt-config discovery ")
+            .tempdir()
+            .unwrap();
+        let probe = FixedProbe::new(2 * 1024 * MIB, 4, StorageKind::Hdd, StorageKind::Hdd);
+
+        let write_data_dir_cfg = |name: &str, data_dir: &Path| -> PathBuf {
+            let p = dir.path().join(name);
+            fs::write(
+                &p,
+                format!("storage {{ data_dir: \"{}\" }}\n", data_dir.display()),
+            )
+            .unwrap();
+            p
+        };
+
+        let explicit_data = dir.path().join("explicit_data");
+        let env_data = dir.path().join("env_data");
+        let cand1_data = dir.path().join("cand1_data");
+        let cand2_data = dir.path().join("cand2_data");
+
+        let explicit_cfg = write_data_dir_cfg("explicit.textproto", &explicit_data);
+        let env_cfg = write_data_dir_cfg("env.textproto", &env_data);
+        let cand1_cfg = write_data_dir_cfg("cand1.textproto", &cand1_data);
+        let cand2_cfg = write_data_dir_cfg("cand2.textproto", &cand2_data);
+        let missing_cand = dir.path().join("absent.textproto");
+
+        // Precedence: --config > BTINDEXER_CONFIG > candidate 1 > candidate 2 > BuiltinDefaults
+        let candidates = [cand1_cfg.clone(), cand2_cfg.clone()];
+        let (outcome, source) = load_with_default_paths_and_probe(
+            Some(&explicit_cfg),
+            Some(env_cfg.as_os_str()),
+            &candidates,
+            &probe,
+        )
+        .unwrap();
+        assert_eq!(source, ConfigSource::Explicit(explicit_cfg));
+        assert_eq!(outcome.config.storage.data_dir, explicit_data);
+
+        let (outcome, source) =
+            load_with_default_paths_and_probe(None, Some(env_cfg.as_os_str()), &candidates, &probe)
+                .unwrap();
+        assert_eq!(source, ConfigSource::EnvVar(env_cfg));
+        assert_eq!(outcome.config.storage.data_dir, env_data);
+
+        // Empty BTINDEXER_CONFIG is ignored and falls through to candidate 1.
+        let (outcome, source) =
+            load_with_default_paths_and_probe(None, Some(OsStr::new("")), &candidates, &probe)
+                .unwrap();
+        assert_eq!(source, ConfigSource::Discovered(cand1_cfg));
+        assert_eq!(outcome.config.storage.data_dir, cand1_data);
+
+        // Absent candidate 1 advances to candidate 2.
+        let (outcome, source) = load_with_default_paths_and_probe(
+            None,
+            None,
+            &[missing_cand.clone(), cand2_cfg.clone()],
+            &probe,
+        )
+        .unwrap();
+        assert_eq!(source, ConfigSource::Discovered(cand2_cfg));
+        assert_eq!(outcome.config.storage.data_dir, cand2_data);
+
+        // All candidates absent -> BuiltinDefaults.
+        let (outcome, source) = load_with_default_paths_and_probe(
+            None,
+            None,
+            std::slice::from_ref(&missing_cand),
+            &probe,
+        )
+        .unwrap();
+        assert_eq!(source, ConfigSource::BuiltinDefaults);
+        assert_eq!(
+            outcome.config.storage.data_dir,
+            PathBuf::from(crate::resolved::DEFAULT_DATA_DIR)
+        );
+    }
+
+    #[test]
+    fn load_with_default_paths_and_probe_fails_fast_on_broken_inputs() {
+        let dir = tempfile::Builder::new()
+            .prefix("bt-config fail-fast ")
+            .tempdir()
+            .unwrap();
+        let probe = FixedProbe::new(2 * 1024 * MIB, 4, StorageKind::Hdd, StorageKind::Hdd);
+
+        let fallback_cand = dir.path().join("fallback.textproto");
+        fs::write(&fallback_cand, "").unwrap();
+        let candidates = std::slice::from_ref(&fallback_cand);
+
+        // 1. Missing or malformed BTINDEXER_CONFIG fails fast even when valid candidates exist.
+        let missing_env = dir.path().join("missing_env.textproto");
+        assert!(matches!(
+            load_with_default_paths_and_probe(
+                None,
+                Some(missing_env.as_os_str()),
+                candidates,
+                &probe,
+            ),
+            Err(ConfigError::Io { path, .. }) if path == missing_env
+        ));
+
+        let bad_env = dir.path().join("bad_env.textproto");
+        fs::write(&bad_env, "unknown_field: 1\n").unwrap();
+        assert!(matches!(
+            load_with_default_paths_and_probe(None, Some(bad_env.as_os_str()), candidates, &probe),
+            Err(ConfigError::TextFormatParse(_))
+        ));
+
+        // 2. Malformed or directory discovered candidate fails fast (no silent skip to fallback).
+        let bad_cand = dir.path().join("bad_cand.textproto");
+        fs::write(&bad_cand, "not valid textproto {{{\n").unwrap();
+        assert!(matches!(
+            load_with_default_paths_and_probe(
+                None,
+                None,
+                &[bad_cand, fallback_cand.clone()],
+                &probe,
+            ),
+            Err(ConfigError::TextFormatParse(_))
+        ));
+
+        let dir_cand = dir.path().join("dir_cand.textproto");
+        fs::create_dir(&dir_cand).unwrap();
+        assert!(matches!(
+            load_with_default_paths_and_probe(
+                None,
+                None,
+                &[dir_cand, fallback_cand.clone()],
+                &probe,
+            ),
+            Err(ConfigError::IsDirectory { .. })
+        ));
+
+        // 3. Dangling symlink candidate fails fast (does NOT silently skip to fallback or defaults).
+        #[cfg(unix)]
+        {
+            let dangling = dir.path().join("dangling.textproto");
+            std::os::unix::fs::symlink(dir.path().join("nonexistent_target.textproto"), &dangling)
+                .unwrap();
+            assert!(matches!(
+                load_with_default_paths_and_probe(
+                    None,
+                    None,
+                    &[dangling.clone(), fallback_cand],
+                    &probe,
+                ),
+                Err(ConfigError::Io { path, ref source })
+                    if path == dangling && source.kind() == std::io::ErrorKind::NotFound
+            ));
+        }
     }
 }

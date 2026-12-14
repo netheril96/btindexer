@@ -1,5 +1,6 @@
 //! CLI command dispatch, read/live API service adapters, signal handling, and daemon lifecycle.
 
+use std::ffi::OsString;
 use std::future::Future;
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
@@ -8,8 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bt_config::{
-    ApiConfigResolved, DEFAULT_MAX_CONCURRENT_SEARCHES, DEFAULT_SCAN_CHUNK_SIZE, DhtConfigResolved,
-    HostResources, LoadOutcome, NodePersistenceConfig, ResolvedConfig, StorageConfigResolved,
+    ApiConfigResolved, ConfigSource, DEFAULT_MAX_CONCURRENT_SEARCHES, DEFAULT_SCAN_CHUNK_SIZE,
+    DhtConfigResolved, HostResources, LoadOutcome, NodePersistenceConfig, ResolvedConfig,
+    StorageConfigResolved, SysHostProbe,
 };
 use bt_crawler::{
     Crawler, CrawlerMetrics, CrawlerShutdownReport, LiveCrawlerDht, LiveCrawlerFetcher,
@@ -70,10 +72,99 @@ fn write_and_flush(out: &mut impl Write, bytes: &[u8]) -> Result<(), AppError> {
     flush_checked(out)
 }
 
-fn load_config(config_path: Option<&Path>) -> Result<LoadOutcome, AppError> {
-    match config_path {
-        Some(path) => bt_config::load_from_file(path).map_err(AppError::from),
-        None => bt_config::load_from_str("").map_err(AppError::from),
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CliEnv {
+    pub(crate) btindexer_config: Option<OsString>,
+    pub(crate) xdg_config_home: Option<OsString>,
+    pub(crate) home: Option<OsString>,
+    #[allow(dead_code)] // Consumed by UDS socket discovery in Commit 4.
+    pub(crate) xdg_runtime_dir: Option<OsString>,
+    pub(crate) system_config_path: Option<PathBuf>,
+}
+
+impl CliEnv {
+    pub(crate) fn from_process() -> Self {
+        Self {
+            btindexer_config: std::env::var_os(bt_config::CONFIG_ENV_VAR),
+            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME"),
+            home: std::env::var_os("HOME"),
+            xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR"),
+            system_config_path: Some(PathBuf::from(bt_config::SYSTEM_CONFIG_PATH)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Self::default()
+    }
+}
+
+fn load_config(
+    config_path: Option<&Path>,
+    env: &CliEnv,
+) -> Result<(LoadOutcome, ConfigSource), AppError> {
+    let mut candidates =
+        bt_config::default_config_candidates(env.xdg_config_home.as_deref(), env.home.as_deref());
+    // Replace the compiled-in system path with `env.system_config_path` so isolated unit tests
+    // using `CliEnv::empty()` never read host `/etc/btindexer/btindexer.textproto`.
+    let popped = candidates.pop();
+    debug_assert_eq!(
+        popped.as_deref(),
+        Some(Path::new(bt_config::SYSTEM_CONFIG_PATH))
+    );
+    if let Some(sys_path) = &env.system_config_path {
+        candidates.push(sys_path.clone());
+    }
+
+    bt_config::load_with_default_paths_and_probe(
+        config_path,
+        env.btindexer_config.as_deref(),
+        &candidates,
+        &SysHostProbe::new(),
+    )
+    .map_err(AppError::from)
+}
+
+fn log_config_source(source: &ConfigSource, info: bool) {
+    match source {
+        ConfigSource::Explicit(path) => {
+            if info {
+                tracing::info!(source = "explicit", path = %path.display(), "resolved configuration");
+            } else {
+                tracing::debug!(source = "explicit", path = %path.display(), "resolved configuration");
+            }
+        }
+        ConfigSource::EnvVar(path) => {
+            if info {
+                tracing::info!(
+                    source = "env",
+                    env_var = bt_config::CONFIG_ENV_VAR,
+                    path = %path.display(),
+                    "resolved configuration"
+                );
+            } else {
+                tracing::debug!(
+                    source = "env",
+                    env_var = bt_config::CONFIG_ENV_VAR,
+                    path = %path.display(),
+                    "resolved configuration"
+                );
+            }
+        }
+        ConfigSource::Discovered(path) => {
+            if info {
+                tracing::info!(source = "discovered", path = %path.display(), "resolved configuration");
+            } else {
+                tracing::debug!(source = "discovered", path = %path.display(), "resolved configuration");
+            }
+        }
+        ConfigSource::BuiltinDefaults => {
+            if info {
+                tracing::info!(source = "builtin_defaults", "resolved configuration");
+            } else {
+                tracing::debug!(source = "builtin_defaults", "resolved configuration");
+            }
+        }
     }
 }
 
@@ -298,8 +389,20 @@ pub fn evaluate_shutdown_report(report: &CrawlerShutdownReport) -> Result<(), Ap
 /// Maps `BrokenPipe` to [`AppError::BrokenPipe`] (exit `0`), validation/config/usage errors to
 /// exit `2`, and runtime/store/I/O/durability failures to exit `1`.
 pub async fn run_cli<W: Write>(cli: Cli, out: &mut W) -> Result<(), AppError> {
-    let outcome = load_config(cli.config.as_deref())?;
+    let env = CliEnv::from_process();
+    run_cli_with_env(cli, &env, out).await
+}
+
+pub(crate) async fn run_cli_with_env<W: Write>(
+    cli: Cli,
+    env: &CliEnv,
+    out: &mut W,
+) -> Result<(), AppError> {
+    let (outcome, config_source) = load_config(cli.config.as_deref(), env)?;
     init_logging(&outcome.config.logging);
+    if !matches!(cli.command, Command::Serve { .. }) {
+        log_config_source(&config_source, false);
+    }
     for warning in &outcome.host.warnings {
         tracing::warn!(%warning, "host resource probe warning");
     }
@@ -319,7 +422,7 @@ pub async fn run_cli<W: Write>(cli: Cli, out: &mut W) -> Result<(), AppError> {
         Command::Lookup { hash, format } => run_lookup(&cfg, &hash, format, out).await,
         Command::Stats { format } => run_stats(&cfg, format, out).await,
         Command::RebuildDerived => run_rebuild_derived(&cfg, out).await,
-        Command::Serve { search_only } => run_serve(cfg, &host, search_only).await,
+        Command::Serve { search_only } => run_serve(cfg, &host, &config_source, search_only).await,
     }
 }
 
@@ -511,8 +614,10 @@ async fn run_rebuild_derived<W: Write>(cfg: &ResolvedConfig, out: &mut W) -> Res
 async fn run_serve(
     cfg: ResolvedConfig,
     host: &HostResources,
+    config_source: &ConfigSource,
     search_only: bool,
 ) -> Result<(), AppError> {
+    log_config_source(config_source, true);
     if search_only && matches!(cfg.api, ApiConfigResolved::Disabled) {
         return Err(AppError::Usage(
             "--search-only requires HTTP API to be enabled (api.disable_api is true)".to_owned(),
@@ -1058,7 +1163,7 @@ mod tests {
                 format: OutputFormat::Text,
             },
         };
-        let err = run_cli(missing_cfg, &mut Vec::new())
+        let err = run_cli_with_env(missing_cfg, &CliEnv::empty(), &mut Vec::new())
             .await
             .expect_err("missing config");
         assert_eq!(err.exit_code_u8(), 2);
@@ -1068,7 +1173,7 @@ mod tests {
             config: Some(cfg_path.clone()),
             command: Command::Serve { search_only: true },
         };
-        let err = run_cli(serve_contradiction, &mut Vec::new())
+        let err = run_cli_with_env(serve_contradiction, &CliEnv::empty(), &mut Vec::new())
             .await
             .expect_err("contradictory search-only");
         assert_eq!(err.exit_code_u8(), 2);
@@ -1083,7 +1188,7 @@ mod tests {
                 format: SearchFormat::Ndjson,
             },
         };
-        let err = run_cli(bad_search, &mut Vec::new())
+        let err = run_cli_with_env(bad_search, &CliEnv::empty(), &mut Vec::new())
             .await
             .expect_err("invalid query");
         assert_eq!(err.exit_code_u8(), 2);
@@ -1097,7 +1202,7 @@ mod tests {
                 format: OutputFormat::Text,
             },
         };
-        let err = run_cli(bad_lookup, &mut Vec::new())
+        let err = run_cli_with_env(bad_lookup, &CliEnv::empty(), &mut Vec::new())
             .await
             .expect_err("invalid hash");
         assert_eq!(err.exit_code_u8(), 2);
@@ -1111,7 +1216,7 @@ mod tests {
                 format: OutputFormat::Text,
             },
         };
-        let err = run_cli(missing_db_lookup, &mut Vec::new())
+        let err = run_cli_with_env(missing_db_lookup, &CliEnv::empty(), &mut Vec::new())
             .await
             .expect_err("missing db lookup");
         assert_eq!(err.exit_code_u8(), 1);
@@ -1123,7 +1228,7 @@ mod tests {
                 format: OutputFormat::Json,
             },
         };
-        let err = run_cli(missing_db_stats, &mut Vec::new())
+        let err = run_cli_with_env(missing_db_stats, &CliEnv::empty(), &mut Vec::new())
             .await
             .expect_err("missing db stats");
         assert_eq!(err.exit_code_u8(), 1);
@@ -1162,7 +1267,7 @@ mod tests {
                 config: Some(cfg_path.clone()),
                 command,
             };
-            let err = run_cli(cli, &mut BrokenPipeWriter)
+            let err = run_cli_with_env(cli, &CliEnv::empty(), &mut BrokenPipeWriter)
                 .await
                 .expect_err("broken pipe expected");
             assert!(matches!(err, AppError::BrokenPipe));
@@ -1173,13 +1278,14 @@ mod tests {
     #[tokio::test]
     async fn config_dump_emits_valid_reparseable_textproto() {
         let mut out = Vec::new();
-        run_cli(
+        run_cli_with_env(
             Cli {
                 config: None,
                 command: Command::Config {
                     command: ConfigCommand::Dump,
                 },
             },
+            &CliEnv::empty(),
             &mut out,
         )
         .await
@@ -1516,13 +1622,14 @@ mod tests {
 
         // 1. config dump must not emit INFO resource logs
         let mut out = Vec::new();
-        run_cli(
+        run_cli_with_env(
             Cli {
                 config: Some(cfg_path.clone()),
                 command: Command::Config {
                     command: ConfigCommand::Dump,
                 },
             },
+            &CliEnv::empty(),
             &mut out,
         )
         .await
@@ -1542,11 +1649,16 @@ mod tests {
             "config dump must not log resource summary, got:\n{dump_logs}"
         );
 
-        // 2. run_serve logs effective_ram_mb, effective_cpus, metadata_storage, derived_storage
+        // 2. run_serve logs resolved configuration + effective host hardware resources
         let outcome = bt_config::load_from_file(&cfg_path).expect("load config");
-        let err = run_serve(outcome.config, &outcome.host, true)
-            .await
-            .expect_err("missing metadata.db should fail fast after logging resources");
+        let err = run_serve(
+            outcome.config,
+            &outcome.host,
+            &ConfigSource::Explicit(cfg_path),
+            true,
+        )
+        .await
+        .expect_err("missing metadata.db should fail fast after logging resources");
         assert_eq!(err.exit_code_u8(), 1);
 
         let serve_logs = String::from_utf8_lossy(&capture.0.lock().unwrap()).into_owned();
@@ -1555,6 +1667,7 @@ mod tests {
             "expected INFO log from run_serve, got:\n{serve_logs}"
         );
         for field in [
+            "resolved configuration",
             "effective_ram_mb=",
             "effective_cpus=",
             "metadata_storage=",
@@ -1644,5 +1757,186 @@ mod tests {
         let final_stats = reader.stats().expect("final stats");
         assert_eq!(final_stats.max_id, 1);
         assert_eq!(final_stats.torrent_count, 1);
+    }
+
+    fn write_data_dir_cfg(path: &Path, data_dir: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(
+            path,
+            format!("storage {{ data_dir: \"{}\" }}\n", data_dir.display()),
+        )
+        .expect("write config");
+    }
+
+    async fn dump_data_dir_with_env(
+        explicit: Option<PathBuf>,
+        env: CliEnv,
+    ) -> Result<PathBuf, AppError> {
+        let mut out = Vec::new();
+        run_cli_with_env(
+            Cli {
+                config: explicit,
+                command: Command::Config {
+                    command: ConfigCommand::Dump,
+                },
+            },
+            &env,
+            &mut out,
+        )
+        .await?;
+        let text = String::from_utf8(out).expect("utf8");
+        Ok(load_from_str(&text)
+            .expect("reparse")
+            .config
+            .storage
+            .data_dir)
+    }
+
+    #[tokio::test]
+    async fn cli_env_config_discovery_precedence() {
+        let dir = tempfile::Builder::new()
+            .prefix("btindexer cli env ")
+            .tempdir()
+            .expect("tempdir");
+
+        let explicit_cfg = dir.path().join("explicit.textproto");
+        let explicit_data = dir.path().join("explicit_data");
+        write_data_dir_cfg(&explicit_cfg, &explicit_data);
+
+        let env_cfg = dir.path().join("env.textproto");
+        let env_data = dir.path().join("env_data");
+        write_data_dir_cfg(&env_cfg, &env_data);
+
+        let xdg_root = dir.path().join("xdg");
+        let xdg_cfg = xdg_root.join("btindexer").join("btindexer.textproto");
+        let xdg_data = dir.path().join("xdg_data");
+        write_data_dir_cfg(&xdg_cfg, &xdg_data);
+
+        let home_root = dir.path().join("home");
+        let home_cfg = home_root
+            .join(".config")
+            .join("btindexer")
+            .join("btindexer.textproto");
+        let home_data = dir.path().join("home_data");
+        write_data_dir_cfg(&home_cfg, &home_data);
+
+        let sys_cfg = dir.path().join("etc").join("btindexer.textproto");
+        let sys_data = dir.path().join("sys_data");
+        write_data_dir_cfg(&sys_cfg, &sys_data);
+
+        // 1. Explicit --config wins over BTINDEXER_CONFIG, XDG_CONFIG_HOME, HOME, and system path.
+        let full_env = CliEnv {
+            btindexer_config: Some(env_cfg.as_os_str().to_os_string()),
+            xdg_config_home: Some(xdg_root.as_os_str().to_os_string()),
+            home: Some(home_root.as_os_str().to_os_string()),
+            xdg_runtime_dir: None,
+            system_config_path: Some(sys_cfg.clone()),
+        };
+        assert_eq!(
+            dump_data_dir_with_env(Some(explicit_cfg), full_env.clone())
+                .await
+                .expect("explicit"),
+            explicit_data
+        );
+
+        // 2. BTINDEXER_CONFIG wins over XDG_CONFIG_HOME, HOME, and system path.
+        assert_eq!(
+            dump_data_dir_with_env(None, full_env).await.expect("env"),
+            env_data
+        );
+
+        // 3. Empty BTINDEXER_CONFIG is ignored -> XDG_CONFIG_HOME wins over HOME and system path.
+        assert_eq!(
+            dump_data_dir_with_env(
+                None,
+                CliEnv {
+                    btindexer_config: Some(OsString::new()),
+                    xdg_config_home: Some(xdg_root.as_os_str().to_os_string()),
+                    home: Some(home_root.as_os_str().to_os_string()),
+                    xdg_runtime_dir: None,
+                    system_config_path: Some(sys_cfg.clone()),
+                }
+            )
+            .await
+            .expect("xdg"),
+            xdg_data
+        );
+
+        // 4. Relative or unset XDG_CONFIG_HOME falls back to HOME.
+        assert_eq!(
+            dump_data_dir_with_env(
+                None,
+                CliEnv {
+                    btindexer_config: None,
+                    xdg_config_home: Some(OsString::from("relative/xdg")),
+                    home: Some(home_root.as_os_str().to_os_string()),
+                    xdg_runtime_dir: None,
+                    system_config_path: Some(sys_cfg.clone()),
+                }
+            )
+            .await
+            .expect("home fallback"),
+            home_data
+        );
+
+        // 5. Absent user config falls back to system_config_path.
+        assert_eq!(
+            dump_data_dir_with_env(
+                None,
+                CliEnv {
+                    btindexer_config: None,
+                    xdg_config_home: Some(dir.path().join("absent_xdg").into_os_string()),
+                    home: None,
+                    xdg_runtime_dir: None,
+                    system_config_path: Some(sys_cfg),
+                }
+            )
+            .await
+            .expect("system fallback"),
+            sys_data
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_env_builtin_defaults_and_fail_fast_errors() {
+        let dir = tempfile::Builder::new()
+            .prefix("btindexer cli env err ")
+            .tempdir()
+            .expect("tempdir");
+
+        let xdg_root = dir.path().join("xdg");
+        let xdg_cfg = xdg_root.join("btindexer").join("btindexer.textproto");
+        write_data_dir_cfg(&xdg_cfg, &dir.path().join("xdg_data"));
+
+        // 1. Empty env falls back to built-in defaults.
+        assert_eq!(
+            dump_data_dir_with_env(None, CliEnv::empty())
+                .await
+                .expect("builtin defaults"),
+            PathBuf::from(bt_config::DEFAULT_DATA_DIR)
+        );
+
+        // 2. Missing BTINDEXER_CONFIG fails fast (exit 2) even when XDG config exists.
+        let err = dump_data_dir_with_env(
+            None,
+            CliEnv {
+                btindexer_config: Some(dir.path().join("missing.textproto").into_os_string()),
+                xdg_config_home: Some(xdg_root.as_os_str().to_os_string()),
+                home: None,
+                xdg_runtime_dir: None,
+                system_config_path: None,
+            },
+        )
+        .await
+        .expect_err("missing BTINDEXER_CONFIG must fail");
+        assert_eq!(err.exit_code_u8(), 2);
+
+        // 3. CliEnv::from_process sets system_config_path to SYSTEM_CONFIG_PATH.
+        assert_eq!(
+            CliEnv::from_process().system_config_path,
+            Some(PathBuf::from(bt_config::SYSTEM_CONFIG_PATH))
+        );
     }
 }
