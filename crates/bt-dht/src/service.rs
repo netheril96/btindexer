@@ -23,7 +23,7 @@ use crate::addr::{CanonicalAddr, IpFamily, VirtualNodeId};
 use crate::error::{DhtError, RpcError};
 use crate::node::{
     DhtMetrics, DhtMetricsSnapshot, DhtNode, DhtNodeConfig, DhtNodeHandle, LocalCompactTx,
-    PassiveEvent, SiblingSnapshots,
+    PassiveEvent, PassiveGetPeers, PassiveSenders, SiblingSnapshots,
 };
 use crate::routing::{Bep51Outcome, Bep51Support, NodeSnapshot};
 use crate::transport::{TokioUdpTransport, UdpTransport};
@@ -56,6 +56,7 @@ pub struct DhtService {
     interleave_turn: AtomicUsize,
     metrics: Arc<DhtMetrics>,
     shutdown_tx: watch::Sender<bool>,
+    passive_get_peers_rx: std::sync::Mutex<Option<mpsc::Receiver<PassiveGetPeers>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -168,6 +169,11 @@ impl DhtService {
         }
 
         let (passive_tx, passive_rx) = mpsc::channel(passive_channel_cap.get());
+        let (passive_get_peers_tx, passive_get_peers_rx) = mpsc::channel(passive_channel_cap.get());
+        let passive_senders = PassiveSenders {
+            announces: passive_tx,
+            get_peers: Some(passive_get_peers_tx),
+        };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let metrics = Arc::new(DhtMetrics::default());
 
@@ -193,7 +199,7 @@ impl DhtService {
             &v6_channels,
             cfg,
             base_rand,
-            &passive_tx,
+            &passive_senders,
             &shutdown_rx,
             &metrics,
             &mut vnodes,
@@ -207,7 +213,7 @@ impl DhtService {
             &v4_channels,
             cfg,
             base_rand,
-            &passive_tx,
+            &passive_senders,
             &shutdown_rx,
             &metrics,
             &mut vnodes,
@@ -228,6 +234,7 @@ impl DhtService {
                 interleave_turn: AtomicUsize::new(0),
                 metrics,
                 shutdown_tx,
+                passive_get_peers_rx: std::sync::Mutex::new(Some(passive_get_peers_rx)),
                 tasks: Mutex::new(tasks),
             },
             passive_rx,
@@ -238,6 +245,17 @@ impl DhtService {
     #[must_use]
     pub const fn is_dual_stack(&self) -> bool {
         self.dual_stack
+    }
+
+    /// Takes the bounded receiver for low-priority inbound `get_peers` info-hash observations.
+    ///
+    /// Returns `Some` at most once and `None` on subsequent calls.
+    #[must_use]
+    pub fn take_passive_get_peers_rx(&self) -> Option<mpsc::Receiver<PassiveGetPeers>> {
+        self.passive_get_peers_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// Returns the ordered list of all active [`VirtualNodeId`]s.
@@ -811,7 +829,7 @@ fn spawn_family_nodes<T: UdpTransport, L, S>(
     sibling_channels: &[CompactChannelPair<S>],
     cfg: &DhtConfigResolved,
     base_rand: u8,
-    passive_tx: &mpsc::Sender<PassiveEvent>,
+    passive: &PassiveSenders,
     shutdown_rx: &watch::Receiver<bool>,
     metrics: &Arc<DhtMetrics>,
     vnodes: &mut Vec<VirtualNodeId>,
@@ -832,10 +850,10 @@ where
         let node_cfg = DhtNodeConfig::from_resolved(vnode, rand_byte, cfg);
         let local_tx = LocalCompactTx::from(local_channels[idx].0.clone());
         let siblings = SiblingSnapshots::from(sibling_channels.get(idx).map(|(_, rx)| rx.clone()));
-        let (handle, task) = DhtNode::spawn(
+        let (handle, task) = DhtNode::spawn_with_passive_senders(
             transport,
             node_cfg,
-            passive_tx.clone(),
+            passive.clone(),
             shutdown_rx.clone(),
             Arc::clone(metrics),
             local_tx,
@@ -1693,5 +1711,64 @@ mod tests {
         let after_shutdown = metrics_handle.snapshot();
         assert_eq!(after_shutdown.routing_nodes_v4, 0);
         assert_eq!(after_shutdown.routing_nodes_v6, 0);
+    }
+
+    #[tokio::test]
+    async fn take_passive_get_peers_rx_once_receives_live_events_and_closes_on_shutdown() {
+        let cfg_a = loopback_dual_config(6881, 6881, 1);
+        let cfg_b = loopback_dual_config(6881, 6881, 1);
+        let (svc_a, _passive_a, a_v4_addr, a_v6_addr) = spawn_ephemeral_dual_stack(&cfg_a);
+        let (svc_b, _passive_b, b_v4_addr, b_v6_addr) = spawn_ephemeral_dual_stack(&cfg_b);
+
+        let mut gp_rx = svc_a
+            .take_passive_get_peers_rx()
+            .expect("first take_passive_get_peers_rx returns Some");
+        assert!(
+            svc_a.take_passive_get_peers_rx().is_none(),
+            "second take_passive_get_peers_rx must return None"
+        );
+
+        let hash_v4 = DhtHash::new([0x91; 20]);
+        let _ = svc_b
+            .query_get_peers(a_v4_addr, hash_v4)
+            .await
+            .expect("v4 get_peers");
+        let ev_v4 = tokio::time::timeout(Duration::from_secs(2), gp_rx.recv())
+            .await
+            .expect("v4 passive get_peers timeout")
+            .expect("v4 passive get_peers event");
+        assert_eq!(
+            ev_v4,
+            PassiveGetPeers {
+                info_hash: hash_v4,
+                sender: b_v4_addr,
+                vnode: VirtualNodeId::new(IpFamily::V4, 0),
+            }
+        );
+
+        let hash_v6 = DhtHash::new([0x92; 20]);
+        let _ = svc_b
+            .query_get_peers(a_v6_addr, hash_v6)
+            .await
+            .expect("v6 get_peers");
+        let ev_v6 = tokio::time::timeout(Duration::from_secs(2), gp_rx.recv())
+            .await
+            .expect("v6 passive get_peers timeout")
+            .expect("v6 passive get_peers event");
+        assert_eq!(
+            ev_v6,
+            PassiveGetPeers {
+                info_hash: hash_v6,
+                sender: b_v6_addr,
+                vnode: VirtualNodeId::new(IpFamily::V6, 0),
+            }
+        );
+
+        svc_a.shutdown().await;
+        svc_b.shutdown().await;
+        assert!(
+            gp_rx.recv().await.is_none(),
+            "passive_get_peers_rx must close cleanly once DhtService shuts down"
+        );
     }
 }

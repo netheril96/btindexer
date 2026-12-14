@@ -134,6 +134,26 @@ pub enum PassiveEvent {
     },
 }
 
+/// Low-priority passive `info_hash` observed from a rate-limited inbound `get_peers` query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PassiveGetPeers {
+    /// 20-byte DHT lookup key queried by the remote node.
+    pub info_hash: DhtHash,
+    /// Canonicalized sender endpoint.
+    pub sender: CanonicalAddr,
+    /// Virtual node that received the query.
+    pub vnode: VirtualNodeId,
+}
+
+/// Bounded passive event senders attached to a spawned [`DhtNode`].
+#[derive(Debug, Clone)]
+pub struct PassiveSenders {
+    /// High-priority channel for verified inbound `announce_peer` events.
+    pub announces: mpsc::Sender<PassiveEvent>,
+    /// Optional low-priority channel for inbound `get_peers` info-hash observations.
+    pub get_peers: Option<mpsc::Sender<PassiveGetPeers>>,
+}
+
 /// Lock-free cross-family compact node snapshot feeds used for strict BEP 32 `want` replies.
 #[derive(Debug, Clone, Default)]
 pub struct SiblingSnapshots {
@@ -190,7 +210,8 @@ pub struct DhtNodeConfig {
     pub bep42_enabled: bool,
     /// Byte-19 BEP 42 `rand` seed for this virtual node.
     pub bep42_rand: u8,
-    /// Whether valid inbound `announce_peer` queries emit [`PassiveEvent::AnnouncePeer`].
+    /// Whether passive harvesting is enabled for verified inbound `announce_peer` queries and
+    /// rate-limited inbound `get_peers` queries.
     pub incoming_announce_harvesting: bool,
     /// Kademlia k-bucket size.
     pub k_bucket_size: NonZeroUsize,
@@ -763,6 +784,7 @@ pub struct DhtNode<T: UdpTransport> {
     cmd_rx: mpsc::Receiver<NodeCommand>,
     shutdown: watch::Receiver<bool>,
     passive_tx: mpsc::Sender<PassiveEvent>,
+    passive_get_peers_tx: Option<mpsc::Sender<PassiveGetPeers>>,
     metrics: Arc<DhtMetrics>,
     routing: RoutingTable,
     last_reported_routing_len: usize,
@@ -814,6 +836,32 @@ impl<T: UdpTransport> DhtNode<T> {
         local_compact_tx: LocalCompactTx,
         sibling_snapshots: SiblingSnapshots,
     ) -> (DhtNodeHandle, JoinHandle<()>) {
+        Self::spawn_with_passive_senders(
+            transport,
+            cfg,
+            PassiveSenders {
+                announces: passive_tx,
+                get_peers: None,
+            },
+            shutdown,
+            metrics,
+            local_compact_tx,
+            sibling_snapshots,
+        )
+    }
+
+    /// Spawns a [`DhtNode`] actor with explicit [`PassiveSenders`] for both high-priority
+    /// verified `announce_peer` events and optional low-priority inbound `get_peers` observations.
+    #[must_use]
+    pub fn spawn_with_passive_senders(
+        transport: T,
+        cfg: DhtNodeConfig,
+        passive: PassiveSenders,
+        shutdown: watch::Receiver<bool>,
+        metrics: Arc<DhtMetrics>,
+        local_compact_tx: LocalCompactTx,
+        sibling_snapshots: SiblingSnapshots,
+    ) -> (DhtNodeHandle, JoinHandle<()>) {
         let mut rng = StdRng::from_os_rng();
         let mut origin_bytes = [0u8; 20];
         rng.fill_bytes(&mut origin_bytes);
@@ -830,7 +878,8 @@ impl<T: UdpTransport> DhtNode<T> {
             transport,
             cmd_rx,
             shutdown,
-            passive_tx,
+            passive_tx: passive.announces,
+            passive_get_peers_tx: passive.get_peers,
             metrics: Arc::clone(&metrics),
             routing,
             last_reported_routing_len: 0,
@@ -1097,6 +1146,16 @@ impl<T: UdpTransport> DhtNode<T> {
         want: Option<Want>,
         now: Instant,
     ) -> KrpcBodyOut {
+        if self.incoming_announce_harvesting
+            && sender.is_routable_peer()
+            && let Some(tx) = &self.passive_get_peers_tx
+        {
+            let _ = tx.try_send(PassiveGetPeers {
+                info_hash,
+                sender,
+                vnode: self.vnode,
+            });
+        }
         let token = self
             .token_manager
             .issue(now, &mut self.rng, sender, &info_hash)
@@ -1857,6 +1916,44 @@ mod tests {
             let _ = self.shutdown_tx.send(true);
             let _ = self.task.await;
         }
+    }
+
+    fn spawn_test_node_with_get_peers(
+        cfg: DhtNodeConfig,
+        local_addr: CanonicalAddr,
+        passive_cap: usize,
+        get_peers_cap: usize,
+        siblings: SiblingSnapshots,
+    ) -> (TestNode, mpsc::Receiver<PassiveGetPeers>, SiblingSnapshots) {
+        let (transport, wire) = make_fake_transport(cfg.vnode.family, local_addr);
+        let (passive_tx, passive_rx) = mpsc::channel(passive_cap);
+        let (get_peers_tx, get_peers_rx) = mpsc::channel(get_peers_cap);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let metrics = Arc::new(DhtMetrics::default());
+        let (local_tx, own_rx) = LocalCompactTx::channel_for(cfg.vnode.family);
+        let (handle, task) = DhtNode::spawn_with_passive_senders(
+            transport,
+            cfg,
+            PassiveSenders {
+                announces: passive_tx,
+                get_peers: Some(get_peers_tx),
+            },
+            shutdown_rx,
+            metrics,
+            local_tx,
+            siblings,
+        );
+        (
+            TestNode {
+                handle,
+                wire,
+                passive_rx,
+                shutdown_tx,
+                task,
+            },
+            get_peers_rx,
+            own_rx,
+        )
     }
 
     fn spawn_test_node(
@@ -3402,6 +3499,197 @@ mod tests {
             !node.handle.would_admit_discovered(new_origin, addr1),
             "rekey_origin must immediately publish snapshot with new origin"
         );
+
+        node.shutdown().await;
+    }
+
+    fn inject_get_peers_query(
+        wire: &FakeWire,
+        tx_tag: &[u8],
+        peer_id: NodeId,
+        info_hash: DhtHash,
+        sender: CanonicalAddr,
+    ) {
+        wire.inject_krpc(
+            &KrpcMessageOut {
+                tx_id: TxId::new(tx_tag).expect("tx"),
+                external_ip: None,
+                body: KrpcBodyOut::Query(KrpcQueryOut::GetPeers {
+                    id: peer_id,
+                    info_hash,
+                    want: None,
+                }),
+            },
+            sender,
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn passive_get_peers_emits_after_rate_limits_and_skips_disabled_and_unroutable() {
+        let vnode = VirtualNodeId::new(IpFamily::V4, 0);
+        let mut cfg = test_config(vnode);
+        cfg.inbound_per_ip_limit = rate_limit(1.0, 1);
+        let (mut node, mut gp_rx, _) =
+            spawn_test_node_with_get_peers(cfg, v4(1, 6881), 8, 8, SiblingSnapshots::default());
+
+        let routable_peer = v4(55, 6881);
+        let peer_id = NodeId::new([0x55; 20]);
+        let h_ok = DhtHash::new([0x11; 20]);
+        inject_get_peers_query(&node.wire, b"g1", peer_id, h_ok, routable_peer);
+        let (reply1, _) = node.wire.next_sent().await;
+        assert!(matches!(reply1.body, KrpcBodyIn::Response(_)));
+        assert_eq!(
+            gp_rx.try_recv().expect("emits PassiveGetPeers"),
+            PassiveGetPeers {
+                info_hash: h_ok,
+                sender: routable_peer,
+                vnode,
+            }
+        );
+        assert!(node.passive_rx.try_recv().is_err());
+        assert_eq!(node.handle.metrics().passive_announces_emitted, 0);
+
+        // Second query from same IP at same instant is dropped by inbound_per_ip_limiter -> no emit.
+        let h_per_ip_drop = DhtHash::new([0x22; 20]);
+        inject_get_peers_query(&node.wire, b"g2", peer_id, h_per_ip_drop, routable_peer);
+        tokio::task::yield_now().await;
+        assert!(gp_rx.try_recv().is_err());
+        assert_eq!(node.handle.metrics().rate_limited_dropped, 1);
+
+        // Non-routable sender (port 0) -> no emit on passive_get_peers_tx.
+        let unroutable = v4(56, 0);
+        let h_unroutable = DhtHash::new([0x33; 20]);
+        inject_get_peers_query(&node.wire, b"g3", peer_id, h_unroutable, unroutable);
+        let (reply_unroutable, _) = node.wire.next_sent().await;
+        assert!(matches!(reply_unroutable.body, KrpcBodyIn::Response(_)));
+        assert!(gp_rx.try_recv().is_err());
+        node.shutdown().await;
+
+        // Global inbound rate limit drop -> no emit.
+        let mut cfg_global = test_config(vnode);
+        cfg_global.inbound_global_limit = rate_limit(1.0, 1);
+        let (mut node_g, mut gp_rx_g, _) = spawn_test_node_with_get_peers(
+            cfg_global,
+            v4(2, 6881),
+            8,
+            8,
+            SiblingSnapshots::default(),
+        );
+        let peer_a = v4(60, 6881);
+        let peer_b = v4(61, 6881);
+        inject_get_peers_query(
+            &node_g.wire,
+            b"ga",
+            peer_id,
+            DhtHash::new([0x41; 20]),
+            peer_a,
+        );
+        let _ = node_g.wire.next_sent().await;
+        assert!(gp_rx_g.try_recv().is_ok());
+
+        inject_get_peers_query(
+            &node_g.wire,
+            b"gb",
+            peer_id,
+            DhtHash::new([0x42; 20]),
+            peer_b,
+        );
+        tokio::task::yield_now().await;
+        assert!(gp_rx_g.try_recv().is_err());
+        assert_eq!(node_g.handle.metrics().rate_limited_dropped, 1);
+        node_g.shutdown().await;
+
+        // incoming_announce_harvesting == false -> suppresses PassiveGetPeers as well.
+        let mut cfg_disabled = test_config(vnode);
+        cfg_disabled.incoming_announce_harvesting = false;
+        let (mut node_d, mut gp_rx_d, _) = spawn_test_node_with_get_peers(
+            cfg_disabled,
+            v4(3, 6881),
+            8,
+            8,
+            SiblingSnapshots::default(),
+        );
+        inject_get_peers_query(
+            &node_d.wire,
+            b"gd",
+            peer_id,
+            DhtHash::new([0x43; 20]),
+            routable_peer,
+        );
+        let (reply_d, _) = node_d.wire.next_sent().await;
+        assert!(matches!(reply_d.body, KrpcBodyIn::Response(_)));
+        assert!(gp_rx_d.try_recv().is_err());
+        node_d.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_passive_get_peers_channel_drops_without_blocking_udp_or_announces() {
+        let vnode = VirtualNodeId::new(IpFamily::V4, 0);
+        let cfg = test_config(vnode);
+        let (mut node, mut gp_rx, _) =
+            spawn_test_node_with_get_peers(cfg, v4(1, 6881), 4, 1, SiblingSnapshots::default());
+
+        let peer = v4(70, 6881);
+        let peer_id = NodeId::new([0x70; 20]);
+        let h1 = DhtHash::new([0x81; 20]);
+        let h2 = DhtHash::new([0x82; 20]);
+        let h3 = DhtHash::new([0x83; 20]);
+
+        let mut token_for_h1 = Vec::new();
+        for (idx, (tag, hash)) in [(b"q1", h1), (b"q2", h2), (b"q3", h3)]
+            .into_iter()
+            .enumerate()
+        {
+            inject_get_peers_query(&node.wire, tag, peer_id, hash, peer);
+            let (reply, _) = node.wire.next_sent().await;
+            let KrpcBodyIn::Response(resp) = reply.body else {
+                panic!("expected get_peers response");
+            };
+            if idx == 0 {
+                token_for_h1 = resp.token.expect("token");
+            }
+        }
+
+        // Only h1 fit in capacity-1 get_peers channel; h2 & h3 dropped silently without touching
+        // passive_announces_dropped.
+        assert_eq!(node.handle.metrics().passive_announces_dropped, 0);
+        assert_eq!(node.handle.metrics().passive_announces_emitted, 0);
+
+        // Even while get_peers_rx is STILL full, verified announce_peer delivers on passive_rx!
+        node.wire.inject_krpc(
+            &KrpcMessageOut {
+                tx_id: TxId::new(b"an").expect("tx"),
+                external_ip: None,
+                body: KrpcBodyOut::Query(KrpcQueryOut::AnnouncePeer {
+                    id: peer_id,
+                    info_hash: h1,
+                    port: AnnouncePort::Implied,
+                    token: token_for_h1,
+                }),
+            },
+            peer,
+        );
+        let (an_reply, _) = node.wire.next_sent().await;
+        assert!(matches!(an_reply.body, KrpcBodyIn::Response(_)));
+        assert_eq!(
+            node.passive_rx.try_recv().expect("announce delivered"),
+            PassiveEvent::AnnouncePeer {
+                info_hash: h1,
+                peer,
+                vnode,
+            }
+        );
+        assert_eq!(node.handle.metrics().passive_announces_emitted, 1);
+        assert_eq!(node.handle.metrics().passive_announces_dropped, 0);
+
+        assert_eq!(
+            gp_rx
+                .try_recv()
+                .expect("first get_peers retained")
+                .info_hash,
+            h1
+        );
+        assert!(gp_rx.try_recv().is_err());
 
         node.shutdown().await;
     }

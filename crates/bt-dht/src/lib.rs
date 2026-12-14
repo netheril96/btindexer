@@ -27,7 +27,8 @@ pub use bootstrap::{
 pub use error::{DhtError, RpcError};
 pub use node::{
     DhtMetrics, DhtMetricsSnapshot, DhtNode, DhtNodeConfig, DhtNodeHandle, LocalCompactTx,
-    MAX_PENDING_QUERIES, PassiveEvent, SWEEP_INTERVAL, SiblingSnapshots,
+    MAX_PENDING_QUERIES, PassiveEvent, PassiveGetPeers, PassiveSenders, SWEEP_INTERVAL,
+    SiblingSnapshots,
 };
 pub use peer_store::{DEFAULT_MAX_HASHES, DEFAULT_MAX_PEERS_PER_HASH, DEFAULT_PEER_TTL, PeerStore};
 pub use persistence::{
