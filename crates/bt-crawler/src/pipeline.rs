@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use bt_config::{BackoffPolicy, FilterConfigResolved, ResolvedConfig};
 use bt_dht::{
-    Bep51Outcome, CanonicalAddr, IpFamily, PassiveEvent, RoutedNode, RpcError, VirtualNodeId,
-    canonicalize_socket_addr,
+    Bep51Outcome, CanonicalAddr, IpFamily, PassiveEvent, PassiveGetPeers, RoutedNode, RpcError,
+    VirtualNodeId, canonicalize_socket_addr,
 };
 use bt_metainfo::FetchOutcome;
 use bt_protocol::id::{DhtHash, NodeId};
@@ -48,6 +48,17 @@ const GET_PEERS_FANOUT_GRACE_WINDOW: Duration = Duration::from_millis(300);
 const GET_PEERS_MIN_PEERS_BEFORE_FANOUT: usize = 1;
 const DISCOVERED_PROBED_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(131_072).unwrap();
 const DISCOVERED_PROBED_TTL: Duration = Duration::from_mins(5);
+const PASSIVE_GET_PEERS_DEDUP_CAPACITY: NonZeroUsize = NonZeroUsize::new(16_384).unwrap();
+const PASSIVE_GET_PEERS_DEDUP_TTL: Duration = Duration::from_secs(60);
+
+/// Passive DHT event streams consumed by [`Crawler`].
+#[derive(Debug)]
+pub struct PassiveInputs {
+    /// High-priority verified `announce_peer` stream.
+    pub announces: mpsc::Receiver<PassiveEvent>,
+    /// Optional low-priority inbound `get_peers` info-hash stream.
+    pub get_peers: Option<mpsc::Receiver<PassiveGetPeers>>,
+}
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -203,10 +214,43 @@ impl Crawler {
         S: CrawlerStore,
         C: Clock,
     {
-        Self::start_with_drain_timeout(
+        Self::start_with_passive_inputs(
             cfg,
             dht,
-            passive_rx,
+            PassiveInputs {
+                announces: passive_rx,
+                get_peers: None,
+            },
+            fetcher,
+            store,
+            clock,
+        )
+    }
+
+    /// Starts the pipeline with both verified `announce_peer` and optional low-priority
+    /// `get_peers` passive inputs, configured with [`DEFAULT_SHUTDOWN_DRAIN_TIMEOUT`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation errors as [`Crawler::start`].
+    pub fn start_with_passive_inputs<D, F, S, C>(
+        cfg: &ResolvedConfig,
+        dht: Arc<D>,
+        passive: PassiveInputs,
+        fetcher: Arc<F>,
+        store: Arc<S>,
+        clock: Arc<C>,
+    ) -> Result<CrawlerHandle, CrawlerError>
+    where
+        D: CrawlerDht,
+        F: CrawlerFetcher,
+        S: CrawlerStore,
+        C: Clock,
+    {
+        Self::start_with_drain_timeout_and_passive_inputs(
+            cfg,
+            dht,
+            passive,
             fetcher,
             store,
             clock,
@@ -224,6 +268,40 @@ impl Crawler {
         cfg: &ResolvedConfig,
         dht: Arc<D>,
         passive_rx: mpsc::Receiver<PassiveEvent>,
+        fetcher: Arc<F>,
+        store: Arc<S>,
+        clock: Arc<C>,
+        drain_timeout: Duration,
+    ) -> Result<CrawlerHandle, CrawlerError>
+    where
+        D: CrawlerDht,
+        F: CrawlerFetcher,
+        S: CrawlerStore,
+        C: Clock,
+    {
+        Self::start_with_drain_timeout_and_passive_inputs(
+            cfg,
+            dht,
+            PassiveInputs {
+                announces: passive_rx,
+                get_peers: None,
+            },
+            fetcher,
+            store,
+            clock,
+            drain_timeout,
+        )
+    }
+
+    /// Starts the pipeline with explicit [`PassiveInputs`] and a Phase-2 `drain_timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation errors as [`Crawler::start`].
+    pub fn start_with_drain_timeout_and_passive_inputs<D, F, S, C>(
+        cfg: &ResolvedConfig,
+        dht: Arc<D>,
+        passive: PassiveInputs,
         fetcher: Arc<F>,
         store: Arc<S>,
         clock: Arc<C>,
@@ -271,7 +349,7 @@ impl Crawler {
             drain_timeout,
         };
 
-        Ok(spawn_pipeline(cfg, ctx, &vnodes, passive_rx, store))
+        Ok(spawn_pipeline(cfg, ctx, &vnodes, passive, store))
     }
 }
 
@@ -279,7 +357,7 @@ fn spawn_pipeline<D, F, S, C>(
     cfg: &ResolvedConfig,
     ctx: PipelineCtx<D, F, S, C>,
     vnodes: &[VirtualNodeId],
-    passive_rx: mpsc::Receiver<PassiveEvent>,
+    passive: PassiveInputs,
     store_finalizer: Arc<S>,
 ) -> CrawlerHandle
 where
@@ -320,7 +398,7 @@ where
     phase2_tasks.extend([
         tokio::spawn(passive_harvest_task(
             cfg.dht.enable_incoming_announce_harvesting,
-            passive_rx,
+            passive,
             triage_tx,
             Arc::clone(&ctx.metrics),
             shutdown_rx.clone(),
@@ -651,6 +729,42 @@ struct SampleBatchTracker {
     had_triage_error: AtomicBool,
 }
 
+struct PassiveHashDedup {
+    seen: quick_cache::sync::Cache<DhtHash, std::time::Instant>,
+    ttl: Duration,
+}
+
+impl PassiveHashDedup {
+    fn new() -> Self {
+        Self::with_params(
+            PASSIVE_GET_PEERS_DEDUP_CAPACITY,
+            PASSIVE_GET_PEERS_DEDUP_TTL,
+        )
+    }
+
+    fn with_params(capacity: NonZeroUsize, ttl: Duration) -> Self {
+        Self {
+            seen: quick_cache::sync::Cache::new(capacity.get()),
+            ttl,
+        }
+    }
+
+    fn should_forward(&self, hash: DhtHash, now: std::time::Instant) -> bool {
+        if self.ttl.is_zero() {
+            return true;
+        }
+        self.seen
+            .get(&hash)
+            .is_none_or(|seen_at| now.saturating_duration_since(seen_at) >= self.ttl)
+    }
+
+    fn mark_forwarded(&self, hash: DhtHash, now: std::time::Instant) {
+        if !self.ttl.is_zero() {
+            self.seen.insert(hash, now);
+        }
+    }
+}
+
 enum DiscoveryItem {
     Sampled {
         hash: DhtHash,
@@ -662,20 +776,32 @@ enum DiscoveryItem {
         hash: DhtHash,
         peer: std::net::SocketAddr,
     },
+    PassiveGetPeers {
+        hash: DhtHash,
+    },
 }
 
 impl DiscoveryItem {
     const fn hash(&self) -> DhtHash {
         match self {
-            Self::Sampled { hash, .. } | Self::DirectPeer { hash, .. } => *hash,
+            Self::Sampled { hash, .. }
+            | Self::DirectPeer { hash, .. }
+            | Self::PassiveGetPeers { hash } => *hash,
         }
     }
 }
 
+enum GetPeersOrigin {
+    SampledNode {
+        vnode: VirtualNodeId,
+        addr: CanonicalAddr,
+    },
+    ClosestRoutingOnly,
+}
+
 struct GetPeersJob {
     ticket: InFlightTicket,
-    source_vnode: VirtualNodeId,
-    source_node_addr: CanonicalAddr,
+    origin: GetPeersOrigin,
 }
 
 struct MetadataJob {
@@ -1326,30 +1452,73 @@ async fn handle_sample_rpc<D: CrawlerDht>(
     }
 }
 
+async fn recv_opt<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
+    match rx.as_mut() {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn passive_harvest_task(
     enabled: bool,
-    mut passive_rx: mpsc::Receiver<PassiveEvent>,
+    passive: PassiveInputs,
     triage_tx: mpsc::Sender<DiscoveryItem>,
     metrics: Arc<CrawlerMetrics>,
     mut shutdown: watch::Receiver<bool>,
 ) -> usize {
-    while let Some(event) = recv_or_shutdown(&mut passive_rx, &mut shutdown).await {
-        match event {
-            PassiveEvent::AnnouncePeer {
-                info_hash,
-                peer,
-                vnode: _,
-            } => {
+    let mut passive_rx = Some(passive.announces);
+    let mut passive_get_peers_rx = passive.get_peers;
+    let dedup = PassiveHashDedup::new();
+
+    while passive_rx.is_some() || passive_get_peers_rx.is_some() {
+        if *shutdown.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => break,
+            maybe_ann = recv_opt(&mut passive_rx), if passive_rx.is_some() => {
+                let Some(event) = maybe_ann else {
+                    passive_rx = None;
+                    continue;
+                };
+                match event {
+                    PassiveEvent::AnnouncePeer {
+                        info_hash,
+                        peer,
+                        vnode: _,
+                    } => {
+                        if !enabled {
+                            continue;
+                        }
+                        metrics.inc_passive_announces_received();
+                        let item = DiscoveryItem::DirectPeer {
+                            hash: info_hash,
+                            peer: peer.to_socket_addr(),
+                        };
+                        if !send_with_shutdown(&triage_tx, item, &mut shutdown).await {
+                            break;
+                        }
+                    }
+                }
+            }
+            maybe_gp = recv_opt(&mut passive_get_peers_rx), if passive_get_peers_rx.is_some() => {
+                let Some(event) = maybe_gp else {
+                    passive_get_peers_rx = None;
+                    continue;
+                };
                 if !enabled {
                     continue;
                 }
-                metrics.inc_passive_announces_received();
-                let item = DiscoveryItem::DirectPeer {
-                    hash: info_hash,
-                    peer: peer.to_socket_addr(),
-                };
-                if !send_with_shutdown(&triage_tx, item, &mut shutdown).await {
-                    break;
+                let now = Instant::now().into_std();
+                if dedup.should_forward(event.info_hash, now) {
+                    match triage_tx.try_send(DiscoveryItem::PassiveGetPeers {
+                        hash: event.info_hash,
+                    }) {
+                        Ok(()) => dedup.mark_forwarded(event.info_hash, now),
+                        Err(mpsc::error::TrySendError::Full(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    }
                 }
             }
         }
@@ -1452,6 +1621,25 @@ where
 
                 for dispatch in dispatches {
                     let sent = match dispatch {
+                        TriageDispatch::GetPeers(job)
+                            if matches!(job.origin, GetPeersOrigin::ClosestRoutingOnly) =>
+                        {
+                            if *shutdown.borrow() {
+                                drop(job);
+                                return 0;
+                            }
+                            match get_peers_tx.try_send(job) {
+                                Ok(()) => true,
+                                Err(mpsc::error::TrySendError::Full(dropped_job)) => {
+                                    drop(dropped_job);
+                                    true
+                                }
+                                Err(mpsc::error::TrySendError::Closed(dropped_job)) => {
+                                    drop(dropped_job);
+                                    false
+                                }
+                            }
+                        }
                         TriageDispatch::GetPeers(job) => {
                             send_with_shutdown(&get_peers_tx, job, &mut shutdown).await
                         }
@@ -1499,8 +1687,10 @@ fn materialize_triage_dispatches(
                         tracker.new_found.fetch_add(1, Ordering::AcqRel);
                         dispatches.push(TriageDispatch::GetPeers(GetPeersJob {
                             ticket,
-                            source_vnode,
-                            source_node_addr,
+                            origin: GetPeersOrigin::SampledNode {
+                                vnode: source_vnode,
+                                addr: source_node_addr,
+                            },
                         }));
                         if tracker.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
                             completed.push(tracker);
@@ -1510,6 +1700,12 @@ fn materialize_triage_dispatches(
                         dispatches.push(TriageDispatch::Metadata(MetadataJob {
                             ticket,
                             peers: vec![peer],
+                        }));
+                    }
+                    DiscoveryItem::PassiveGetPeers { .. } => {
+                        dispatches.push(TriageDispatch::GetPeers(GetPeersJob {
+                            ticket,
+                            origin: GetPeersOrigin::ClosestRoutingOnly,
                         }));
                     }
                 }
@@ -1601,7 +1797,7 @@ fn merge_dialable_peers(
 
 fn select_fanout_candidates(
     hash: DhtHash,
-    source_addr: CanonicalAddr,
+    exclude_source: Option<CanonicalAddr>,
     initial_reply: Option<&KrpcResponse>,
     routing_closest: &[RoutedNode],
     selector: &VnodeSelector,
@@ -1617,7 +1813,7 @@ fn select_fanout_candidates(
     if let Some(reply) = initial_reply {
         for node in &reply.nodes {
             let addr = CanonicalAddr::from_v4(node.addr());
-            if addr != source_addr
+            if exclude_source != Some(addr)
                 && addr.is_routable_peer()
                 && let Some(vnode) = selector.select_round_robin(addr.family())
             {
@@ -1626,7 +1822,7 @@ fn select_fanout_candidates(
         }
         for node in &reply.nodes6 {
             let addr = canonicalize_socket_addr(SocketAddr::V6(node.addr()));
-            if addr != source_addr
+            if exclude_source != Some(addr)
                 && addr.is_routable_peer()
                 && let Some(vnode) = selector.select_round_robin(addr.family())
             {
@@ -1637,7 +1833,7 @@ fn select_fanout_candidates(
 
     for rn in routing_closest {
         let addr = rn.node.addr;
-        if addr != source_addr
+        if exclude_source != Some(addr)
             && addr.is_routable_peer()
             && !selector.vnodes_for(addr.family()).is_empty()
         {
@@ -1757,7 +1953,7 @@ async fn run_get_peers_fanout<D: CrawlerDht>(
     worker: &GetPeersWorkerCtx<D>,
     child_shutdown: &mut watch::Receiver<bool>,
     hash: DhtHash,
-    source_addr: CanonicalAddr,
+    exclude_source: Option<CanonicalAddr>,
     initial_reply: Option<&KrpcResponse>,
     outcome: &mut EmptyAttemptOutcome,
     acc: &mut PeerAccumulator,
@@ -1775,7 +1971,7 @@ async fn run_get_peers_fanout<D: CrawlerDht>(
 
     let candidates = select_fanout_candidates(
         hash,
-        source_addr,
+        exclude_source,
         initial_reply,
         &routing_closest,
         &worker.selector,
@@ -1854,28 +2050,34 @@ async fn process_get_peers_job<D: CrawlerDht>(
     let hash = job.ticket.hash();
     let mut acc = PeerAccumulator::new(worker.max_peers);
 
-    let init_res = worker
-        .dht
-        .query_get_peers_on(job.source_vnode, job.source_node_addr, hash)
-        .await;
-    let (mut outcome, initial_reply, _added, initial_shutdown) = handle_get_peers_rpc_outcome(
-        &worker,
-        job.source_vnode,
-        job.source_node_addr,
-        init_res,
-        &mut acc,
-    )
-    .await;
+    let (mut outcome, initial_reply, exclude_source, mut cancelled_by_shutdown) = match job.origin {
+        GetPeersOrigin::SampledNode { vnode, addr } => {
+            let init_res = worker.dht.query_get_peers_on(vnode, addr, hash).await;
+            let (outcome, initial_reply, _added, initial_shutdown) =
+                handle_get_peers_rpc_outcome(&worker, vnode, addr, init_res, &mut acc).await;
+            (
+                outcome,
+                initial_reply,
+                Some(addr),
+                initial_shutdown || *child_shutdown.borrow(),
+            )
+        }
+        GetPeersOrigin::ClosestRoutingOnly => (
+            EmptyAttemptOutcome::TransientOnly,
+            None,
+            None,
+            *child_shutdown.borrow(),
+        ),
+    };
 
     let min_peers_target = worker.max_peers.min(GET_PEERS_MIN_PEERS_BEFORE_FANOUT);
-    let mut cancelled_by_shutdown = initial_shutdown || *child_shutdown.borrow();
 
     if acc.peers.len() < min_peers_target && !cancelled_by_shutdown {
         cancelled_by_shutdown = run_get_peers_fanout(
             &worker,
             &mut child_shutdown,
             hash,
-            job.source_node_addr,
+            exclude_source,
             initial_reply.as_ref(),
             &mut outcome,
             &mut acc,
@@ -3898,7 +4100,7 @@ mod tests {
         // Merged XOR distances: 0x10 (routing) < 0x20 (tie: referral wins) < 0x30 (routing) < 0x80 (truncated at 3).
         let selected = select_fanout_candidates(
             hash,
-            source_addr,
+            Some(source_addr),
             Some(&reply),
             &routing_closest,
             &selector,
@@ -3912,10 +4114,21 @@ mod tests {
                 (v4_0, v4_addr(30, 6881)),
             ]
         );
+        // With exclude_source = None (ClosestRoutingOnly), source_addr (0x00) is NOT excluded!
+        let selected_all =
+            select_fanout_candidates(hash, None, Some(&reply), &routing_closest, &selector, 3);
+        assert_eq!(
+            selected_all,
+            vec![
+                (v4_0, source_addr),
+                (v4_0, v4_addr(10, 6881)),
+                (v6_0, v6_addr(2, 6881)),
+            ]
+        );
         assert_eq!(
             select_fanout_candidates(
                 hash,
-                source_addr,
+                Some(source_addr),
                 Some(&reply),
                 &routing_closest,
                 &selector,
@@ -4733,5 +4946,502 @@ mod tests {
         let sg = store.state.lock().unwrap();
         assert_eq!(sg.failed, Vec::new());
         assert!(sg.in_flight.is_empty());
+    }
+
+    #[test]
+    fn passive_hash_dedup_ttl_boundary_zero_backward_clock_and_unmarked_retry() {
+        let earlier = std::time::Instant::now();
+        let base = earlier + Duration::from_secs(100);
+        let h1 = DhtHash::new([0x11; 20]);
+        let h2 = DhtHash::new([0x22; 20]);
+
+        let dedup = PassiveHashDedup::new();
+        assert!(dedup.should_forward(h1, base));
+        dedup.mark_forwarded(h1, base);
+        assert!(!dedup.should_forward(h1, base + Duration::from_secs(59)));
+        assert!(dedup.should_forward(h1, base + Duration::from_secs(60)));
+
+        // Backward clock jump (now < seen_at) stays suppressed without panicking.
+        assert!(!dedup.should_forward(h1, earlier));
+
+        // Unmarked hash (simulating failed try_send) remains eligible for retry.
+        assert!(dedup.should_forward(h2, base));
+        assert!(dedup.should_forward(h2, base));
+
+        // Duration::ZERO disables suppression completely.
+        let zero_dedup = PassiveHashDedup::with_params(nz(16), Duration::ZERO);
+        zero_dedup.mark_forwarded(h1, base);
+        assert!(zero_dedup.should_forward(h1, base));
+    }
+
+    fn spawn_harvest_test_task(
+        cap: usize,
+        triage_tx: mpsc::Sender<DiscoveryItem>,
+    ) -> (
+        mpsc::Sender<PassiveEvent>,
+        mpsc::Sender<PassiveGetPeers>,
+        watch::Sender<bool>,
+        JoinHandle<usize>,
+    ) {
+        let (ann_tx, ann_rx) = mpsc::channel(cap);
+        let (gp_tx, gp_rx) = mpsc::channel(cap);
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let task = tokio::spawn(passive_harvest_task(
+            true,
+            PassiveInputs {
+                announces: ann_rx,
+                get_peers: Some(gp_rx),
+            },
+            triage_tx,
+            Arc::new(CrawlerMetrics::default()),
+            sd_rx,
+        ));
+        (ann_tx, gp_tx, sd_tx, task)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn passive_harvest_task_partial_and_full_channel_closure() {
+        // (a) passive_rx closes while passive_get_peers_rx continues delivering events.
+        {
+            let (triage_tx, mut triage_rx) = mpsc::channel(4);
+            let (ann_tx, gp_tx, _sd_tx, task) = spawn_harvest_test_task(4, triage_tx);
+            drop(ann_tx);
+            tokio::task::yield_now().await;
+            assert!(
+                !task.is_finished(),
+                "must stay alive while get_peers is open"
+            );
+
+            let h_gp = DhtHash::new([0xA1; 20]);
+            gp_tx
+                .send(PassiveGetPeers {
+                    info_hash: h_gp,
+                    sender: v4_addr(10, 6881),
+                    vnode: v4_vnode(0),
+                })
+                .await
+                .unwrap();
+            let item = tokio::time::timeout(Duration::from_millis(100), triage_rx.recv())
+                .await
+                .expect("item received without busy-spin or starvation")
+                .expect("item");
+            assert!(matches!(item, DiscoveryItem::PassiveGetPeers { hash } if hash == h_gp));
+
+            drop(gp_tx);
+            tokio::time::timeout(Duration::from_millis(100), task)
+                .await
+                .expect("task exits cleanly when both channels close")
+                .unwrap();
+        }
+
+        // (b) passive_get_peers_rx closes while passive_rx continues delivering AnnouncePeer.
+        {
+            let (triage_tx, mut triage_rx) = mpsc::channel(4);
+            let (ann_tx, gp_tx, _sd_tx, task) = spawn_harvest_test_task(4, triage_tx);
+            drop(gp_tx);
+            tokio::task::yield_now().await;
+            assert!(
+                !task.is_finished(),
+                "must stay alive while announces is open"
+            );
+
+            let h_ann = DhtHash::new([0xA2; 20]);
+            let peer = v4_addr(20, 6881);
+            ann_tx
+                .send(PassiveEvent::AnnouncePeer {
+                    info_hash: h_ann,
+                    peer,
+                    vnode: v4_vnode(0),
+                })
+                .await
+                .unwrap();
+            let item = tokio::time::timeout(Duration::from_millis(100), triage_rx.recv())
+                .await
+                .expect("announce received")
+                .expect("item");
+            assert!(matches!(
+                item,
+                DiscoveryItem::DirectPeer { hash, peer: p }
+                    if hash == h_ann && p == peer.to_socket_addr()
+            ));
+
+            drop(ann_tx);
+            tokio::time::timeout(Duration::from_millis(100), task)
+                .await
+                .expect("task exits cleanly when both channels close")
+                .unwrap();
+        }
+
+        // (c) Both already closed exits immediately without shutdown signal.
+        {
+            let (ann_tx, ann_rx) = mpsc::channel(1);
+            let (triage_tx, _triage_rx) = mpsc::channel(1);
+            let (_sd_tx, sd_rx) = watch::channel(false);
+            drop(ann_tx);
+            let task = tokio::spawn(passive_harvest_task(
+                true,
+                PassiveInputs {
+                    announces: ann_rx,
+                    get_peers: None,
+                },
+                triage_tx,
+                Arc::new(CrawlerMetrics::default()),
+                sd_rx,
+            ));
+            tokio::time::timeout(Duration::from_millis(100), task)
+                .await
+                .expect("task exits cleanly without shutdown")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn passive_get_peers_bypasses_initial_query_fans_out_and_dedups_with_60s_paused_clock() {
+        let mut cfg = test_config();
+        cfg.crawler.triage_batch_size = nz(1);
+
+        let owner = v4_vnode(0);
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![owner]));
+        let fetcher = Arc::new(FakeCrawlerFetcher::default());
+        let store = Arc::new(FakeCrawlerStore::default());
+
+        let ih = InfoHashV1::new([0xE1; 20]);
+        let hash = ih.to_dht_hash();
+        let src_node = v4_addr(10, 6881);
+        let closest_node = v4_addr(20, 6881);
+        let peer_1: SocketAddr = "198.51.100.201:6881".parse().unwrap();
+
+        {
+            let mut g = dht.state.lock().unwrap();
+            g.closest_nodes = vec![make_routed_node(owner, 0x20, closest_node)];
+        }
+        insert_get_peers_values(&dht, owner, closest_node, hash, vec![peer_1]);
+        fetcher.state.lock().unwrap().behaviors.insert(
+            hash,
+            success_behavior(ih, "passive_gp", 1024, false, peer_1),
+        );
+
+        let (_ann_tx, ann_rx) = mpsc::channel(8);
+        let (gp_tx, gp_rx) = mpsc::channel(8);
+        let handle = Crawler::start_with_drain_timeout_and_passive_inputs(
+            &cfg,
+            Arc::clone(&dht),
+            PassiveInputs {
+                announces: ann_rx,
+                get_peers: Some(gp_rx),
+            },
+            Arc::clone(&fetcher),
+            Arc::clone(&store),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        gp_tx
+            .send(PassiveGetPeers {
+                info_hash: hash,
+                sender: src_node,
+                vnode: owner,
+            })
+            .await
+            .unwrap();
+        pump_until(|| {
+            store.state.lock().unwrap().persisted.len() == 1
+                && store.snapshot_in_flight().is_empty()
+        })
+        .await;
+
+        assert_eq!(
+            dht.state.lock().unwrap().get_peers_called,
+            vec![(owner, closest_node, hash)],
+            "PassiveGetPeers must fan out directly to closest_nodes without querying sender"
+        );
+        assert_eq!(
+            fetcher.state.lock().unwrap().calls,
+            vec![(hash, vec![peer_1])]
+        );
+
+        // Duplicate within 60s (< 60s) is deduplicated in passive_harvest_task without hitting triage.
+        tokio::time::advance(Duration::from_secs(59)).await;
+        gp_tx
+            .send(PassiveGetPeers {
+                info_hash: hash,
+                sender: src_node,
+                vnode: owner,
+            })
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+
+        // Advance past 60s boundary -> same hash is re-forwarded to triage (counted as triaged_known).
+        tokio::time::advance(Duration::from_secs(2)).await;
+        gp_tx
+            .send(PassiveGetPeers {
+                info_hash: hash,
+                sender: src_node,
+                vnode: owner,
+            })
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+
+        let report = handle.shutdown().await;
+        assert_eq!(report.metrics.get_peers_ok, 1);
+        assert_eq!(report.metrics.get_peers_fanout_queries, 1);
+        assert_eq!(report.metrics.triaged_new, 1);
+        assert_eq!(
+            report.metrics.triaged_known, 1,
+            "59s duplicate must be suppressed while 61s resend reaches triage"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn passive_get_peers_disabled_harvesting_and_empty_routing_table_drop_cleanly() {
+        let owner = v4_vnode(0);
+
+        // 1) enable_incoming_announce_harvesting == false ignores PassiveGetPeers.
+        {
+            let mut cfg = test_config();
+            cfg.dht.enable_incoming_announce_harvesting = false;
+            cfg.crawler.triage_batch_size = nz(1);
+
+            let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![owner]));
+            let fetcher = Arc::new(FakeCrawlerFetcher::default());
+            let store = Arc::new(FakeCrawlerStore::default());
+            let (_ann_tx, ann_rx) = mpsc::channel(4);
+            let (gp_tx, gp_rx) = mpsc::channel(4);
+            let handle = Crawler::start_with_drain_timeout_and_passive_inputs(
+                &cfg,
+                Arc::clone(&dht),
+                PassiveInputs {
+                    announces: ann_rx,
+                    get_peers: Some(gp_rx),
+                },
+                Arc::clone(&fetcher),
+                Arc::clone(&store),
+                Arc::new(FakeClock::new(1_700_000_000)),
+                Duration::from_millis(50),
+            )
+            .unwrap();
+
+            gp_tx
+                .send(PassiveGetPeers {
+                    info_hash: DhtHash::new([0xE2; 20]),
+                    sender: v4_addr(10, 6881),
+                    vnode: owner,
+                })
+                .await
+                .unwrap();
+            tokio::time::advance(Duration::from_millis(50)).await;
+            tokio::task::yield_now().await;
+
+            let report = handle.shutdown().await;
+            assert_eq!(report.metrics.triaged_new, 0);
+            assert_eq!(dht.state.lock().unwrap().get_peers_called, Vec::new());
+            assert_eq!(fetcher.state.lock().unwrap().calls, Vec::new());
+        }
+
+        // 2) Cold start with empty closest_nodes drops InFlightTicket as TransientOnly (no cooldown).
+        {
+            let mut cfg = test_config();
+            cfg.crawler.triage_batch_size = nz(1);
+
+            let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![owner]));
+            let fetcher = Arc::new(FakeCrawlerFetcher::default());
+            let store = Arc::new(FakeCrawlerStore::default());
+            let (_ann_tx, ann_rx) = mpsc::channel(4);
+            let (gp_tx, gp_rx) = mpsc::channel(4);
+            let handle = Crawler::start_with_drain_timeout_and_passive_inputs(
+                &cfg,
+                Arc::clone(&dht),
+                PassiveInputs {
+                    announces: ann_rx,
+                    get_peers: Some(gp_rx),
+                },
+                Arc::clone(&fetcher),
+                Arc::clone(&store),
+                Arc::new(FakeClock::new(1_700_000_000)),
+                Duration::from_millis(50),
+            )
+            .unwrap();
+
+            let h_cold = DhtHash::new([0xE3; 20]);
+            gp_tx
+                .send(PassiveGetPeers {
+                    info_hash: h_cold,
+                    sender: v4_addr(11, 6881),
+                    vnode: owner,
+                })
+                .await
+                .unwrap();
+            pump_until(|| store.snapshot_in_flight().is_empty()).await;
+            tokio::time::advance(Duration::from_millis(30)).await;
+
+            let report = handle.shutdown().await;
+            assert_eq!(report.metrics.triaged_new, 1);
+            assert_eq!(report.metrics.get_peers_empty, 0);
+            assert_eq!(report.metrics.get_peers_ok, 0);
+            let sg = store.state.lock().unwrap();
+            assert_eq!(sg.failed, Vec::new());
+            assert!(sg.in_flight.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn passive_harvest_task_full_triage_drops_get_peers_without_stalling_announces() {
+        let (triage_tx, mut triage_rx) = mpsc::channel(1);
+        let h_pre = DhtHash::new([0xF1; 20]);
+        let h_gp_drop = DhtHash::new([0xF2; 20]);
+        let h_ann = DhtHash::new([0xF3; 20]);
+        triage_tx
+            .try_send(DiscoveryItem::DirectPeer {
+                hash: h_pre,
+                peer: "198.51.100.1:6881".parse().unwrap(),
+            })
+            .unwrap();
+
+        let (ann_tx, gp_tx, _sd_tx, task) = spawn_harvest_test_task(4, triage_tx);
+
+        // While triage_tx is full, PassiveGetPeers drops immediately and does NOT mark dedup.
+        gp_tx
+            .send(PassiveGetPeers {
+                info_hash: h_gp_drop,
+                sender: v4_addr(10, 6881),
+                vnode: v4_vnode(0),
+            })
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+
+        ann_tx
+            .send(PassiveEvent::AnnouncePeer {
+                info_hash: h_ann,
+                peer: v4_addr(11, 6881),
+                vnode: v4_vnode(0),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(triage_rx.recv().await.unwrap().hash(), h_pre);
+        assert_eq!(triage_rx.recv().await.unwrap().hash(), h_ann);
+
+        // Re-sending h_gp_drop succeeds now because failed try_send did not mark dedup!
+        gp_tx
+            .send(PassiveGetPeers {
+                info_hash: h_gp_drop,
+                sender: v4_addr(10, 6881),
+                vnode: v4_vnode(0),
+            })
+            .await
+            .unwrap();
+        assert_eq!(triage_rx.recv().await.unwrap().hash(), h_gp_drop);
+
+        drop(ann_tx);
+        drop(gp_tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn passive_get_peers_full_get_peers_channel_drops_ticket_without_stalling_announces() {
+        let mut cfg = test_config();
+        cfg.crawler.channel_capacity = nz(1);
+        cfg.crawler.get_peers_concurrency = nz(1);
+        cfg.crawler.triage_batch_size = nz(1);
+
+        let owner = v4_vnode(0);
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![owner]));
+        let fetcher = Arc::new(FakeCrawlerFetcher::default());
+        let store = Arc::new(FakeCrawlerStore::default());
+
+        let h_stall = DhtHash::new([0xF4; 20]);
+        let h_fill = DhtHash::new([0xF5; 20]);
+        let h_drop = DhtHash::new([0xF6; 20]);
+        let ih_ann = InfoHashV1::new([0xF7; 20]);
+        let h_ann = ih_ann.to_dht_hash();
+
+        let c_node = v4_addr(30, 6881);
+        let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel();
+        {
+            let mut g = dht.state.lock().unwrap();
+            g.closest_nodes = vec![make_routed_node(owner, 0x30, c_node)];
+            g.get_peers_delays
+                .insert((owner, c_node, h_stall), Duration::from_secs(60));
+            g.get_peers_delays
+                .insert((owner, c_node, h_fill), Duration::from_secs(60));
+            g.get_peers_started_tx
+                .insert((owner, c_node, h_stall), stalled_tx);
+        }
+        let peer_ann = v4_addr(40, 6881);
+        fetcher.state.lock().unwrap().behaviors.insert(
+            h_ann,
+            success_behavior(ih_ann, "ann_ok", 1024, false, peer_ann.to_socket_addr()),
+        );
+
+        let (ann_tx, ann_rx) = mpsc::channel(4);
+        let (gp_tx, gp_rx) = mpsc::channel(4);
+        let handle = Crawler::start_with_drain_timeout_and_passive_inputs(
+            &cfg,
+            Arc::clone(&dht),
+            PassiveInputs {
+                announces: ann_rx,
+                get_peers: Some(gp_rx),
+            },
+            Arc::clone(&fetcher),
+            Arc::clone(&store),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        gp_tx
+            .send(PassiveGetPeers {
+                info_hash: h_stall,
+                sender: v4_addr(10, 6881),
+                vnode: owner,
+            })
+            .await
+            .unwrap();
+        stalled_rx.await.expect("h_stall entered get_peers");
+
+        gp_tx
+            .send(PassiveGetPeers {
+                info_hash: h_fill,
+                sender: v4_addr(10, 6881),
+                vnode: owner,
+            })
+            .await
+            .unwrap();
+        pump_until(|| store.snapshot_in_flight().contains(&h_fill)).await;
+
+        gp_tx
+            .send(PassiveGetPeers {
+                info_hash: h_drop,
+                sender: v4_addr(10, 6881),
+                vnode: owner,
+            })
+            .await
+            .unwrap();
+        pump_until(|| handle.metrics().triaged_new == 3).await;
+        assert!(
+            !store.snapshot_in_flight().contains(&h_drop),
+            "dropped ClosestRoutingOnly job must release its InFlightTicket immediately"
+        );
+
+        ann_tx
+            .send(PassiveEvent::AnnouncePeer {
+                info_hash: h_ann,
+                peer: peer_ann,
+                vnode: owner,
+            })
+            .await
+            .unwrap();
+
+        pump_until(|| store.state.lock().unwrap().persisted.len() == 1).await;
+
+        let report = handle.shutdown().await;
+        assert_eq!(report.metrics.triaged_new, 4);
+        assert!(store.snapshot_in_flight().is_empty());
     }
 }

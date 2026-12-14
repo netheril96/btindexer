@@ -15,7 +15,7 @@ pub use filter::{FilterOutcome, FilterRejectReason, evaluate_filter};
 pub use metrics::{CrawlerMetrics, CrawlerMetricsSnapshot};
 pub use pipeline::{
     Crawler, CrawlerHandle, CrawlerShutdownReport, DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
-    MAX_CHANNEL_CAPACITY,
+    MAX_CHANNEL_CAPACITY, PassiveInputs,
 };
 pub use ticket::InFlightTicket;
 pub use traits::{
