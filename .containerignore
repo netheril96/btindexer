@@ -1,0 +1,14 @@
+.git/
+.gitignore
+data/
+target/*
+!target/release
+target/release/*
+!target/release/btindexer
+**/mutants.out*/
+**/rustc-ice-*.txt
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.sock
+**/dht_nodes.pb

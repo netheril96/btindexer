@@ -556,13 +556,31 @@ fn extract_markdown_link_targets(markdown: &str) -> Vec<String> {
     targets
 }
 
-#[test]
-fn static_docs_are_bom_free_lf_valid_textproto_and_resolved_links() {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+fn workspace_root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("crates dir")
         .parent()
-        .expect("workspace root");
+        .expect("workspace root")
+}
+
+fn read_utf8_bom_free_lf(abs: &Path, label: &str) -> String {
+    let content =
+        fs::read_to_string(abs).unwrap_or_else(|e| panic!("failed to read {}: {e}", abs.display()));
+    assert!(
+        !content.starts_with('\u{FEFF}'),
+        "{label} must not contain a UTF-8 BOM"
+    );
+    assert!(
+        !content.contains('\r'),
+        "{label} must use LF line endings (found CR)"
+    );
+    content
+}
+
+#[test]
+fn static_docs_are_bom_free_lf_valid_textproto_and_resolved_links() {
+    let root = workspace_root();
 
     let doc_rel_paths = [
         "README.md",
@@ -573,18 +591,8 @@ fn static_docs_are_bom_free_lf_valid_textproto_and_resolved_links() {
     ];
 
     for rel in doc_rel_paths {
-        let abs = workspace_root.join(rel);
-        let content = fs::read_to_string(&abs)
-            .unwrap_or_else(|e| panic!("failed to read {}: {e}", abs.display()));
-
-        assert!(
-            !content.starts_with('\u{FEFF}'),
-            "{rel} must not contain a UTF-8 BOM"
-        );
-        assert!(
-            !content.contains('\r'),
-            "{rel} must use LF line endings (found CR)"
-        );
+        let abs = root.join(rel);
+        let content = read_utf8_bom_free_lf(&abs, rel);
 
         let parent_dir = abs.parent().expect("doc parent dir");
         let links = extract_markdown_link_targets(&content);
@@ -616,7 +624,7 @@ fn static_docs_are_bom_free_lf_valid_textproto_and_resolved_links() {
     }
 
     let config_doc =
-        fs::read_to_string(workspace_root.join("docs/configuration.md")).expect("read config doc");
+        read_utf8_bom_free_lf(&root.join("docs/configuration.md"), "docs/configuration.md");
     let textproto_blocks = extract_fenced_blocks(&config_doc, "textproto");
     assert!(
         !textproto_blocks.is_empty(),
@@ -626,5 +634,53 @@ fn static_docs_are_bom_free_lf_valid_textproto_and_resolved_links() {
         bt_config::load_from_str(block).unwrap_or_else(|e| {
             panic!("docs/configuration.md ```textproto block #{idx} failed to parse: {e}\n{block}")
         });
+    }
+}
+
+#[test]
+fn static_containerfile_and_containerignore_are_valid() {
+    let root = workspace_root();
+
+    let containerfile = read_utf8_bom_free_lf(&root.join("Containerfile"), "Containerfile");
+    assert!(
+        !containerfile.contains("# syntax="),
+        "Containerfile must not reference external BuildKit syntax frontends"
+    );
+    for required in [
+        "AS builder",
+        "AS runtime-base",
+        "AS host-runtime",
+        "AS runtime",
+        "STOPSIGNAL SIGTERM",
+        "USER btindexer:btindexer",
+        "ARG HOST_BIN=target/release/btindexer",
+        "ENTRYPOINT [\"/usr/local/bin/btindexer\"]",
+    ] {
+        assert!(
+            containerfile.contains(required),
+            "Containerfile missing required directive: {required}"
+        );
+    }
+
+    let containerignore = read_utf8_bom_free_lf(&root.join(".containerignore"), ".containerignore");
+    let lines: Vec<&str> = containerignore.lines().collect();
+    for expected_line in [
+        "data/",
+        "target/*",
+        "!target/release",
+        "target/release/*",
+        "!target/release/btindexer",
+        "**/mutants.out*/",
+        "**/rustc-ice-*.txt",
+        "**/*.db",
+        "**/*.db-wal",
+        "**/*.db-shm",
+        "**/*.sock",
+        "**/dht_nodes.pb",
+    ] {
+        assert!(
+            lines.contains(&expected_line),
+            ".containerignore missing exact rule line: {expected_line}"
+        );
     }
 }
