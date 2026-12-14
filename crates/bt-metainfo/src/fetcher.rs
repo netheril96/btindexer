@@ -51,7 +51,8 @@ pub enum ConfiguredTransports<TcpT, UtpT> {
         /// uTP connect timeout.
         utp_timeout: Duration,
     },
-    /// Dial peers over TCP first, falling back to uTP on transient dial / pre-handshake failures.
+    /// Dial peers over TCP first, falling back to uTP selectively when TCP is actively refused
+    /// or reset (`ConnectionRefused` / `ConnectionReset`), never on silent TCP connect timeouts.
     Both {
         /// TCP transport implementation.
         tcp: TcpT,
@@ -790,7 +791,9 @@ mod tests {
         },
         ConnectTimeout,
         ConnectRefused,
+        ConnectReset,
         PreHandshakeEof,
+        PreHandshakeReset,
         UnsupportedExtension(DhtHash),
         ExtHandshakePayload {
             expected_hash: DhtHash,
@@ -827,8 +830,61 @@ mod tests {
         }
     }
 
+    enum FakeStream {
+        Duplex(DuplexStream),
+        ResetOnRead,
+    }
+
+    impl tokio::io::AsyncRead for FakeStream {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            match &mut *self {
+                Self::Duplex(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+                Self::ResetOnRead => {
+                    std::task::Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)))
+                }
+            }
+        }
+    }
+
+    impl tokio::io::AsyncWrite for FakeStream {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            match &mut *self {
+                Self::Duplex(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+                Self::ResetOnRead => std::task::Poll::Ready(Ok(buf.len())),
+            }
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            match &mut *self {
+                Self::Duplex(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+                Self::ResetOnRead => std::task::Poll::Ready(Ok(())),
+            }
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            match &mut *self {
+                Self::Duplex(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+                Self::ResetOnRead => std::task::Poll::Ready(Ok(())),
+            }
+        }
+    }
+
     impl PeerTransport for FakePeerTransport {
-        type Stream = DuplexStream;
+        type Stream = FakeStream;
 
         fn kind(&self) -> TransportKind {
             self.kind
@@ -848,17 +904,21 @@ mod tests {
                 FakeBehavior::ConnectRefused => Err(TransportError::Connect(io::Error::from(
                     io::ErrorKind::ConnectionRefused,
                 ))),
+                FakeBehavior::ConnectReset => Err(TransportError::Connect(io::Error::from(
+                    io::ErrorKind::ConnectionReset,
+                ))),
                 FakeBehavior::PreHandshakeEof => {
                     let (client, peer) = tokio::io::duplex(8 * 1024);
                     drop(peer);
-                    Ok(client)
+                    Ok(FakeStream::Duplex(client))
                 }
+                FakeBehavior::PreHandshakeReset => Ok(FakeStream::ResetOnRead),
                 behavior => {
                     let (client, mut peer) = tokio::io::duplex(64 * 1024);
                     tokio::spawn(async move {
                         run_fake_peer(&mut peer, behavior).await;
                     });
-                    Ok(client)
+                    Ok(FakeStream::Duplex(client))
                 }
             }
         }
@@ -892,31 +952,39 @@ mod tests {
             .await;
     }
 
+    async fn serve_fake_payload(
+        peer: &mut DuplexStream,
+        expected_hash: DhtHash,
+        id_byte: u8,
+        payload: &[u8],
+        validate_req: bool,
+    ) {
+        fake_hs(peer, ReservedBits::LTEP, expected_hash, id_byte).await;
+        let _ = read_frame(peer).await;
+        let ext_hs = format!(
+            "d1:md11:ut_metadatai1ee13:metadata_sizei{}ee",
+            payload.len()
+        );
+        let _ = peer
+            .write_all(&encode_bep10_frame(0, ext_hs.as_bytes()).expect("frame"))
+            .await;
+        let Some((BT_EXTENDED_MSG_ID, 1, req)) = read_frame(peer).await else {
+            return;
+        };
+        if !validate_req || decode_ut_metadata_payload(&req, nz(payload.len())).is_ok() {
+            let data = encode_ut_metadata_data_payload(0, nz(payload.len()), payload);
+            let _ = peer
+                .write_all(&encode_bep10_frame(1, &data).expect("frame"))
+                .await;
+        }
+    }
+
     async fn run_fake_peer(peer: &mut DuplexStream, behavior: FakeBehavior) {
         match behavior {
             FakeBehavior::ServeValid {
                 expected_hash,
                 raw_info,
-            } => {
-                fake_hs(peer, ReservedBits::LTEP, expected_hash, 0x31).await;
-                let _ = read_frame(peer).await;
-                let ext_hs = format!(
-                    "d1:md11:ut_metadatai1ee13:metadata_sizei{}ee",
-                    raw_info.len()
-                );
-                let _ = peer
-                    .write_all(&encode_bep10_frame(0, ext_hs.as_bytes()).expect("frame"))
-                    .await;
-                let Some((BT_EXTENDED_MSG_ID, 1, req)) = read_frame(peer).await else {
-                    return;
-                };
-                if decode_ut_metadata_payload(&req, nz(raw_info.len())).is_ok() {
-                    let data = encode_ut_metadata_data_payload(0, nz(raw_info.len()), &raw_info);
-                    let _ = peer
-                        .write_all(&encode_bep10_frame(1, &data).expect("frame"))
-                        .await;
-                }
-            }
+            } => serve_fake_payload(peer, expected_hash, 0x31, &raw_info, true).await,
             FakeBehavior::StallStreamAndWatchEof {
                 expected_hash,
                 eof_tx,
@@ -965,22 +1033,7 @@ mod tests {
             FakeBehavior::SendPayload {
                 expected_hash,
                 payload,
-            } => {
-                fake_hs(peer, ReservedBits::LTEP, expected_hash, 0x36).await;
-                let _ = read_frame(peer).await;
-                let ext_hs = format!(
-                    "d1:md11:ut_metadatai1ee13:metadata_sizei{}ee",
-                    payload.len()
-                );
-                let _ = peer
-                    .write_all(&encode_bep10_frame(0, ext_hs.as_bytes()).expect("frame"))
-                    .await;
-                let _ = read_frame(peer).await;
-                let data = encode_ut_metadata_data_payload(0, nz(payload.len()), &payload);
-                let _ = peer
-                    .write_all(&encode_bep10_frame(1, &data).expect("frame"))
-                    .await;
-            }
+            } => serve_fake_payload(peer, expected_hash, 0x36, &payload, false).await,
             FakeBehavior::StallAfterHandshake(expected_hash) => {
                 fake_hs(peer, ReservedBits::LTEP, expected_hash, 0x37).await;
                 let _ = read_frame(peer).await;
@@ -988,7 +1041,9 @@ mod tests {
             }
             FakeBehavior::ConnectTimeout
             | FakeBehavior::ConnectRefused
-            | FakeBehavior::PreHandshakeEof => {}
+            | FakeBehavior::ConnectReset
+            | FakeBehavior::PreHandshakeEof
+            | FakeBehavior::PreHandshakeReset => {}
         }
     }
 
@@ -1086,7 +1141,7 @@ mod tests {
     struct FakeTransportRef(Arc<FakePeerTransport>);
 
     impl PeerTransport for FakeTransportRef {
-        type Stream = DuplexStream;
+        type Stream = FakeStream;
 
         fn kind(&self) -> TransportKind {
             self.0.kind()
@@ -1191,13 +1246,18 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn both_mode_tcp_to_utp_fallback_with_burst_one_and_skip_on_post_handshake_errors() {
+    async fn both_mode_tcp_to_utp_fallback_with_burst_one_and_skip_on_non_refusal_errors() {
         let info = v1_single_info(b"fallback.bin", 512);
         let hash = sha1_dht(&info);
         let peer: SocketAddr = "10.0.1.1:6881".parse().expect("valid");
 
-        // 1) TCP connect timeout (and PreHandshakeEof) falls back to uTP even with burst = 1!
-        for tcp_mode in [FakeBehavior::ConnectTimeout, FakeBehavior::PreHandshakeEof] {
+        // 1) TCP ConnectionRefused / ConnectionReset and PreHandshakeIo(ConnectionReset) fall back
+        //    to uTP even with burst = 1!
+        for tcp_mode in [
+            FakeBehavior::ConnectRefused,
+            FakeBehavior::ConnectReset,
+            FakeBehavior::PreHandshakeReset,
+        ] {
             let tcp = Arc::new(FakePeerTransport::new(TransportKind::Tcp, move |_| {
                 tcp_mode.clone()
             }));
@@ -1234,8 +1294,11 @@ mod tests {
             assert_eq!(snap.rate_limited, 0);
         }
 
-        // 2) Post-handshake errors must NEVER trigger uTP fallback.
+        // 2) Silent TCP connect timeout, PreHandshakeEof, and post-handshake errors must NEVER
+        //    trigger uTP fallback (utp_attempts == 0).
         let no_fallback_cases = [
+            FakeBehavior::ConnectTimeout,
+            FakeBehavior::PreHandshakeEof,
             FakeBehavior::PeerReject(hash),
             FakeBehavior::UnsupportedExtension(hash),
             FakeBehavior::ExtHandshakePayload {
@@ -1283,12 +1346,13 @@ mod tests {
             let out = fetcher.fetch(hash, &[peer]).await;
             assert!(
                 matches!(out, FetchOutcome::Failed { attempts: 1, .. }),
-                "post-handshake error must not fall back to uTP, got {out:?}"
+                "non-refusal error must not fall back to uTP, got {out:?}"
             );
             assert!(
                 utp.dialed().is_empty(),
-                "uTP must NOT be dialed after post-handshake error"
+                "uTP must NOT be dialed after non-refusal error"
             );
+            assert_eq!(fetcher.metrics().utp_attempts, 0);
         }
     }
 

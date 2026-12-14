@@ -1210,7 +1210,7 @@ mod tests {
     async fn premature_eof_pre_vs_post_handshake_and_timeout_under_paused_clock() {
         let expected_hash = DhtHash::new([0xcc; 20]);
 
-        // 1) Premature EOF mid-handshake -> PreHandshakeIo (allows_utp_fallback() == true).
+        // 1) Premature EOF mid-handshake -> PreHandshakeIo(UnexpectedEof) (allows_utp_fallback() == false).
         {
             let (client, mut peer) = tokio::io::duplex(8 * 1024);
             tokio::spawn(async move {
@@ -1229,7 +1229,7 @@ mod tests {
             .await
             .unwrap_err();
             assert!(matches!(err, FetchError::PreHandshakeIo(_)));
-            assert!(err.allows_utp_fallback());
+            assert!(!err.allows_utp_fallback());
         }
 
         // 2) Premature EOF mid-frame after handshake -> PostHandshakeIo (allows_utp_fallback() == false).

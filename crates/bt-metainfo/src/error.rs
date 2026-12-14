@@ -102,16 +102,23 @@ pub enum FetchError {
 }
 
 impl FetchError {
-    /// Returns `true` only when the peer failed due to a transient dial/reachability error
-    /// (`Transport(Connect | Timeout)`) or a pre-handshake stream I/O failure (`PreHandshakeIo`),
-    /// indicating eligibility for uTP fallback.
+    /// Returns `true` only when TCP was actively refused or reset (`Transport(Connect)` with
+    /// `ConnectionRefused` / `ConnectionReset`, or `PreHandshakeIo` with `ConnectionReset`),
+    /// indicating a live peer eligible for uTP fallback without paying an extra timeout on
+    /// silent TCP connect timeouts.
     #[must_use]
-    pub const fn allows_utp_fallback(&self) -> bool {
+    pub fn allows_utp_fallback(&self) -> bool {
         match self {
-            Self::Transport(TransportError::Connect(_) | TransportError::Timeout)
-            | Self::PreHandshakeIo(_) => true,
+            Self::Transport(TransportError::Connect(err)) => matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+            ),
+            Self::PreHandshakeIo(err) => {
+                matches!(err.kind(), std::io::ErrorKind::ConnectionReset)
+            }
             Self::Transport(
-                TransportError::InvalidPeerAddr(_)
+                TransportError::Timeout
+                | TransportError::InvalidPeerAddr(_)
                 | TransportError::AddressFamilyDisabled(_)
                 | TransportError::Bind(_)
                 | TransportError::Utp(_),
@@ -143,11 +150,55 @@ mod tests {
     #[test]
     fn allows_utp_fallback_distinguishes_dial_io_vs_permanent_and_post_handshake_errors() {
         let addr: SocketAddr = "127.0.0.1:6881".parse().expect("valid addr");
-        let io_err = || io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
+        let io_err = |kind: io::ErrorKind| io::Error::new(kind, "test io error");
 
-        assert!(FetchError::Transport(TransportError::Connect(io_err())).allows_utp_fallback());
-        assert!(FetchError::Transport(TransportError::Timeout).allows_utp_fallback());
-        assert!(FetchError::PreHandshakeIo(io_err()).allows_utp_fallback());
+        // Selective uTP fallback triggers ONLY on active TCP refusal / reset.
+        assert!(
+            FetchError::Transport(TransportError::Connect(io_err(
+                io::ErrorKind::ConnectionRefused
+            )))
+            .allows_utp_fallback()
+        );
+        assert!(
+            FetchError::Transport(TransportError::Connect(io_err(
+                io::ErrorKind::ConnectionReset
+            )))
+            .allows_utp_fallback()
+        );
+        assert!(
+            FetchError::PreHandshakeIo(io_err(io::ErrorKind::ConnectionReset))
+                .allows_utp_fallback()
+        );
+
+        // Silent connect timeouts, unreachable errors, EOF/BrokenPipe, and all non-refusal errors
+        // must NOT trigger uTP fallback.
+        assert!(!FetchError::Transport(TransportError::Timeout).allows_utp_fallback());
+        assert!(
+            !FetchError::Transport(TransportError::Connect(io_err(io::ErrorKind::TimedOut)))
+                .allows_utp_fallback()
+        );
+        assert!(
+            !FetchError::Transport(TransportError::Connect(io_err(
+                io::ErrorKind::HostUnreachable
+            )))
+            .allows_utp_fallback()
+        );
+        assert!(
+            !FetchError::Transport(TransportError::Connect(io_err(
+                io::ErrorKind::NetworkUnreachable
+            )))
+            .allows_utp_fallback()
+        );
+        assert!(
+            !FetchError::PreHandshakeIo(io_err(io::ErrorKind::UnexpectedEof)).allows_utp_fallback()
+        );
+        assert!(
+            !FetchError::PreHandshakeIo(io_err(io::ErrorKind::BrokenPipe)).allows_utp_fallback()
+        );
+        assert!(
+            !FetchError::PreHandshakeIo(io_err(io::ErrorKind::ConnectionRefused))
+                .allows_utp_fallback()
+        );
 
         assert!(
             !FetchError::Transport(TransportError::InvalidPeerAddr(addr)).allows_utp_fallback()
@@ -156,14 +207,33 @@ mod tests {
             !FetchError::Transport(TransportError::AddressFamilyDisabled(addr))
                 .allows_utp_fallback()
         );
-        assert!(!FetchError::Transport(TransportError::Bind(io_err())).allows_utp_fallback());
+        assert!(
+            !FetchError::Transport(TransportError::Bind(io_err(io::ErrorKind::AddrInUse)))
+                .allows_utp_fallback()
+        );
         assert!(
             !FetchError::Transport(TransportError::Utp("utp error".to_owned()))
                 .allows_utp_fallback()
         );
-        assert!(!FetchError::PostHandshakeIo(io_err()).allows_utp_fallback());
+        assert!(
+            !FetchError::PostHandshakeIo(io_err(io::ErrorKind::ConnectionReset))
+                .allows_utp_fallback()
+        );
         assert!(!FetchError::Timeout.allows_utp_fallback());
+        assert!(!FetchError::HandshakeMismatch.allows_utp_fallback());
+        assert!(!FetchError::UnsupportedExtension.allows_utp_fallback());
+        assert!(!FetchError::MalformedFrame.allows_utp_fallback());
+        assert!(!FetchError::FrameTooLarge.allows_utp_fallback());
+        assert!(!FetchError::TooManyIgnoredFrames.allows_utp_fallback());
+        assert!(!FetchError::DuplicateExtHandshake.allows_utp_fallback());
+        assert!(!FetchError::UnexpectedMetadataBeforeHandshake.allows_utp_fallback());
         assert!(!FetchError::PeerRejected.allows_utp_fallback());
+        assert!(!FetchError::Wire(WireError::InvalidHandshakeHeader).allows_utp_fallback());
+        assert!(!FetchError::Assembler(AssemblerError::AlreadyComplete).allows_utp_fallback());
         assert!(!FetchError::HashMismatch.allows_utp_fallback());
+        assert!(
+            !FetchError::InvalidMetainfo(MetainfoError::UnsupportedMetaVersion { version: 99 })
+                .allows_utp_fallback()
+        );
     }
 }
