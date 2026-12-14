@@ -43,8 +43,10 @@ const EMPTY_CANDIDATE_BACKOFF: Duration = Duration::from_millis(100);
 const TRANSIENT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 const SHUTDOWN_OUTER_GRACE: Duration = Duration::from_millis(250);
 const GET_PEERS_FANOUT_EXTRA_NODES: usize = 3;
+const GET_PEERS_FANOUT_FAST_EXIT_PEERS: usize = 3;
+const GET_PEERS_FANOUT_GRACE_WINDOW: Duration = Duration::from_millis(300);
 const GET_PEERS_MIN_PEERS_BEFORE_FANOUT: usize = 1;
-const DISCOVERED_PROBED_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(32_768).unwrap();
+const DISCOVERED_PROBED_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(131_072).unwrap();
 const DISCOVERED_PROBED_TTL: Duration = Duration::from_mins(5);
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -1744,6 +1746,13 @@ async fn handle_get_peers_rpc_outcome<D: CrawlerDht>(
     }
 }
 
+async fn wait_optional_sleep(sleep: &mut Option<Pin<Box<tokio::time::Sleep>>>) {
+    match sleep.as_mut() {
+        Some(s) => s.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn run_get_peers_fanout<D: CrawlerDht>(
     worker: &GetPeersWorkerCtx<D>,
     child_shutdown: &mut watch::Receiver<bool>,
@@ -1786,6 +1795,8 @@ async fn run_get_peers_fanout<D: CrawlerDht>(
         });
     }
 
+    let fast_exit_target = worker.max_peers.min(GET_PEERS_FANOUT_FAST_EXIT_PEERS);
+    let mut grace_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
     let mut cancelled_by_shutdown = false;
     loop {
         if *child_shutdown.borrow() {
@@ -1796,6 +1807,9 @@ async fn run_get_peers_fanout<D: CrawlerDht>(
             biased;
             () = wait_shutdown(child_shutdown) => {
                 cancelled_by_shutdown = true;
+                break;
+            }
+            () = wait_optional_sleep(&mut grace_sleep) => {
                 break;
             }
             joined = fanout_set.join_next() => {
@@ -1817,8 +1831,11 @@ async fn run_get_peers_fanout<D: CrawlerDht>(
                     cancelled_by_shutdown = true;
                     break;
                 }
-                if acc.peers.len() >= worker.max_peers {
+                if acc.peers.len() >= fast_exit_target || fanout_set.is_empty() {
                     break;
+                }
+                if !acc.peers.is_empty() && grace_sleep.is_none() {
+                    grace_sleep = Some(Box::pin(tokio::time::sleep(GET_PEERS_FANOUT_GRACE_WINDOW)));
                 }
             }
         }
@@ -1866,7 +1883,9 @@ async fn process_get_peers_job<D: CrawlerDht>(
         .await;
     }
 
-    if !acc.peers.is_empty() {
+    if cancelled_by_shutdown {
+        drop(job.ticket);
+    } else if !acc.peers.is_empty() {
         worker.metrics.inc_get_peers_ok();
         let _ = send_with_shutdown(
             &meta_tx,
@@ -1877,8 +1896,6 @@ async fn process_get_peers_job<D: CrawlerDht>(
             &mut child_shutdown,
         )
         .await;
-    } else if cancelled_by_shutdown {
-        drop(job.ticket);
     } else {
         match outcome {
             EmptyAttemptOutcome::RespondedEmpty => {
@@ -4457,5 +4474,264 @@ mod tests {
         assert_eq!(pings, vec![(v1, admitted_unique)]);
         assert!(!pings.iter().any(|&(_, a)| a == rejected_addr));
         assert_eq!(report.metrics.discovered_nodes_dropped, 0);
+    }
+
+    fn setup_grace_fanout_harness(
+        seed: u8,
+        fanout_nodes: &[(CanonicalAddr, Duration, Vec<SocketAddr>)],
+    ) -> (
+        DhtHash,
+        Arc<FakeCrawlerDht>,
+        Arc<FakeCrawlerFetcher>,
+        Arc<FakeCrawlerStore>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let ih = InfoHashV1::new([seed; 20]);
+        let hash = ih.to_dht_hash();
+        let owner = v4_vnode(0);
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![owner]));
+        let fetcher = Arc::new(FakeCrawlerFetcher::default());
+        let store = Arc::new(FakeCrawlerStore::default());
+
+        let src = v4_addr(10, 6881);
+        setup_fanout_sample(
+            &dht,
+            owner,
+            src,
+            hash,
+            Ok(empty_krpc_response(NodeId::new([10; 20]))),
+        );
+
+        {
+            let mut g = dht.state.lock().unwrap();
+            for (idx, (addr, delay, peers)) in fanout_nodes.iter().enumerate() {
+                let id_byte = u8::try_from(0x20 + idx).expect("small test index");
+                g.closest_nodes
+                    .push(make_routed_node(owner, id_byte, *addr));
+                let mut resp = empty_krpc_response(NodeId::new([id_byte; 20]));
+                resp.values = peers.clone();
+                g.get_peers_responses.insert((owner, *addr, hash), Ok(resp));
+                if !delay.is_zero() {
+                    g.get_peers_delays.insert((owner, *addr, hash), *delay);
+                }
+            }
+        }
+
+        let (fetch_started_tx, fetch_started_rx) = tokio::sync::oneshot::channel();
+        {
+            let mut fg = fetcher.state.lock().unwrap();
+            fg.started_tx.insert(hash, fetch_started_tx);
+            let dummy_peer: SocketAddr = "198.51.100.1:6881".parse().unwrap();
+            fg.behaviors.insert(
+                hash,
+                success_behavior(ih, &format!("grace_{seed}"), 1024, false, dummy_peer),
+            );
+        }
+
+        (hash, dht, fetcher, store, fetch_started_rx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_peers_fanout_grace_window_early_exit_with_stalled_peer() {
+        let mut cfg = test_config();
+        cfg.crawler.triage_batch_size = nz(1);
+
+        let peer_1: SocketAddr = "198.51.100.101:6881".parse().unwrap();
+        let (hash, dht, fetcher, store, fetch_started_rx) = setup_grace_fanout_harness(
+            0xD1,
+            &[
+                (v4_addr(20, 6881), Duration::ZERO, vec![peer_1]),
+                (v4_addr(21, 6881), Duration::from_secs(60), Vec::new()),
+            ],
+        );
+
+        let started = tokio::time::Instant::now();
+        let (_ptx, prx) = mpsc::channel(8);
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            Arc::clone(&dht),
+            prx,
+            Arc::clone(&fetcher),
+            Arc::clone(&store),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        tokio::select! {
+            res = fetch_started_rx => res.expect("fetcher started"),
+            () = tokio::time::sleep(Duration::from_millis(350)) => {
+                panic!("fan-out grace window did not exit within 350ms");
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= GET_PEERS_FANOUT_GRACE_WINDOW && elapsed <= Duration::from_millis(350),
+            "expected grace-window exit in [300ms, 350ms], got {elapsed:?}"
+        );
+
+        pump_until(|| store.snapshot_in_flight().is_empty()).await;
+        let report = handle.shutdown().await;
+        assert_eq!(report.metrics.get_peers_ok, 1);
+        let calls = fetcher.state.lock().unwrap().calls.clone();
+        assert_eq!(calls, vec![(hash, vec![peer_1])]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_peers_fanout_grace_window_accumulates_second_peer_before_300ms() {
+        let mut cfg = test_config();
+        cfg.crawler.triage_batch_size = nz(1);
+
+        let peer_1: SocketAddr = "198.51.100.101:6881".parse().unwrap();
+        let peer_2: SocketAddr = "198.51.100.102:6881".parse().unwrap();
+        let (hash, dht, fetcher, store, fetch_started_rx) = setup_grace_fanout_harness(
+            0xD2,
+            &[
+                (v4_addr(20, 6881), Duration::ZERO, vec![peer_1]),
+                (v4_addr(21, 6881), Duration::from_millis(100), vec![peer_2]),
+                (v4_addr(22, 6881), Duration::from_secs(60), Vec::new()),
+            ],
+        );
+
+        let started = tokio::time::Instant::now();
+        let (_ptx, prx) = mpsc::channel(8);
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            Arc::clone(&dht),
+            prx,
+            Arc::clone(&fetcher),
+            Arc::clone(&store),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        tokio::select! {
+            res = fetch_started_rx => res.expect("fetcher started"),
+            () = tokio::time::sleep(Duration::from_secs(1)) => {
+                panic!("fan-out grace window did not complete within 1s");
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= GET_PEERS_FANOUT_GRACE_WINDOW && elapsed < Duration::from_secs(1),
+            "expected grace-window accumulation around 300ms (< 1s), got {elapsed:?}"
+        );
+
+        pump_until(|| store.snapshot_in_flight().is_empty()).await;
+        let report = handle.shutdown().await;
+        assert_eq!(report.metrics.get_peers_ok, 1);
+        let calls = fetcher.state.lock().unwrap().calls.clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, hash);
+        assert_eq!(calls[0].1, vec![peer_1, peer_2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_peers_fanout_fast_exits_immediately_at_three_peers() {
+        let mut cfg = test_config();
+        cfg.crawler.triage_batch_size = nz(1);
+
+        let peer_1: SocketAddr = "198.51.100.101:6881".parse().unwrap();
+        let peer_2: SocketAddr = "198.51.100.102:6881".parse().unwrap();
+        let peer_3: SocketAddr = "198.51.100.103:6881".parse().unwrap();
+        let (hash, dht, fetcher, store, fetch_started_rx) = setup_grace_fanout_harness(
+            0xD3,
+            &[
+                (
+                    v4_addr(20, 6881),
+                    Duration::ZERO,
+                    vec![peer_1, peer_2, peer_3],
+                ),
+                (v4_addr(21, 6881), Duration::from_secs(60), Vec::new()),
+            ],
+        );
+
+        let started = tokio::time::Instant::now();
+        let (_ptx, prx) = mpsc::channel(8);
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            Arc::clone(&dht),
+            prx,
+            Arc::clone(&fetcher),
+            Arc::clone(&store),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        tokio::select! {
+            res = fetch_started_rx => res.expect("fetcher started"),
+            () = tokio::time::sleep(Duration::from_millis(50)) => {
+                panic!("fan-out did not fast-exit within 50ms when 3 peers arrived");
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "expected immediate fast-exit (< 50ms), got {elapsed:?}"
+        );
+
+        pump_until(|| store.snapshot_in_flight().is_empty()).await;
+        let report = handle.shutdown().await;
+        assert_eq!(report.metrics.get_peers_ok, 1);
+        let calls = fetcher.state.lock().unwrap().calls.clone();
+        assert_eq!(calls, vec![(hash, vec![peer_1, peer_2, peer_3])]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_peers_fanout_shutdown_during_grace_window_cancels_without_get_peers_ok() {
+        let mut cfg = test_config();
+        cfg.crawler.triage_batch_size = nz(1);
+
+        let owner = v4_vnode(0);
+        let peer_1: SocketAddr = "198.51.100.101:6881".parse().unwrap();
+        let stalled_node = v4_addr(21, 6881);
+        let (hash, dht, fetcher, store, _fetch_started_rx) = setup_grace_fanout_harness(
+            0xD4,
+            &[
+                (v4_addr(20, 6881), Duration::ZERO, vec![peer_1]),
+                (stalled_node, Duration::from_secs(60), Vec::new()),
+            ],
+        );
+        let (stalled_started_tx, stalled_started_rx) = tokio::sync::oneshot::channel();
+        dht.state
+            .lock()
+            .unwrap()
+            .get_peers_started_tx
+            .insert((owner, stalled_node, hash), stalled_started_tx);
+
+        let started = tokio::time::Instant::now();
+        let (_ptx, prx) = mpsc::channel(8);
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            Arc::clone(&dht),
+            prx,
+            Arc::clone(&fetcher),
+            Arc::clone(&store),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        stalled_started_rx.await.expect("stalled fanout started");
+        // Advance 100ms into the 300ms grace window (< 300ms) while node #2 is still stalled.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            fetcher.state.lock().unwrap().calls.is_empty(),
+            "fetcher must not be invoked before grace window expires"
+        );
+
+        let report = handle.shutdown().await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "shutdown during grace window must cancel immediately, got {elapsed:?}"
+        );
+        assert_eq!(report.metrics.get_peers_ok, 0);
+        assert_eq!(fetcher.state.lock().unwrap().calls, Vec::new());
+        let sg = store.state.lock().unwrap();
+        assert_eq!(sg.failed, Vec::new());
+        assert!(sg.in_flight.is_empty());
     }
 }
