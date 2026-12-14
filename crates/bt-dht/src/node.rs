@@ -28,7 +28,8 @@ use crate::error::RpcError;
 use crate::peer_store::PeerStore;
 use crate::rate_limit::{KeyedIpLimiter, TokenBucket};
 use crate::routing::{
-    Bep51Outcome, InsertOutcome, NodeSnapshot, RoutingFilterSnapshot, RoutingTable,
+    BUCKET_REPLACEMENT_FAILURE_THRESHOLD, Bep51Outcome, InsertOutcome, NodeSnapshot,
+    RoutingFilterSnapshot, RoutingTable,
 };
 use crate::token::TokenManager;
 use crate::transport::UdpTransport;
@@ -47,6 +48,8 @@ const MAX_SAMPLE_REPLY_HASHES: usize = 20;
 const MAX_GET_PEERS_REPLY_VALUES: usize = 64;
 const IO_ERR_LOG_COOLDOWN: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_CONSECUTIVE_FAILURES: NonZeroU8 = NonZeroU8::new(3).unwrap();
+const _: () =
+    assert!(BUCKET_REPLACEMENT_FAILURE_THRESHOLD < DEFAULT_MAX_CONSECUTIVE_FAILURES.get());
 
 /// Shared atomic counters exposed by [`DhtNode`] and aggregated across a DHT service.
 #[derive(Debug, Default)]
@@ -3322,19 +3325,34 @@ mod tests {
             "full healthy BEP 42 bucket must reject discovery candidate"
         );
 
-        // 2) Single non-evicting failure via record_failure_by_id flips bucket back to Open.
+        // 2) Single non-evicting failure (0->1) keeps bucket closed; 2nd non-evicting failure (1->2)
+        //    via record_failure_by_id reopens bucket before eviction at 3.
         assert!(
             !node
                 .handle
                 .record_failure_by_id(id1, NonZeroU8::new(3).expect("3"))
                 .await
-                .expect("record failure")
+                .expect("record failure 1")
+        );
+        tokio::time::advance(SWEEP_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !node.handle.would_admit_discovered(cand_id, cand_addr),
+            "single non-evicting failure 0->1 must keep full verified bucket closed"
+        );
+
+        assert!(
+            !node
+                .handle
+                .record_failure_by_id(id1, NonZeroU8::new(3).expect("3"))
+                .await
+                .expect("record failure 2")
         );
         tokio::time::advance(SWEEP_INTERVAL).await;
         tokio::task::yield_now().await;
         assert!(
             node.handle.would_admit_discovered(cand_id, cand_addr),
-            "non-evicting failure 0->1 must reopen bucket for discovery"
+            "2nd non-evicting failure 1->2 must reopen bucket for discovery"
         );
 
         // 3) Re-heal id1 -> bucket becomes FullHealthyVerified again.
@@ -3343,20 +3361,29 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!node.handle.would_admit_discovered(cand_id, cand_addr));
 
-        // 4) Single non-evicting failure via handle_sweep outbound query timeout updates snapshot
-        //    on the same sweep tick!
-        let h = node.handle.clone();
-        let timeout_fut = tokio::spawn(async move { h.ping(addr1).await });
-        let _ = node.wire.next_sent().await;
-        tokio::time::advance(cfg.query_timeout + SWEEP_INTERVAL).await;
-        assert!(matches!(
-            timeout_fut.await.expect("join"),
-            Err(RpcError::Timeout)
-        ));
-        assert!(
-            node.handle.would_admit_discovered(cand_id, cand_addr),
-            "outbound sweep timeout 0->1 must publish Open bucket on same tick"
-        );
+        // 4) handle_sweep outbound query timeout: 1st timeout (0->1) keeps bucket closed, 2nd
+        //    timeout (1->2) publishes Open bucket on the same sweep tick before eviction at 3!
+        for attempt in 1..=2u8 {
+            let h = node.handle.clone();
+            let timeout_fut = tokio::spawn(async move { h.ping(addr1).await });
+            let _ = node.wire.next_sent().await;
+            tokio::time::advance(cfg.query_timeout + SWEEP_INTERVAL).await;
+            assert!(matches!(
+                timeout_fut.await.expect("join"),
+                Err(RpcError::Timeout)
+            ));
+            if attempt == 1 {
+                assert!(
+                    !node.handle.would_admit_discovered(cand_id, cand_addr),
+                    "first sweep timeout 0->1 must keep full verified bucket closed"
+                );
+            } else {
+                assert!(
+                    node.handle.would_admit_discovered(cand_id, cand_addr),
+                    "second sweep timeout 1->2 must publish Open bucket on same tick"
+                );
+            }
+        }
 
         // 5) Re-heal id1 to FullHealthyVerified, then trigger BEP 42 rekey_origin (3rd distinct
         //    prefix vote) and verify snapshot publishes immediately without waiting for sweep.

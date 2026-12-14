@@ -16,6 +16,12 @@ pub const MIN_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 /// Maximum allowed BEP 51 `sample_infohashes` polling interval (`1 hour`).
 pub const MAX_SAMPLE_INTERVAL: Duration = Duration::from_hours(1);
 
+/// Minimum consecutive query failures before a full routing bucket reopens for discovery probing.
+///
+/// Requiring `2` failures prevents single-packet-loss churn on healthy buckets while reopening
+/// degraded buckets before eviction at `3` (`DEFAULT_MAX_CONSECUTIVE_FAILURES`).
+pub const BUCKET_REPLACEMENT_FAILURE_THRESHOLD: u8 = 2;
+
 /// Tracks whether a remote node supports BEP 51 (`sample_infohashes`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Bep51Support {
@@ -59,12 +65,14 @@ pub enum RejectReason {
 /// Admission state of a single Kademlia bucket for lock-free discovery pre-filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BucketAdmission {
-    /// Bucket has open slots (`len < k_bucket_size`) or at least one failing node
-    /// (`consecutive_failures > 0`).
+    /// Bucket has open slots (`len < k_bucket_size`) or at least one replaceable failing node
+    /// (`consecutive_failures >= BUCKET_REPLACEMENT_FAILURE_THRESHOLD`).
     Open,
-    /// Bucket is full of zero-failure nodes, but at least one lacks BEP 42 verification.
+    /// Bucket is full of nodes below [`BUCKET_REPLACEMENT_FAILURE_THRESHOLD`] failures, but at least
+    /// one lacks BEP 42 verification.
     Bep42UpgradeOnly,
-    /// Bucket is full of zero-failure BEP 42-verified nodes.
+    /// Bucket is full of BEP 42-verified nodes below [`BUCKET_REPLACEMENT_FAILURE_THRESHOLD`]
+    /// failures.
     ///
     /// Discovery pre-filtering intentionally skips this bucket (even though
     /// [`RoutingTable::upsert_responded`] would evict the oldest verified node) to avoid
@@ -287,15 +295,20 @@ impl RoutingTable {
 
     /// Computes a [`RoutingFilterSnapshot`] summarizing per-bucket and table-wide discovery
     /// admission eligibility.
+    ///
+    /// Full buckets stay closed on a single transient failure (`consecutive_failures == 1`) and
+    /// reopen as [`BucketAdmission::Open`] once a node reaches
+    /// [`BUCKET_REPLACEMENT_FAILURE_THRESHOLD`], while `table_bep42_only` stays aligned with
+    /// [`RoutingTable::upsert_responded`]'s replacement rule (`consecutive_failures == 0 && bep42_verified`).
     #[must_use]
     pub fn filter_snapshot(&self) -> RoutingFilterSnapshot {
         let k = self.k_bucket_size.get();
         let buckets = std::array::from_fn(|idx| {
             let bucket = &self.buckets[idx];
             if bucket.len() < k
-                || bucket
-                    .iter()
-                    .any(|id| self.nodes[id].consecutive_failures > 0)
+                || bucket.iter().any(|id| {
+                    self.nodes[id].consecutive_failures >= BUCKET_REPLACEMENT_FAILURE_THRESHOLD
+                })
             {
                 BucketAdmission::Open
             } else if bucket.iter().any(|id| !self.nodes[id].bep42_verified) {
@@ -1513,7 +1526,16 @@ mod tests {
         assert!(!full_snap.would_admit(ver_third, addr_ver_third));
         assert!(!full_snap.would_admit(id_in_bucket(origin, 159, 55), addr_unverified));
 
-        // A single non-evicting failure in bucket 159 flips it back to Open!
+        // A single non-evicting failure (0 -> 1) keeps a full verified bucket closed; a second
+        // non-evicting failure (1 -> 2, reaching BUCKET_REPLACEMENT_FAILURE_THRESHOLD) reopens it.
+        assert!(!table.record_failure_by_id(&ver_1, nz_u8(3)));
+        let one_fail_snap = table.filter_snapshot();
+        assert_eq!(
+            one_fail_snap.buckets[159],
+            BucketAdmission::FullHealthyVerified
+        );
+        assert!(!one_fail_snap.would_admit(id_in_bucket(origin, 159, 55), addr_unverified));
+
         assert!(!table.record_failure_by_id(&ver_1, nz_u8(3)));
         let degraded_snap = table.filter_snapshot();
         assert_eq!(degraded_snap.buckets[159], BucketAdmission::Open);
@@ -1585,7 +1607,9 @@ mod tests {
 
         let target_bucket = &by_bucket[bucket_idx];
         let admission = if target_bucket.len() < table.k_bucket_size().get()
-            || target_bucket.iter().any(|s| s.consecutive_failures > 0)
+            || target_bucket
+                .iter()
+                .any(|s| s.consecutive_failures >= BUCKET_REPLACEMENT_FAILURE_THRESHOLD)
         {
             BucketAdmission::Open
         } else if target_bucket.iter().any(|s| !s.bep42_verified) {
@@ -1656,17 +1680,19 @@ mod tests {
         Upgrade = 9,
         Full = 10,
         TableBep42 = 11,
+        FullVerifiedWithSingleFailure = 12,
+        OpenVerifiedWithTwoFailures = 13,
     }
 
     #[derive(Default)]
-    struct DifferentialCoverage([bool; 12]);
+    struct DifferentialCoverage([bool; 14]);
 
     impl DifferentialCoverage {
         fn mark(&mut self, ev: DiffEvent) {
             self.0[ev as usize] = true;
         }
 
-        fn record_snapshot(&mut self, snap: &RoutingFilterSnapshot) {
+        fn record_snapshot(&mut self, table: &RoutingTable, snap: &RoutingFilterSnapshot) {
             if snap.table_bep42_only {
                 self.mark(DiffEvent::TableBep42);
             }
@@ -1675,6 +1701,38 @@ mod tests {
                     BucketAdmission::Open => self.mark(DiffEvent::Open),
                     BucketAdmission::Bep42UpgradeOnly => self.mark(DiffEvent::Upgrade),
                     BucketAdmission::FullHealthyVerified => self.mark(DiffEvent::Full),
+                }
+            }
+
+            let mut by_bucket: [Vec<NodeSnapshot>; 160] = std::array::from_fn(|_| Vec::new());
+            for s in table.snapshot_all() {
+                if let Some(idx) = table
+                    .origin()
+                    .xor_distance(&s.id)
+                    .bucket_index()
+                    .map(usize::from)
+                {
+                    by_bucket[idx].push(s);
+                }
+            }
+            let k = table.k_bucket_size().get();
+            for (idx, entries) in by_bucket.iter().enumerate() {
+                if entries.len() == k && entries.iter().all(|s| s.bep42_verified) {
+                    if entries.iter().any(|s| s.consecutive_failures == 1)
+                        && !entries
+                            .iter()
+                            .any(|s| s.consecutive_failures >= BUCKET_REPLACEMENT_FAILURE_THRESHOLD)
+                        && snap.buckets[idx] == BucketAdmission::FullHealthyVerified
+                    {
+                        self.mark(DiffEvent::FullVerifiedWithSingleFailure);
+                    }
+                    if entries
+                        .iter()
+                        .any(|s| s.consecutive_failures == BUCKET_REPLACEMENT_FAILURE_THRESHOLD)
+                        && snap.buckets[idx] == BucketAdmission::Open
+                    {
+                        self.mark(DiffEvent::OpenVerifiedWithTwoFailures);
+                    }
                 }
             }
         }
@@ -1726,23 +1784,29 @@ mod tests {
                     }
                 }
                 7..=8 => {
+                    let live = table.snapshot_all();
+                    let (target_id, target_addr) = if live.is_empty() {
+                        pool[(rng.next_u32() as usize) % pool.len()]
+                    } else {
+                        let picked = live[(rng.next_u32() as usize) % live.len()];
+                        (picked.id, picked.addr)
+                    };
                     if step % 2 == 0 {
-                        let (id, _) = pool[(rng.next_u32() as usize) % pool.len()];
-                        if table.contains_id(&id) {
-                            if table.record_failure_by_id(&id, nz_u8(2)) {
+                        if table.contains_id(&target_id) {
+                            if table.record_failure_by_id(&target_id, nz_u8(3)) {
                                 cov.mark(DiffEvent::FailEvict);
                             } else {
                                 cov.mark(DiffEvent::FailNonEvict);
                             }
                         }
-                    } else {
-                        let (_, addr) = pool[(rng.next_u32() as usize) % pool.len()];
-                        if table.contains_addr(&addr) {
-                            if table.record_failure_by_addr(&addr, nz_u8(2)).is_some() {
-                                cov.mark(DiffEvent::FailEvict);
-                            } else {
-                                cov.mark(DiffEvent::FailNonEvict);
-                            }
+                    } else if table.contains_addr(&target_addr) {
+                        if table
+                            .record_failure_by_addr(&target_addr, nz_u8(3))
+                            .is_some()
+                        {
+                            cov.mark(DiffEvent::FailEvict);
+                        } else {
+                            cov.mark(DiffEvent::FailNonEvict);
                         }
                     }
                 }
@@ -1754,7 +1818,7 @@ mod tests {
             }
 
             let snap = table.filter_snapshot();
-            cov.record_snapshot(&snap);
+            cov.record_snapshot(&table, &snap);
 
             for probe_idx in 0..3 {
                 let (pid, paddr) = pool[((step + probe_idx) * 7) % pool.len()];
