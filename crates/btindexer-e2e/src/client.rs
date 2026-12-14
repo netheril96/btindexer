@@ -3,21 +3,19 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use http::header::{
-    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING, X_CONTENT_TYPE_OPTIONS,
-};
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use http::header::{CACHE_CONTROL, CONNECTION, CONTENT_TYPE, HOST, X_CONTENT_TYPE_OPTIONS};
+use http::{HeaderMap, HeaderName, Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt as _, Empty, Limited};
+use hyper::body::Incoming;
+use hyper_util::rt::TokioIo;
 use serde::Deserialize;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
+use tokio::task::JoinHandle;
 
 use crate::error::E2eError;
 
 const EXPECTED_CONTENT_TYPE_NDJSON: &str = "application/x-ndjson";
-const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_HEADERS: usize = 64;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CHUNK_LINE_BYTES: usize = 1024;
 const MAX_NDJSON_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Deserialized file entry returned by `/v1/torrents/{hash}` and `/v1/search?include_files=true`.
@@ -257,50 +255,46 @@ impl UdsApiClient {
             let _ = write!(path, "&limit={limit}");
         }
 
-        let (status, headers, mut reader) = self.send_get_head(&path).await?;
-        verify_security_headers(&headers)?;
-        let framing = determine_body_framing(&headers)?;
+        let (resp, _conn_guard) = self.send_get(&path).await?;
+        let status = resp.status();
+        verify_security_headers(resp.headers())?;
 
         if status != StatusCode::OK {
-            let err_body = reader.read_body_bytes(framing, MAX_BODY_BYTES).await?;
+            let err_body = read_bounded_body(resp.into_body()).await?;
             return Err(E2eError::Http(format!(
                 "GET {path} returned unexpected status {status}: {}",
                 String::from_utf8_lossy(&err_body)
             )));
         }
 
-        let content_type = headers
+        let content_type = resp
+            .headers()
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| {
                 E2eError::Http("missing Content-Type header on /v1/search".to_owned())
             })?;
-        if !content_type.starts_with(EXPECTED_CONTENT_TYPE_NDJSON) {
+        let media_type = content_type.split(';').next().unwrap_or("").trim();
+        if !media_type.eq_ignore_ascii_case(EXPECTED_CONTENT_TYPE_NDJSON) {
             return Err(E2eError::Http(format!(
                 "expected Content-Type '{EXPECTED_CONTENT_TYPE_NDJSON}', got '{content_type}'"
             )));
         }
 
+        let mut body = resp.into_body();
         let mut line_buf = Vec::new();
         let mut hits = Vec::new();
-        reader
-            .stream_body(framing, MAX_BODY_BYTES, |chunk| {
-                line_buf.extend_from_slice(chunk);
-                if line_buf.len() > MAX_NDJSON_LINE_BYTES {
-                    return Err(E2eError::Http(format!(
-                        "NDJSON line exceeded maximum {MAX_NDJSON_LINE_BYTES} bytes"
-                    )));
-                }
-                while let Some(newline_pos) = line_buf.iter().position(|&b| b == b'\n') {
-                    let raw_line: Vec<u8> = line_buf.drain(..=newline_pos).collect();
-                    let trimmed = raw_line[..raw_line.len() - 1].trim_ascii();
-                    if !trimmed.is_empty() {
-                        hits.push(parse_ndjson_line(trimmed)?);
-                    }
-                }
-                Ok(())
-            })
-            .await?;
+
+        while let Some(frame_res) = body.frame().await {
+            let frame = frame_res.map_err(|err| {
+                E2eError::Http(format!("failed reading /v1/search stream frame: {err}"))
+            })?;
+            let Ok(data) = frame.into_data() else {
+                // Ignore HTTP trailer frames.
+                continue;
+            };
+            consume_ndjson_chunk(data.as_ref(), &mut line_buf, &mut hits)?;
+        }
 
         let trailing = line_buf.trim_ascii();
         if !trailing.is_empty() {
@@ -320,28 +314,110 @@ impl UdsApiClient {
         &self,
         path_and_query: &str,
     ) -> Result<(StatusCode, HeaderMap, Vec<u8>), E2eError> {
-        let (status, headers, mut reader) = self.send_get_head(path_and_query).await?;
-        let framing = determine_body_framing(&headers)?;
-        let body = reader.read_body_bytes(framing, MAX_BODY_BYTES).await?;
-        Ok((status, headers, body))
+        let (resp, _conn_guard) = self.send_get(path_and_query).await?;
+        let (parts, body) = resp.into_parts();
+        let bytes = read_bounded_body(body).await?;
+        Ok((parts.status, parts.headers, bytes))
     }
 
-    async fn send_get_head(
+    async fn send_get(
         &self,
         path_and_query: &str,
-    ) -> Result<(StatusCode, HeaderMap, BufferedUdsReader), E2eError> {
+    ) -> Result<(Response<Incoming>, ConnDriverGuard), E2eError> {
         validate_request_target(path_and_query)?;
-        let mut stream = UnixStream::connect(&self.socket_path).await?;
-        let req = format!(
-            "GET {path_and_query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(req.as_bytes()).await?;
-        stream.flush().await?;
+        let stream = UnixStream::connect(&self.socket_path).await?;
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|err| E2eError::Http(format!("HTTP/1.1 handshake failed: {err}")))?;
 
-        let mut reader = BufferedUdsReader::new(stream);
-        let (status, headers) = reader.read_response_head().await?;
-        Ok((status, headers, reader))
+        let conn_guard = ConnDriverGuard(Some(tokio::spawn(async move {
+            if let Err(err) = conn.await {
+                tracing::debug!(error = %err, "UDS HTTP/1.1 connection driver ended");
+            }
+        })));
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(path_and_query)
+            .header(HOST, "localhost")
+            .header(CONNECTION, "close")
+            .body(Empty::<&'static [u8]>::new())
+            .map_err(|err| E2eError::Http(format!("failed to build HTTP request: {err}")))?;
+
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|err| E2eError::Http(format!("HTTP/1.1 request failed: {err}")))?;
+        Ok((resp, conn_guard))
     }
+}
+
+struct ConnDriverGuard(Option<JoinHandle<()>>);
+
+impl Drop for ConnDriverGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+async fn read_bounded_body(body: Incoming) -> Result<Vec<u8>, E2eError> {
+    let limited = Limited::new(body, MAX_BODY_BYTES);
+    let collected = limited
+        .collect()
+        .await
+        .map_err(|err| E2eError::Http(format!("failed reading HTTP response body: {err}")))?;
+    Ok(collected.to_bytes().to_vec())
+}
+
+fn consume_ndjson_chunk(
+    chunk: &[u8],
+    line_buf: &mut Vec<u8>,
+    hits: &mut Vec<TorrentDto>,
+) -> Result<(), E2eError> {
+    let mut rest = chunk;
+    while let Some(nl_pos) = rest.iter().position(|&b| b == b'\n') {
+        let segment = &rest[..nl_pos];
+        if line_buf.len().saturating_add(segment.len()) > MAX_NDJSON_LINE_BYTES {
+            return Err(E2eError::Http(format!(
+                "NDJSON line exceeded maximum {MAX_NDJSON_LINE_BYTES} bytes"
+            )));
+        }
+        if line_buf.is_empty() {
+            let trimmed = segment.trim_ascii();
+            if !trimmed.is_empty() {
+                hits.push(parse_ndjson_line(trimmed)?);
+            }
+        } else {
+            line_buf.extend_from_slice(segment);
+            let res = {
+                let trimmed = line_buf.trim_ascii();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    parse_ndjson_line(trimmed).map(Some)
+                }
+            };
+            line_buf.clear();
+            if let Some(dto) = res? {
+                hits.push(dto);
+            }
+        }
+        rest = &rest[nl_pos + 1..];
+    }
+
+    if !rest.is_empty() {
+        if line_buf.len().saturating_add(rest.len()) > MAX_NDJSON_LINE_BYTES {
+            return Err(E2eError::Http(format!(
+                "NDJSON line exceeded maximum {MAX_NDJSON_LINE_BYTES} bytes"
+            )));
+        }
+        line_buf.extend_from_slice(rest);
+    }
+
+    Ok(())
 }
 
 /// Verifies that `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` are present
@@ -404,353 +480,6 @@ fn validate_request_target(target: &str) -> Result<(), E2eError> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BodyFraming {
-    Chunked,
-    ContentLength(usize),
-    CloseDelimited,
-}
-
-fn determine_body_framing(headers: &HeaderMap) -> Result<BodyFraming, E2eError> {
-    let has_te = headers.contains_key(TRANSFER_ENCODING);
-    let has_cl = headers.contains_key(CONTENT_LENGTH);
-    if has_te && has_cl {
-        return Err(E2eError::Http(
-            "conflicting Transfer-Encoding and Content-Length headers".to_owned(),
-        ));
-    }
-
-    if has_te {
-        let mut codings = Vec::new();
-        for val in headers.get_all(TRANSFER_ENCODING) {
-            let s = val.to_str().map_err(|err| {
-                E2eError::Http(format!("non-UTF-8 Transfer-Encoding header: {err}"))
-            })?;
-            for raw in s.split(',') {
-                let coding = raw.trim();
-                if !coding.is_empty() {
-                    codings.push(coding);
-                }
-            }
-        }
-        if codings.len() != 1 || !codings[0].eq_ignore_ascii_case("chunked") {
-            return Err(E2eError::Http(format!(
-                "unsupported or duplicate Transfer-Encoding codings: {codings:?}"
-            )));
-        }
-        return Ok(BodyFraming::Chunked);
-    }
-
-    let mut content_length: Option<usize> = None;
-    for val in headers.get_all(CONTENT_LENGTH) {
-        let s = val
-            .to_str()
-            .map_err(|err| E2eError::Http(format!("non-UTF-8 Content-Length header: {err}")))?
-            .trim();
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(E2eError::Http(format!(
-                "invalid Content-Length header '{s}'"
-            )));
-        }
-        let parsed = s.parse::<usize>().map_err(|err| {
-            E2eError::Http(format!("Content-Length '{s}' overflowed usize: {err}"))
-        })?;
-        if let Some(prev) = content_length
-            && prev != parsed
-        {
-            return Err(E2eError::Http(format!(
-                "conflicting Content-Length headers ({prev} vs {parsed})"
-            )));
-        }
-        content_length = Some(parsed);
-    }
-
-    if let Some(len) = content_length {
-        if len > MAX_BODY_BYTES {
-            return Err(E2eError::Http(format!(
-                "Content-Length {len} exceeds maximum {MAX_BODY_BYTES} bytes"
-            )));
-        }
-        return Ok(BodyFraming::ContentLength(len));
-    }
-
-    Ok(BodyFraming::CloseDelimited)
-}
-
-struct BufferedUdsReader {
-    stream: UnixStream,
-    buf: Vec<u8>,
-    pos: usize,
-}
-
-impl BufferedUdsReader {
-    fn new(stream: UnixStream) -> Self {
-        Self {
-            stream,
-            buf: Vec::with_capacity(4096),
-            pos: 0,
-        }
-    }
-
-    fn buffered(&self) -> &[u8] {
-        &self.buf[self.pos..]
-    }
-
-    fn compact_if_needed(&mut self) {
-        if self.pos > 0 {
-            if self.pos == self.buf.len() {
-                self.buf.clear();
-            } else {
-                self.buf.copy_within(self.pos.., 0);
-                self.buf.truncate(self.buf.len() - self.pos);
-            }
-            self.pos = 0;
-        }
-    }
-
-    async fn fill_buf(&mut self) -> Result<usize, E2eError> {
-        self.compact_if_needed();
-        let mut tmp = [0u8; 4096];
-        let n = self.stream.read(&mut tmp).await?;
-        self.buf.extend_from_slice(&tmp[..n]);
-        Ok(n)
-    }
-
-    async fn read_response_head(&mut self) -> Result<(StatusCode, HeaderMap), E2eError> {
-        loop {
-            if let Some(end) = find_header_terminator(&self.buf) {
-                let mut parsed_headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
-                let mut resp = httparse::Response::new(&mut parsed_headers);
-                let header_end = match resp.parse(&self.buf[..end]) {
-                    Ok(httparse::Status::Complete(n)) => n,
-                    Ok(httparse::Status::Partial) => {
-                        return Err(E2eError::Http(
-                            "incomplete HTTP response headers before CRLFCRLF".to_owned(),
-                        ));
-                    }
-                    Err(err) => {
-                        return Err(E2eError::Http(format!(
-                            "malformed HTTP response head: {err}"
-                        )));
-                    }
-                };
-                let code = resp.code.ok_or_else(|| {
-                    E2eError::Http("missing HTTP response status code".to_owned())
-                })?;
-                let status = StatusCode::from_u16(code).map_err(|err| {
-                    E2eError::Http(format!("invalid HTTP status code {code}: {err}"))
-                })?;
-
-                let mut header_map = HeaderMap::new();
-                for hdr in resp.headers {
-                    let name = HeaderName::from_bytes(hdr.name.as_bytes()).map_err(|err| {
-                        E2eError::Http(format!("invalid HTTP header name '{}': {err}", hdr.name))
-                    })?;
-                    let value = HeaderValue::from_bytes(hdr.value).map_err(|err| {
-                        E2eError::Http(format!("invalid HTTP header value for {name}: {err}"))
-                    })?;
-                    header_map.append(name, value);
-                }
-
-                self.pos = header_end;
-                return Ok((status, header_map));
-            }
-
-            if self.buf.len() >= MAX_HEADER_BYTES {
-                return Err(E2eError::Http(format!(
-                    "HTTP response headers exceeded maximum {MAX_HEADER_BYTES} bytes"
-                )));
-            }
-            if self.fill_buf().await? == 0 {
-                return Err(E2eError::Http(
-                    "unexpected EOF while reading HTTP response headers".to_owned(),
-                ));
-            }
-        }
-    }
-
-    async fn read_body_bytes(
-        &mut self,
-        framing: BodyFraming,
-        max_bytes: usize,
-    ) -> Result<Vec<u8>, E2eError> {
-        let mut out = Vec::new();
-        self.stream_body(framing, max_bytes, |chunk| {
-            out.extend_from_slice(chunk);
-            Ok(())
-        })
-        .await?;
-        Ok(out)
-    }
-
-    async fn stream_body<F>(
-        &mut self,
-        framing: BodyFraming,
-        max_bytes: usize,
-        mut on_chunk: F,
-    ) -> Result<(), E2eError>
-    where
-        F: FnMut(&[u8]) -> Result<(), E2eError>,
-    {
-        match framing {
-            BodyFraming::ContentLength(expected) => {
-                if expected > max_bytes {
-                    return Err(E2eError::Http(format!(
-                        "Content-Length {expected} exceeds maximum {max_bytes} bytes"
-                    )));
-                }
-                let mut remaining = expected;
-                while remaining > 0 {
-                    if self.buffered().is_empty() && self.fill_buf().await? == 0 {
-                        return Err(E2eError::Http(format!(
-                            "unexpected EOF reading Content-Length body ({remaining} bytes remaining)"
-                        )));
-                    }
-                    let avail = self.buffered().len().min(remaining);
-                    on_chunk(&self.buf[self.pos..self.pos + avail])?;
-                    self.pos += avail;
-                    remaining -= avail;
-                }
-                Ok(())
-            }
-            BodyFraming::CloseDelimited => {
-                let mut total = 0_usize;
-                loop {
-                    if !self.buffered().is_empty() {
-                        let len = self.buffered().len();
-                        total = total
-                            .checked_add(len)
-                            .filter(|&t| t <= max_bytes)
-                            .ok_or_else(|| {
-                                E2eError::Http(format!(
-                                    "HTTP response body exceeded maximum {max_bytes} bytes"
-                                ))
-                            })?;
-                        on_chunk(&self.buf[self.pos..])?;
-                        self.pos = self.buf.len();
-                    }
-                    if self.fill_buf().await? == 0 {
-                        break;
-                    }
-                }
-                Ok(())
-            }
-            BodyFraming::Chunked => {
-                let mut total = 0_usize;
-                loop {
-                    let line = self.read_crlf_line(MAX_CHUNK_LINE_BYTES).await?;
-                    let chunk_size = parse_chunk_size_line(&line)?;
-                    if chunk_size == 0 {
-                        // Consume optional trailer lines up to the terminating empty CRLF line.
-                        let mut trailer_bytes = 0_usize;
-                        loop {
-                            let trailer = self.read_crlf_line(MAX_CHUNK_LINE_BYTES).await?;
-                            if trailer.is_empty() {
-                                break;
-                            }
-                            trailer_bytes = trailer_bytes
-                                .checked_add(trailer.len() + 2)
-                                .filter(|&b| b <= MAX_HEADER_BYTES)
-                                .ok_or_else(|| {
-                                    E2eError::Http("chunked trailer headers too large".to_owned())
-                                })?;
-                        }
-                        break;
-                    }
-
-                    total = total
-                        .checked_add(chunk_size)
-                        .filter(|&t| t <= max_bytes)
-                        .ok_or_else(|| {
-                            E2eError::Http(format!(
-                                "chunked HTTP response body exceeded maximum {max_bytes} bytes"
-                            ))
-                        })?;
-
-                    let mut remaining = chunk_size;
-                    while remaining > 0 {
-                        if self.buffered().is_empty() && self.fill_buf().await? == 0 {
-                            return Err(E2eError::Http(
-                                "unexpected EOF inside chunked payload".to_owned(),
-                            ));
-                        }
-                        let take = self.buffered().len().min(remaining);
-                        on_chunk(&self.buf[self.pos..self.pos + take])?;
-                        self.pos += take;
-                        remaining -= take;
-                    }
-
-                    let mut crlf = [0u8; 2];
-                    self.read_exact(&mut crlf).await?;
-                    if crlf != *b"\r\n" {
-                        return Err(E2eError::Http(
-                            "missing CRLF terminator after chunk payload".to_owned(),
-                        ));
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
-
-    async fn read_crlf_line(&mut self, max_len: usize) -> Result<Vec<u8>, E2eError> {
-        loop {
-            if let Some(rel_pos) = self.buffered().windows(2).position(|w| w == b"\r\n") {
-                if rel_pos > max_len {
-                    return Err(E2eError::Http(format!(
-                        "chunk header/trailer line exceeded {max_len} bytes"
-                    )));
-                }
-                let line = self.buf[self.pos..self.pos + rel_pos].to_vec();
-                self.pos += rel_pos + 2;
-                return Ok(line);
-            }
-            if self.buffered().len() > max_len + 2 {
-                return Err(E2eError::Http(format!(
-                    "chunk header/trailer line exceeded {max_len} bytes without CRLF"
-                )));
-            }
-            if self.fill_buf().await? == 0 {
-                return Err(E2eError::Http(
-                    "unexpected EOF reading chunked framing line".to_owned(),
-                ));
-            }
-        }
-    }
-
-    async fn read_exact(&mut self, mut dst: &mut [u8]) -> Result<(), E2eError> {
-        while !dst.is_empty() {
-            if self.buffered().is_empty() && self.fill_buf().await? == 0 {
-                return Err(E2eError::Http(
-                    "unexpected EOF reading chunk terminator".to_owned(),
-                ));
-            }
-            let take = self.buffered().len().min(dst.len());
-            dst[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
-            self.pos += take;
-            dst = &mut dst[take..];
-        }
-        Ok(())
-    }
-}
-
-fn find_header_terminator(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|idx| idx + 4)
-}
-
-fn parse_chunk_size_line(line: &[u8]) -> Result<usize, E2eError> {
-    let text = std::str::from_utf8(line)
-        .map_err(|err| E2eError::Http(format!("non-UTF-8 chunk size line: {err}")))?;
-    let hex_part = text.split(';').next().unwrap_or("").trim();
-    if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(E2eError::Http(format!("invalid chunk size '{hex_part}'")));
-    }
-    usize::from_str_radix(hex_part, 16)
-        .map_err(|err| E2eError::Http(format!("chunk size '{hex_part}' overflow: {err}")))
-}
-
 fn parse_ndjson_line(line: &[u8]) -> Result<TorrentDto, E2eError> {
     match serde_json::from_slice::<TorrentDto>(line) {
         Ok(dto) => Ok(dto),
@@ -788,7 +517,7 @@ fn percent_encode_query_value(input: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
-    use tokio::io::{AsyncBufReadExt as _, BufReader};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::net::UnixListener;
 
     use super::*;
@@ -1069,19 +798,19 @@ mod tests {
                 s.write_all(resp.as_bytes()).await.unwrap();
             }
 
-            // 3. Unsupported Transfer-Encoding (gzip)
+            // 3. Invalid HTTP status line
             {
                 let (mut s, _) = listener.accept().await.unwrap();
                 let _ = read_http_request_target(&mut s).await;
-                let resp = "HTTP/1.1 200 OK\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nTransfer-Encoding: gzip\r\n\r\nabc";
+                let resp = "NOT_HTTP/1.1 200 OK\r\n\r\n";
                 s.write_all(resp.as_bytes()).await.unwrap();
             }
 
-            // 4. Transfer-Encoding + Content-Length conflict
+            // 4. Truncated chunked body (EOF before terminating 0-length chunk)
             {
                 let (mut s, _) = listener.accept().await.unwrap();
                 let _ = read_http_request_target(&mut s).await;
-                let resp = "HTTP/1.1 200 OK\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+                let resp = "HTTP/1.1 200 OK\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
                 s.write_all(resp.as_bytes()).await.unwrap();
             }
 
@@ -1136,6 +865,86 @@ mod tests {
             matches!(stream_err, E2eError::Http(ref msg) if msg.contains("stream_error")),
             "expected stream_error Http error, got {stream_err:?}"
         );
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_enforces_max_body_bytes_and_max_ndjson_line_bytes() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("api.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let client = UdsApiClient::new(&sock_path);
+
+        let over_body = MAX_BODY_BYTES + 1;
+        let big_name = "a".repeat(2_200_000);
+        let h1 = sample_torrent_json(1, &big_name, false);
+        let h2 = sample_torrent_json(2, &big_name, false);
+        assert!(h1.len() < MAX_NDJSON_LINE_BYTES);
+        let multi_payload = format!("{h1}\n{h2}\n");
+        assert!(multi_payload.len() > MAX_NDJSON_LINE_BYTES);
+        let over_line = MAX_NDJSON_LINE_BYTES + 1;
+
+        let server = tokio::spawn(async move {
+            // 1. get_raw rejects > MAX_BODY_BYTES (16 MiB) via Limited.
+            {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let _ = read_http_request_target(&mut s).await;
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {over_body}\r\n\r\n");
+                let _ = s.write_all(head.as_bytes()).await;
+                let block = vec![b' '; 65_536];
+                let mut sent = 0;
+                while sent < over_body {
+                    let n = (over_body - sent).min(block.len());
+                    if s.write_all(&block[..n]).await.is_err() {
+                        break;
+                    }
+                    sent += n;
+                }
+            }
+
+            // 2. search_ndjson accepts multi-line > 4 MiB payload when each line <= 4 MiB.
+            {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let _ = read_http_request_target(&mut s).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n",
+                    multi_payload.len()
+                );
+                s.write_all(head.as_bytes()).await.unwrap();
+                s.write_all(multi_payload.as_bytes()).await.unwrap();
+            }
+
+            // 3. search_ndjson rejects single line > MAX_NDJSON_LINE_BYTES (4 MiB).
+            {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let _ = read_http_request_target(&mut s).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {over_line}\r\n\r\n"
+                );
+                let _ = s.write_all(head.as_bytes()).await;
+                let block = vec![b'x'; 65_536];
+                let mut sent = 0;
+                while sent < over_line {
+                    let n = (over_line - sent).min(block.len());
+                    if s.write_all(&block[..n]).await.is_err() {
+                        break;
+                    }
+                    sent += n;
+                }
+            }
+        });
+
+        assert!(matches!(
+            client.get_raw("/healthz").await,
+            Err(E2eError::Http(_))
+        ));
+        let hits = client.search_ndjson("a", false, None).await.unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(matches!(
+            client.search_ndjson("x", false, None).await,
+            Err(E2eError::Http(_))
+        ));
 
         server.await.unwrap();
     }
