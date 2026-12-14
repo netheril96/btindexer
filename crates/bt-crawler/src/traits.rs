@@ -102,6 +102,17 @@ pub trait CrawlerDht: Send + Sync + 'static {
         vnode: VirtualNodeId,
         addr: CanonicalAddr,
     ) -> impl Future<Output = ()> + Send;
+
+    /// Synchronously checks whether `vnode`'s routing table would admit a newly discovered
+    /// `(id, addr)` contact (defaults to `true` for test doubles).
+    fn admits_discovered_node(
+        &self,
+        _vnode: VirtualNodeId,
+        _id: NodeId,
+        _addr: CanonicalAddr,
+    ) -> bool {
+        true
+    }
 }
 
 /// Production [`CrawlerDht`] adapter backed by [`DhtService`] and [`TokioHostResolver`].
@@ -243,6 +254,15 @@ impl CrawlerDht for LiveCrawlerDht {
                 tracing::warn!(%vnode, %addr, %err, "failed to record node failure by addr");
             }
         }
+    }
+
+    fn admits_discovered_node(
+        &self,
+        vnode: VirtualNodeId,
+        id: NodeId,
+        addr: CanonicalAddr,
+    ) -> bool {
+        self.service.would_admit_discovered(vnode, id, addr)
     }
 }
 

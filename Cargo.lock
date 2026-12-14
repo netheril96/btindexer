@@ -231,6 +231,7 @@ dependencies = [
  "bt-metainfo",
  "bt-protocol",
  "bt-store",
+ "quick_cache",
  "rand 0.9.4",
  "tempfile",
  "thiserror",

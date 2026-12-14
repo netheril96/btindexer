@@ -44,6 +44,8 @@ const TRANSIENT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 const SHUTDOWN_OUTER_GRACE: Duration = Duration::from_millis(250);
 const GET_PEERS_FANOUT_EXTRA_NODES: usize = 3;
 const GET_PEERS_MIN_PEERS_BEFORE_FANOUT: usize = 3;
+const DISCOVERED_PROBED_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(32_768).unwrap();
+const DISCOVERED_PROBED_TTL: Duration = Duration::from_mins(5);
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -288,7 +290,7 @@ where
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (target_tx, target_rx) = watch::channel(random_node_id());
 
-    let (discovered_tx, discovered_rx) = mpsc::channel::<CanonicalAddr>(channel_cap);
+    let (discovered_tx, discovered_rx) = mpsc::channel::<DiscoveredTarget>(channel_cap);
     let (triage_tx, triage_rx) = mpsc::channel::<DiscoveryItem>(channel_cap);
     let (get_peers_tx, get_peers_rx) = mpsc::channel::<GetPeersJob>(channel_cap);
     let (metadata_tx, metadata_rx) = mpsc::channel::<MetadataJob>(channel_cap);
@@ -299,11 +301,13 @@ where
     let get_peers_sem = Arc::new(Semaphore::new(cfg.crawler.get_peers_concurrency.get()));
     let metadata_sem = Arc::new(Semaphore::new(cfg.crawler.metadata_fetch_concurrency.get()));
     let selector = Arc::new(VnodeSelector::new(vnodes));
+    let discovered_filter = Arc::new(DiscoveredNodeFilter::new());
 
     let mut phase2_tasks = spawn_dht_tasks(
         &ctx,
         cfg,
         Arc::clone(&selector),
+        Arc::clone(&discovered_filter),
         target_tx,
         target_rx,
         discovered_tx.clone(),
@@ -331,6 +335,7 @@ where
         tokio::spawn(get_peers_task(
             ctx.clone(),
             selector,
+            discovered_filter,
             cfg.metainfo.max_peers_per_torrent,
             get_peers_sem,
             GetPeersChannels {
@@ -378,10 +383,11 @@ fn spawn_dht_tasks<D, F, S, C>(
     ctx: &PipelineCtx<D, F, S, C>,
     cfg: &ResolvedConfig,
     selector: Arc<VnodeSelector>,
+    discovered_filter: Arc<DiscoveredNodeFilter>,
     target_tx: watch::Sender<NodeId>,
     target_rx: watch::Receiver<NodeId>,
-    discovered_tx: mpsc::Sender<CanonicalAddr>,
-    discovered_rx: mpsc::Receiver<CanonicalAddr>,
+    discovered_tx: mpsc::Sender<DiscoveredTarget>,
+    discovered_rx: mpsc::Receiver<DiscoveredTarget>,
     triage_tx: mpsc::Sender<DiscoveryItem>,
     shutdown_rx: &watch::Receiver<bool>,
 ) -> Vec<JoinHandle<usize>>
@@ -419,6 +425,8 @@ where
         )),
         tokio::spawn(find_node_task(
             ctx.clone(),
+            Arc::clone(&selector),
+            Arc::clone(&discovered_filter),
             Arc::new(Semaphore::new(find_node_conc)),
             find_node_conc,
             target_rx.clone(),
@@ -427,13 +435,14 @@ where
         )),
         tokio::spawn(ping_discovered_task(
             ctx.clone(),
-            selector,
             Arc::new(Semaphore::new(find_node_conc)),
             discovered_rx,
             shutdown_rx.clone(),
         )),
         tokio::spawn(sample_infohashes_task(
             ctx.clone(),
+            selector,
+            discovered_filter,
             Arc::new(Semaphore::new(sample_conc)),
             sample_conc,
             target_rx,
@@ -555,17 +564,78 @@ impl VnodeSelector {
         }
     }
 
-    fn select_round_robin(&self, family: IpFamily) -> Option<VirtualNodeId> {
+    fn next_vnode_offset(&self, family: IpFamily) -> Option<(&[VirtualNodeId], usize)> {
         match family {
             IpFamily::V4 if !self.v4.is_empty() => {
                 let idx = self.rr_v4.fetch_add(1, Ordering::Relaxed) % self.v4.len();
-                Some(self.v4[idx])
+                Some((&self.v4, idx))
             }
             IpFamily::V6 if !self.v6.is_empty() => {
                 let idx = self.rr_v6.fetch_add(1, Ordering::Relaxed) % self.v6.len();
-                Some(self.v6[idx])
+                Some((&self.v6, idx))
             }
             IpFamily::V4 | IpFamily::V6 => None,
+        }
+    }
+
+    fn select_round_robin(&self, family: IpFamily) -> Option<VirtualNodeId> {
+        self.next_vnode_offset(family)
+            .map(|(vnodes, idx)| vnodes[idx])
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiscoveredTarget {
+    vnode: VirtualNodeId,
+    addr: CanonicalAddr,
+}
+
+struct DiscoveredNodeFilter {
+    probed: quick_cache::sync::Cache<CanonicalAddr, std::time::Instant>,
+    ttl: Duration,
+}
+
+impl DiscoveredNodeFilter {
+    fn new() -> Self {
+        Self::with_params(DISCOVERED_PROBED_CACHE_CAPACITY, DISCOVERED_PROBED_TTL)
+    }
+
+    fn with_params(capacity: NonZeroUsize, ttl: Duration) -> Self {
+        Self {
+            probed: quick_cache::sync::Cache::new(capacity.get()),
+            ttl,
+        }
+    }
+
+    fn select_target<D: CrawlerDht>(
+        &self,
+        dht: &D,
+        selector: &VnodeSelector,
+        id: NodeId,
+        addr: CanonicalAddr,
+        now: std::time::Instant,
+    ) -> Option<DiscoveredTarget> {
+        if !addr.is_routable_peer() {
+            return None;
+        }
+        if let Some(seen_at) = self.probed.get(&addr)
+            && now.saturating_duration_since(seen_at) < self.ttl
+        {
+            return None;
+        }
+        let (vnodes, start_idx) = selector.next_vnode_offset(addr.family())?;
+        for offset in 0..vnodes.len() {
+            let vnode = vnodes[(start_idx + offset) % vnodes.len()];
+            if dht.admits_discovered_node(vnode, id, addr) {
+                return Some(DiscoveredTarget { vnode, addr });
+            }
+        }
+        None
+    }
+
+    fn mark_enqueued(&self, addr: CanonicalAddr, now: std::time::Instant) {
+        if !self.ttl.is_zero() {
+            self.probed.insert(addr, now);
         }
     }
 }
@@ -621,21 +691,34 @@ enum TriageDispatch {
     Metadata(MetadataJob),
 }
 
-fn push_discovered_nodes(
+fn push_discovered_nodes<D: CrawlerDht>(
     res: &KrpcResponse,
-    tx: &mpsc::Sender<CanonicalAddr>,
+    dht: &D,
+    selector: &VnodeSelector,
+    filter: &DiscoveredNodeFilter,
+    tx: &mpsc::Sender<DiscoveredTarget>,
     metrics: &CrawlerMetrics,
 ) {
-    for node in &res.nodes {
-        let addr = CanonicalAddr::from_v4(node.addr());
-        if matches!(tx.try_send(addr), Err(mpsc::error::TrySendError::Full(_))) {
-            metrics.inc_discovered_nodes_dropped();
-        }
-    }
-    for node in &res.nodes6 {
-        let addr = CanonicalAddr::from_socket_addr(std::net::SocketAddr::V6(node.addr()));
-        if matches!(tx.try_send(addr), Err(mpsc::error::TrySendError::Full(_))) {
-            metrics.inc_discovered_nodes_dropped();
+    let now = Instant::now().into_std();
+    let candidates = res
+        .nodes
+        .iter()
+        .map(|node| (node.id(), CanonicalAddr::from_v4(node.addr())))
+        .chain(res.nodes6.iter().map(|node| {
+            (
+                node.id(),
+                CanonicalAddr::from_socket_addr(SocketAddr::V6(node.addr())),
+            )
+        }));
+
+    for (id, addr) in candidates {
+        let Some(target) = filter.select_target(dht, selector, id, addr, now) else {
+            continue;
+        };
+        match tx.try_send(target) {
+            Ok(()) => filter.mark_enqueued(addr, now),
+            Err(mpsc::error::TrySendError::Full(_)) => metrics.inc_discovered_nodes_dropped(),
+            Err(mpsc::error::TrySendError::Closed(_)) => break,
         }
     }
 }
@@ -957,12 +1040,15 @@ where
     drain_join_set_until(&mut join_set, ctx.drain_timeout).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn find_node_task<D, F, S, C>(
     ctx: PipelineCtx<D, F, S, C>,
+    selector: Arc<VnodeSelector>,
+    discovered_filter: Arc<DiscoveredNodeFilter>,
     sem: Arc<Semaphore>,
     batch_limit: usize,
     target_rx: watch::Receiver<NodeId>,
-    discovered_tx: mpsc::Sender<CanonicalAddr>,
+    discovered_tx: mpsc::Sender<DiscoveredTarget>,
     mut shutdown: watch::Receiver<bool>,
 ) -> usize
 where
@@ -1007,13 +1093,15 @@ where
         };
         let sought = *target_rx.borrow();
         let dht = Arc::clone(&ctx.dht);
+        let sel = Arc::clone(&selector);
+        let disc_filter = Arc::clone(&discovered_filter);
         let tx = discovered_tx.clone();
         let metrics = Arc::clone(&ctx.metrics);
 
         join_set.spawn(async move {
             let _permit = permit;
             match dht.query_find_node_on(owner, node.addr, sought).await {
-                Ok(res) => push_discovered_nodes(&res, &tx, &metrics),
+                Ok(res) => push_discovered_nodes(&res, &*dht, &sel, &disc_filter, &tx, &metrics),
                 Err(RpcError::Timeout | RpcError::SendFailed(_)) => {
                     dht.record_failure_by_id(owner, node.id).await;
                 }
@@ -1034,9 +1122,8 @@ where
 
 async fn ping_discovered_task<D, F, S, C>(
     ctx: PipelineCtx<D, F, S, C>,
-    selector: Arc<VnodeSelector>,
     sem: Arc<Semaphore>,
-    mut discovered_rx: mpsc::Receiver<CanonicalAddr>,
+    mut discovered_rx: mpsc::Receiver<DiscoveredTarget>,
     mut shutdown: watch::Receiver<bool>,
 ) -> usize
 where
@@ -1052,31 +1139,38 @@ where
         let Some(permit) = acquire_permit_or_shutdown(&sem, &mut shutdown).await else {
             break;
         };
-        let Some(addr) = recv_or_shutdown(&mut discovered_rx, &mut shutdown).await else {
+        let Some(target) = recv_or_shutdown(&mut discovered_rx, &mut shutdown).await else {
             drop(permit);
             break;
-        };
-        let Some(vnode) = selector.select_round_robin(addr.family()) else {
-            drop(permit);
-            continue;
         };
 
         let dht = Arc::clone(&ctx.dht);
         join_set.spawn(async move {
             let _permit = permit;
-            let _ = dht.query_ping_on(vnode, addr).await;
+            let _ = dht.query_ping_on(target.vnode, target.addr).await;
         });
     }
 
     drain_join_set_until(&mut join_set, ctx.drain_timeout).await
 }
 
+struct SampleRpcSinks<'a> {
+    selector: &'a VnodeSelector,
+    discovered_filter: &'a DiscoveredNodeFilter,
+    disc_tx: &'a mpsc::Sender<DiscoveredTarget>,
+    tri_tx: &'a mpsc::Sender<DiscoveryItem>,
+    metrics: &'a CrawlerMetrics,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn sample_infohashes_task<D, F, S, C>(
     ctx: PipelineCtx<D, F, S, C>,
+    selector: Arc<VnodeSelector>,
+    discovered_filter: Arc<DiscoveredNodeFilter>,
     sem: Arc<Semaphore>,
     batch_limit: usize,
     target_rx: watch::Receiver<NodeId>,
-    discovered_tx: mpsc::Sender<CanonicalAddr>,
+    discovered_tx: mpsc::Sender<DiscoveredTarget>,
     triage_tx: mpsc::Sender<DiscoveryItem>,
     mut shutdown: watch::Receiver<bool>,
 ) -> usize
@@ -1122,6 +1216,8 @@ where
         };
         let sought = *target_rx.borrow();
         let dht = Arc::clone(&ctx.dht);
+        let sel = Arc::clone(&selector);
+        let disc_filter = Arc::clone(&discovered_filter);
         let disc_tx = discovered_tx.clone();
         let tri_tx = triage_tx.clone();
         let metrics = Arc::clone(&ctx.metrics);
@@ -1132,16 +1228,14 @@ where
             let result = dht
                 .query_sample_infohashes_on(routed.owner, routed.node.addr, sought)
                 .await;
-            handle_sample_rpc(
-                &*dht,
-                routed,
-                result,
-                &disc_tx,
-                &tri_tx,
-                &metrics,
-                &mut child_shutdown,
-            )
-            .await;
+            let sinks = SampleRpcSinks {
+                selector: &sel,
+                discovered_filter: &disc_filter,
+                disc_tx: &disc_tx,
+                tri_tx: &tri_tx,
+                metrics: &metrics,
+            };
+            handle_sample_rpc(&*dht, routed, result, &sinks, &mut child_shutdown).await;
         });
     }
 
@@ -1152,15 +1246,20 @@ async fn handle_sample_rpc<D: CrawlerDht>(
     dht: &D,
     routed: RoutedNode,
     result: Result<KrpcResponse, RpcError>,
-    disc_tx: &mpsc::Sender<CanonicalAddr>,
-    tri_tx: &mpsc::Sender<DiscoveryItem>,
-    metrics: &CrawlerMetrics,
+    sinks: &SampleRpcSinks<'_>,
     shutdown: &mut watch::Receiver<bool>,
 ) {
     let RoutedNode { owner, node } = routed;
+    let SampleRpcSinks {
+        selector,
+        discovered_filter,
+        disc_tx,
+        tri_tx,
+        metrics,
+    } = *sinks;
     match result {
         Ok(res) => {
-            push_discovered_nodes(&res, disc_tx, metrics);
+            push_discovered_nodes(&res, dht, selector, discovered_filter, disc_tx, metrics);
             match res.samples {
                 None => {
                     dht.record_bep51_outcome(owner, node.id, Bep51Outcome::Unsupported)
@@ -1443,7 +1542,7 @@ fn materialize_triage_dispatches(
 
 struct GetPeersChannels {
     rx: mpsc::Receiver<GetPeersJob>,
-    discovered_tx: mpsc::Sender<CanonicalAddr>,
+    discovered_tx: mpsc::Sender<DiscoveredTarget>,
     metadata_tx: mpsc::Sender<MetadataJob>,
     failed_tx: mpsc::Sender<InFlightTicket>,
 }
@@ -1565,8 +1664,9 @@ struct GetPeersWorkerCtx<D> {
     dht: Arc<D>,
     metrics: Arc<CrawlerMetrics>,
     selector: Arc<VnodeSelector>,
+    discovered_filter: Arc<DiscoveredNodeFilter>,
     max_peers: usize,
-    disc_tx: mpsc::Sender<CanonicalAddr>,
+    disc_tx: mpsc::Sender<DiscoveredTarget>,
 }
 
 impl<D> Clone for GetPeersWorkerCtx<D> {
@@ -1575,6 +1675,7 @@ impl<D> Clone for GetPeersWorkerCtx<D> {
             dht: Arc::clone(&self.dht),
             metrics: Arc::clone(&self.metrics),
             selector: Arc::clone(&self.selector),
+            discovered_filter: Arc::clone(&self.discovered_filter),
             max_peers: self.max_peers,
             disc_tx: self.disc_tx.clone(),
         }
@@ -1606,7 +1707,14 @@ async fn handle_get_peers_rpc_outcome<D: CrawlerDht>(
 ) -> (EmptyAttemptOutcome, Option<KrpcResponse>, usize, bool) {
     match res {
         Ok(reply) => {
-            push_discovered_nodes(&reply, &worker.disc_tx, &worker.metrics);
+            push_discovered_nodes(
+                &reply,
+                &*worker.dht,
+                &worker.selector,
+                &worker.discovered_filter,
+                &worker.disc_tx,
+                &worker.metrics,
+            );
             let added = merge_dialable_peers(
                 &reply.values,
                 &worker.selector,
@@ -1790,6 +1898,7 @@ async fn process_get_peers_job<D: CrawlerDht>(
 async fn get_peers_task<D, F, S, C>(
     ctx: PipelineCtx<D, F, S, C>,
     selector: Arc<VnodeSelector>,
+    discovered_filter: Arc<DiscoveredNodeFilter>,
     max_peers_per_torrent: NonZeroUsize,
     sem: Arc<Semaphore>,
     mut channels: GetPeersChannels,
@@ -1806,6 +1915,7 @@ where
         dht: Arc::clone(&ctx.dht),
         metrics: Arc::clone(&ctx.metrics),
         selector,
+        discovered_filter,
         max_peers: max_peers_per_torrent.get(),
         disc_tx: channels.discovered_tx,
     };
@@ -2245,6 +2355,8 @@ mod tests {
         }
     }
 
+    type AdmitFilterFn = Arc<dyn Fn(VirtualNodeId, NodeId, CanonicalAddr) -> bool + Send + Sync>;
+
     #[derive(Default)]
     struct FakeDhtState {
         vnodes: Vec<VirtualNodeId>,
@@ -2271,6 +2383,8 @@ mod tests {
         get_peers_delays: HashMap<(VirtualNodeId, CanonicalAddr, DhtHash), Duration>,
         get_peers_started_tx:
             HashMap<(VirtualNodeId, CanonicalAddr, DhtHash), tokio::sync::oneshot::Sender<()>>,
+        admit_filter: Option<AdmitFilterFn>,
+        admits_called: Vec<(VirtualNodeId, NodeId, CanonicalAddr)>,
     }
 
     #[derive(Default)]
@@ -2462,6 +2576,17 @@ mod tests {
                 .failures_by_addr
                 .push((vnode, addr));
             std::future::ready(())
+        }
+
+        fn admits_discovered_node(
+            &self,
+            vnode: VirtualNodeId,
+            id: NodeId,
+            addr: CanonicalAddr,
+        ) -> bool {
+            let mut g = self.state.lock().unwrap();
+            g.admits_called.push((vnode, id, addr));
+            g.admit_filter.as_ref().is_none_or(|f| f(vnode, id, addr))
         }
     }
 
@@ -4098,5 +4223,229 @@ mod tests {
             "shutdown must not record failure cooldown"
         );
         assert!(sg.in_flight.is_empty());
+    }
+
+    #[test]
+    fn discovered_node_filter_unroutable_ttl_dedup_and_vnode_routing() {
+        let v4_0 = v4_vnode(0);
+        let v4_1 = v4_vnode(1);
+        let selector = VnodeSelector::new(&[v4_0, v4_1]);
+        let dht = FakeCrawlerDht::with_vnodes(vec![v4_0, v4_1]);
+        let filter = DiscoveredNodeFilter::with_params(nz(64), Duration::from_secs(300));
+        let t0 = std::time::Instant::now();
+        let id = NodeId::new([0x12; 20]);
+
+        // 1) Unroutable addresses are rejected BEFORE touching probed cache or admits_discovered_node.
+        for bad_addr in [
+            canonicalize_socket_addr("0.0.0.0:6881".parse().unwrap()),
+            canonicalize_socket_addr("198.51.100.1:0".parse().unwrap()),
+            canonicalize_socket_addr("224.0.0.1:6881".parse().unwrap()),
+            canonicalize_socket_addr("255.255.255.255:6881".parse().unwrap()),
+        ] {
+            assert!(
+                filter
+                    .select_target(&dht, &selector, id, bad_addr, t0)
+                    .is_none()
+            );
+        }
+        assert_eq!(dht.state.lock().unwrap().admits_called, Vec::new());
+
+        // 2) Dedup skips duplicate addr within TTL without calling admits_discovered_node or
+        //    advancing round-robin; backward clock jump is safe; exact t0 + ttl re-admits!
+        let addr_a = v4_addr(10, 6881);
+        assert_eq!(
+            filter.select_target(&dht, &selector, id, addr_a, t0),
+            Some(DiscoveredTarget {
+                vnode: v4_0,
+                addr: addr_a
+            })
+        );
+        filter.mark_enqueued(addr_a, t0);
+        assert_eq!(dht.state.lock().unwrap().admits_called.len(), 1);
+
+        assert!(
+            filter
+                .select_target(&dht, &selector, id, addr_a, t0 + Duration::from_millis(1))
+                .is_none()
+        );
+        if let Some(earlier) = t0.checked_sub(Duration::from_secs(1)) {
+            assert!(
+                filter
+                    .select_target(&dht, &selector, id, addr_a, earlier)
+                    .is_none()
+            );
+        }
+        assert!(
+            filter
+                .select_target(&dht, &selector, id, addr_a, t0 + Duration::from_secs(299))
+                .is_none()
+        );
+        assert_eq!(dht.state.lock().unwrap().admits_called.len(), 1);
+
+        let addr_b = v4_addr(11, 6881);
+        assert_eq!(
+            filter.select_target(&dht, &selector, id, addr_b, t0 + Duration::from_secs(1)),
+            Some(DiscoveredTarget {
+                vnode: v4_1,
+                addr: addr_b
+            })
+        );
+        assert_eq!(
+            filter
+                .select_target(&dht, &selector, id, addr_a, t0 + Duration::from_secs(300))
+                .map(|t| t.addr),
+            Some(addr_a)
+        );
+
+        // 3) Multi-vnode fallback: test two consecutive fresh addrs (covering start_idx 1 and 0)
+        //    so v4_0 rejecting explicitly falls back to v4_1.
+        dht.state.lock().unwrap().admits_called.clear();
+        dht.state.lock().unwrap().admit_filter = Some(Arc::new(move |vnode, _, _| vnode == v4_1));
+        let addr_c1 = v4_addr(12, 6881);
+        let addr_c2 = v4_addr(13, 6881);
+        assert_eq!(
+            filter.select_target(&dht, &selector, id, addr_c1, t0),
+            Some(DiscoveredTarget {
+                vnode: v4_1,
+                addr: addr_c1
+            })
+        );
+        assert_eq!(
+            filter.select_target(&dht, &selector, id, addr_c2, t0),
+            Some(DiscoveredTarget {
+                vnode: v4_1,
+                addr: addr_c2
+            })
+        );
+        let calls = dht.state.lock().unwrap().admits_called.clone();
+        assert!(calls.contains(&(v4_0, id, addr_c2)));
+        assert!(calls.contains(&(v4_1, id, addr_c2)));
+
+        // Both vnodes reject -> None.
+        dht.state.lock().unwrap().admit_filter = Some(Arc::new(|_, _, _| false));
+        assert!(
+            filter
+                .select_target(&dht, &selector, id, v4_addr(14, 6881), t0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn discovered_node_filter_channel_full_does_not_suppress_retry() {
+        let v4_0 = v4_vnode(0);
+        let selector = VnodeSelector::new(&[v4_0]);
+        let dht = FakeCrawlerDht::with_vnodes(vec![v4_0]);
+        let filter = DiscoveredNodeFilter::with_params(nz(64), Duration::from_secs(300));
+        let addr_full = v4_addr(14, 6881);
+        let (tx, mut rx) = mpsc::channel::<DiscoveredTarget>(1);
+        let metrics = CrawlerMetrics::default();
+
+        let mut resp = empty_krpc_response(NodeId::new([0x22; 20]));
+        resp.nodes = vec![
+            CompactNodeV4::new(
+                NodeId::new([0x31; 20]),
+                SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 15), 6881),
+            )
+            .unwrap(),
+            CompactNodeV4::new(
+                NodeId::new([0x32; 20]),
+                SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 14), 6881),
+            )
+            .unwrap(),
+        ];
+        push_discovered_nodes(&resp, &dht, &selector, &filter, &tx, &metrics);
+        assert_eq!(metrics.snapshot().discovered_nodes_dropped, 1);
+
+        assert_eq!(rx.try_recv().unwrap().addr, v4_addr(15, 6881));
+        assert!(rx.try_recv().is_err());
+
+        resp.nodes = vec![
+            CompactNodeV4::new(
+                NodeId::new([0x32; 20]),
+                SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 14), 6881),
+            )
+            .unwrap(),
+        ];
+        push_discovered_nodes(&resp, &dht, &selector, &filter, &tx, &metrics);
+        assert_eq!(
+            rx.try_recv()
+                .expect("retry after channel drain must succeed")
+                .addr,
+            addr_full
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pipeline_discovered_prefilter_dedups_routes_to_admitting_vnode_and_skips_drops_metric()
+    {
+        let cfg = test_config();
+        let v0 = v4_vnode(0);
+        let v1 = v4_vnode(1);
+        let src_addr = v4_addr(40, 6881);
+        let admitted_unique = v4_addr(51, 6881);
+        let rejected_addr = v4_addr(52, 6881);
+        let admitted_id = NodeId::new([0x51; 20]);
+        let rejected_id = NodeId::new([0x52; 20]);
+
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![v0, v1]));
+        {
+            let mut g = dht.state.lock().unwrap();
+            // Only v1 admits `admitted_id`; neither vnode admits `rejected_id`.
+            g.admit_filter = Some(Arc::new(move |vnode, id, _| {
+                vnode == v1 && id == admitted_id
+            }));
+            g.find_node_candidates
+                .push_back(make_routed_node(v0, 0x40, src_addr));
+            let mut resp = empty_krpc_response(NodeId::new([0x40; 20]));
+            resp.nodes = vec![
+                // Unroutable (must not be pinged or counted as dropped)
+                CompactNodeV4::new(
+                    admitted_id,
+                    SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 1), 6881),
+                )
+                .unwrap(),
+                // Rejected by admission filter (must not be pinged or counted as dropped)
+                CompactNodeV4::new(
+                    rejected_id,
+                    SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 52), 6881),
+                )
+                .unwrap(),
+                // Admitted only on v1
+                CompactNodeV4::new(
+                    admitted_id,
+                    SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 51), 6881),
+                )
+                .unwrap(),
+                // Duplicate of admitted_unique in same reply (must be deduped!)
+                CompactNodeV4::new(
+                    admitted_id,
+                    SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 51), 6881),
+                )
+                .unwrap(),
+            ];
+            g.find_node_responses.insert((v0, src_addr), Ok(resp));
+        }
+
+        let (_ptx, prx) = mpsc::channel(4);
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            Arc::clone(&dht),
+            prx,
+            Arc::new(FakeCrawlerFetcher::default()),
+            Arc::new(FakeCrawlerStore::default()),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        pump_until(|| !dht.state.lock().unwrap().pings_called.is_empty()).await;
+        tokio::time::advance(Duration::from_millis(20)).await;
+        tokio::task::yield_now().await;
+        let report = handle.shutdown().await;
+
+        let pings = dht.state.lock().unwrap().pings_called.clone();
+        assert_eq!(pings, vec![(v1, admitted_unique)]);
+        assert!(!pings.iter().any(|&(_, a)| a == rejected_addr));
+        assert_eq!(report.metrics.discovered_nodes_dropped, 0);
     }
 }
