@@ -128,13 +128,26 @@ impl AppError {
 /// Error returned by HTTP point-lookup service implementations.
 #[derive(Debug, thiserror::Error)]
 pub enum LookupError {
-    /// Point lookup is unavailable in this server mode (e.g. `--search-only`).
-    #[error("point lookup is unavailable in search-only mode")]
+    /// Point lookup is unavailable on this server instance.
+    #[error("point lookup is unavailable on this server instance")]
     Unavailable,
+
+    /// Point lookup was cancelled due to server shutdown or client disconnect.
+    #[error("lookup cancelled")]
+    Cancelled,
 
     /// Underlying storage error during point lookup.
     #[error("lookup store error: {0}")]
-    Store(#[from] StoreError),
+    Store(StoreError),
+}
+
+impl From<StoreError> for LookupError {
+    fn from(err: StoreError) -> Self {
+        match err {
+            StoreError::Cancelled => Self::Cancelled,
+            other => Self::Store(other),
+        }
+    }
 }
 
 /// Error returned when binding API listeners or servicing API metadata/health checks.
@@ -252,5 +265,10 @@ mod tests {
             format!("{:?}", io_err.exit_code()),
             format!("{:?}", ExitCode::FAILURE)
         );
+
+        assert!(matches!(
+            LookupError::from(StoreError::Cancelled),
+            LookupError::Cancelled
+        ));
     }
 }

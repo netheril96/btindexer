@@ -23,8 +23,8 @@ pub use sqlite::{
 };
 pub use stats_buffer::{MAX_DIRTY_STATS_ENTRIES, SwarmStatsBackend, SwarmStatsBuffer};
 pub use store::{
-    OpenReport, PersistBatchOutcome, RebuildStats, StoreLock, StoreStats, TorrentStore,
-    TorrentWithStats, TriageDecision, inspect_derived_watermark, lookup_offline_v1,
+    OpenReport, PersistBatchOutcome, ReadOnlyLookupStore, RebuildStats, StoreLock, StoreStats,
+    TorrentStore, TorrentWithStats, TriageDecision, inspect_derived_watermark, lookup_offline_v1,
     lookup_offline_v2, rebuild_derived, validate_spool_parent_dir,
 };
 pub use triage_cache::{

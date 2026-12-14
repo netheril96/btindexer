@@ -47,7 +47,7 @@ Examples:
 pub enum Command {
     /// Run the DHT crawler, storage engine, and HTTP API server.
     Serve {
-        /// Serve read-only search/stats/health HTTP endpoints from `metadata.db` without opening `derived/` or binding DHT/uTP sockets.
+        /// Serve read-only search/lookup/stats/health HTTP endpoints from existing `metadata.db` and `derived/` without binding DHT/uTP sockets.
         #[arg(long)]
         search_only: bool,
     },

@@ -59,7 +59,7 @@ pub trait HealthService: Send + Sync + 'static {
 pub struct ApiState {
     /// Streaming boolean search engine (`LinearScanEngine` in production).
     pub search: Arc<dyn SearchEngine>,
-    /// Point-lookup service (`Unavailable` in `--search-only` mode).
+    /// Point-lookup service (`O(1)` derived-index lookup in both daemon and `--search-only` modes).
     pub lookup: Arc<dyn LookupService>,
     /// Live or read-only stats snapshot service.
     pub stats: Arc<dyn StatsService>,
@@ -263,6 +263,11 @@ async fn lookup_torrent_handler(
             StatusCode::NOT_IMPLEMENTED,
             "point lookup is unavailable in search-only mode",
             "lookup_unavailable",
+        ),
+        Err(LookupError::Cancelled) => api_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "lookup cancelled",
+            "service_unavailable",
         ),
         Err(LookupError::Store(err)) => {
             tracing::error!(error = %err, "point lookup failed");
@@ -788,8 +793,23 @@ mod tests {
             serde_json::from_str(&response_text(resp_501).await).expect("json 501");
         assert_eq!(json_501["code"], "lookup_unavailable");
 
+        // 503 Cancelled
+        let (state_503, _tx5) = test_state(
+            Arc::new(FakeSearch::with_hits(Vec::new())),
+            Arc::new(FakeLookup::new(Err(LookupError::Cancelled))),
+            Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
+            Arc::new(FakeHealth { healthy: true }),
+        );
+        let resp_503 = send_get(build_router(state_503), &format!("/v1/torrents/{v1}")).await;
+        assert_eq!(resp_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_security_headers(&resp_503);
+        let json_503: serde_json::Value =
+            serde_json::from_str(&response_text(resp_503).await).expect("json 503");
+        assert_eq!(json_503["code"], "service_unavailable");
+        assert_eq!(json_503["error"], "lookup cancelled");
+
         // Sanitized 500
-        let (state_500, _tx5) = test_state(
+        let (state_500, _tx6) = test_state(
             Arc::new(FakeSearch::with_hits(Vec::new())),
             Arc::new(FakeLookup::new(Err(LookupError::Store(
                 StoreError::DerivedMissing(PathBuf::from("/secret/derived/dir")),

@@ -792,6 +792,171 @@ impl TorrentStore {
     }
 }
 
+/// Read-only lookup, search-stats, and health store for `btindexer serve --search-only`.
+///
+/// Acquires `<derived_dir>.lock` exclusively and opens existing `metadata.db` (strictly
+/// read-only) and Fjall `derived/` without creating missing files, mutating `metadata.db`, or
+/// running `sync_tail()`.
+#[derive(Debug)]
+pub struct ReadOnlyLookupStore {
+    _lock: StoreLock,
+    derived: DerivedStore,
+    metadata_db_path: PathBuf,
+}
+
+enum TailRange {
+    UpToDate,
+    UnindexedAfter(Option<TorrentId>),
+}
+
+impl ReadOnlyLookupStore {
+    /// Opens an existing store strictly read-only without creating files or replaying tail rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if `metadata.db` is missing,
+    /// [`StoreError::DerivedMissing`] if `derived_dir` is missing or uninitialized,
+    /// [`StoreError::StoreLocked`] if another `btindexer` instance holds `<derived_dir>.lock`,
+    /// [`StoreError::DerivedAheadOfMetadata`] if `derived.last_indexed_id > sqlite.max_id`, or
+    /// any underlying SQLite/Fjall/I/O error.
+    pub fn open_existing(cfg: &StorageConfigResolved) -> Result<Self, StoreError> {
+        let (lock, reader, derived) = open_offline_handles(cfg)?;
+        let derived_id = derived.last_indexed_id()?;
+        let sqlite_max_id = reader.max_id()?;
+        if derived_id > sqlite_max_id {
+            return Err(StoreError::DerivedAheadOfMetadata {
+                derived_id,
+                sqlite_max_id,
+            });
+        }
+        Ok(Self {
+            _lock: lock,
+            derived,
+            metadata_db_path: cfg.metadata_db_path.clone(),
+        })
+    }
+
+    /// Opens an independent non-blocking read-only SQLite WAL [`SqliteMetadataReader`].
+    ///
+    /// # Errors
+    ///
+    /// Returns any error produced by [`SqliteMetadataReader::open_readonly`].
+    pub fn open_metadata_reader(&self) -> Result<SqliteMetadataReader, StoreError> {
+        SqliteMetadataReader::open_readonly(&self.metadata_db_path)
+    }
+
+    fn tail_range(&self, reader: &SqliteMetadataReader) -> Result<TailRange, StoreError> {
+        let last_indexed_id = self.derived.last_indexed_id()?;
+        let max_id = reader.max_id()?;
+        if max_id <= last_indexed_id {
+            return Ok(TailRange::UpToDate);
+        }
+        let after_id = if last_indexed_id == 0 {
+            None
+        } else {
+            Some(TorrentId::try_from_u64(last_indexed_id)?)
+        };
+        Ok(TailRange::UnindexedAfter(after_id))
+    }
+
+    /// Looks up a torrent by 20-byte v1 info-hash in `O(1)` via Fjall `dht_hash_to_id`, falling
+    /// back to an interruptible SQLite tail check (`id > last_indexed_id`) if unindexed rows
+    /// exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Cancelled`] if `cancel` interrupts or precedes a tail scan, or
+    /// [`StoreError`] on Fjall, SQLite, or payload decoding failure.
+    pub fn lookup_by_v1(
+        &self,
+        v1: InfoHashV1,
+        now_unix: u64,
+        cancel: &BackfillCancellation,
+    ) -> Result<Option<TorrentWithStats>, StoreError> {
+        let reader = self.open_metadata_reader()?;
+        if let Some(found) = lookup_v1_inner(&self.derived, &reader, v1, |id| {
+            read_decayed_offline_stats(&self.derived, id, now_unix)
+        })? {
+            return Ok(Some(found));
+        }
+
+        let TailRange::UnindexedAfter(after_id) = self.tail_range(&reader)? else {
+            return Ok(None);
+        };
+        let torrent = reader.find_by_v1_after(v1, after_id, cancel)?;
+        Ok(torrent.map(|torrent| TorrentWithStats {
+            torrent,
+            stats: None,
+        }))
+    }
+
+    /// Looks up a torrent by 32-byte v2 info-hash in `O(1)` via Fjall `dht_hash_to_id` with full
+    /// 32-byte SQLite verification, falling back to an interruptible SQLite tail check
+    /// (`id > last_indexed_id`) if unindexed rows exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Cancelled`] if `cancel` interrupts or precedes a tail scan, or
+    /// [`StoreError`] on Fjall, SQLite, or payload decoding failure.
+    pub fn lookup_by_v2(
+        &self,
+        v2: InfoHashV2,
+        now_unix: u64,
+        cancel: &BackfillCancellation,
+    ) -> Result<Option<TorrentWithStats>, StoreError> {
+        let reader = self.open_metadata_reader()?;
+        if let Some(found) = lookup_v2_inner(&self.derived, &reader, v2, |id| {
+            read_decayed_offline_stats(&self.derived, id, now_unix)
+        })? {
+            return Ok(Some(found));
+        }
+
+        let TailRange::UnindexedAfter(after_id) = self.tail_range(&reader)? else {
+            return Ok(None);
+        };
+        let torrent = reader.find_by_v2_after(v2, after_id, cancel)?;
+        Ok(torrent.map(|torrent| TorrentWithStats {
+            torrent,
+            stats: None,
+        }))
+    }
+
+    /// Reads and time-decays [`SwarmStats`] for `id` at `now_unix` from Fjall.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on Fjall read or decode failure.
+    pub fn read_decayed_stats(
+        &self,
+        id: TorrentId,
+        now_unix: u64,
+    ) -> Result<Option<SwarmStats>, StoreError> {
+        read_decayed_offline_stats(&self.derived, id, now_unix)
+    }
+
+    /// Returns permanent SQLite catalog stats paired with the derived `last_indexed_id` watermark
+    /// in `O(1)` without re-opening Fjall.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or Fjall metadata read failure.
+    pub fn stats(&self) -> Result<(MetadataDbStats, u64), StoreError> {
+        let reader = self.open_metadata_reader()?;
+        let meta = reader.stats()?;
+        let last_indexed_id = self.derived.last_indexed_id()?;
+        Ok((meta, last_indexed_id))
+    }
+
+    /// Performs an `O(1)` SQLite readability check on an independent read-only WAL reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if opening the read-only WAL reader or `health_check` fails.
+    pub fn health_check(&self) -> Result<(), StoreError> {
+        self.open_metadata_reader()?.health_check()
+    }
+}
+
 /// Offline, non-creating lookup by v1 info-hash (for CLI inspection when daemon is stopped).
 ///
 /// Never creates missing `metadata.db`, `derived_dir`, or `<derived_dir>.lock`, and never runs
@@ -2966,6 +3131,161 @@ mod tests {
         assert!(matches!(
             broken_store.health_check(),
             Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn read_only_lookup_store_fail_fast_non_creating_and_derived_ahead() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = test_storage_cfg(tmp.path());
+
+        // 1. Missing metadata.db -> NotFound without creating any files.
+        assert!(matches!(
+            ReadOnlyLookupStore::open_existing(&cfg),
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(!cfg.metadata_db_path.exists());
+        assert!(!cfg.derived_dir.exists());
+        assert!(!tmp.path().join("derived.lock").exists());
+
+        // 2. Metadata exists, derived missing -> DerivedMissing without creating derived/ or lockfile.
+        {
+            let _s = SqliteMetadataStore::open(&cfg.metadata_db_path, &cfg.sqlite).unwrap();
+        }
+        assert!(matches!(
+            ReadOnlyLookupStore::open_existing(&cfg),
+            Err(StoreError::DerivedMissing(_))
+        ));
+        assert!(!cfg.derived_dir.exists());
+        assert!(!tmp.path().join("derived.lock").exists());
+
+        // 3. Live TorrentStore holds lock -> StoreLocked.
+        let (store, _) = TorrentStore::open(&cfg).expect("open");
+        let v1 = v1_hash(11);
+        store
+            .persist_batch(&[make_record(InfoHash::V1(v1), "ro-test", 1_000)])
+            .unwrap();
+        store.sync().unwrap();
+        assert!(matches!(
+            ReadOnlyLookupStore::open_existing(&cfg),
+            Err(StoreError::StoreLocked(_))
+        ));
+        drop(store);
+
+        // 4. DerivedAheadOfMetadata -> fails fast when derived watermark > sqlite MAX(id).
+        {
+            let conn = rusqlite::Connection::open(&cfg.metadata_db_path).expect("open raw");
+            conn.execute("DELETE FROM torrents", [])
+                .expect("delete all");
+        }
+        assert!(matches!(
+            ReadOnlyLookupStore::open_existing(&cfg),
+            Err(StoreError::DerivedAheadOfMetadata {
+                derived_id: 1,
+                sqlite_max_id: 0,
+            })
+        ));
+    }
+
+    #[test]
+    fn read_only_lookup_store_serves_o1_v1_v2_stats_tail_check_and_cancellation() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = test_storage_cfg(tmp.path());
+
+        let v1_indexed = v1_hash(21);
+        let v2_indexed = v2_hash(22);
+        let mut v2_colliding_bytes = *v2_indexed.as_bytes();
+        v2_colliding_bytes[31] ^= 0xFF;
+        let v2_colliding = InfoHashV2::new(v2_colliding_bytes);
+
+        let (store, _) = TorrentStore::open(&cfg).expect("open");
+        store
+            .persist_batch(&[
+                make_record(InfoHash::V1(v1_indexed), "indexed-v1", 1_000),
+                make_record(InfoHash::V2(v2_indexed), "indexed-v2", 1_000),
+            ])
+            .unwrap();
+        store.sync().unwrap();
+        drop(store);
+
+        // Append unindexed tail rows directly to SQLite without touching DerivedStore.
+        let v1_tail = v1_hash(23);
+        let v2_tail = v2_hash(24);
+        {
+            let mut raw = SqliteMetadataStore::open(&cfg.metadata_db_path, &cfg.sqlite).unwrap();
+            let r1 = make_record(InfoHash::V1(v1_tail), "tail-v1", 2_000);
+            let r2 = make_record(InfoHash::V2(v2_tail), "tail-v2", 2_000);
+            let b1 = compress_files(r1.files_to_compress().unwrap()).unwrap();
+            let b2 = compress_files(r2.files_to_compress().unwrap()).unwrap();
+            raw.append_batch(&[
+                PreparedAppend::new(&r1, Some(&b1)).unwrap(),
+                PreparedAppend::new(&r2, Some(&b2)).unwrap(),
+            ])
+            .unwrap();
+        }
+
+        let ro = ReadOnlyLookupStore::open_existing(&cfg).expect("open ReadOnlyLookupStore");
+        ro.health_check().expect("health ok");
+        let (meta_stats, last_indexed_id) = ro.stats().expect("stats ok");
+        assert_eq!(meta_stats.max_id, 4);
+        assert_eq!(meta_stats.torrent_count, 4);
+        assert_eq!(last_indexed_id, 2);
+
+        let cancel = BackfillCancellation::new();
+
+        // O(1) indexed v1 + decayed stats.
+        let found_v1 = ro
+            .lookup_by_v1(v1_indexed, 1_000, &cancel)
+            .unwrap()
+            .expect("indexed v1");
+        assert_eq!(found_v1.torrent.name, "indexed-v1");
+        assert!(found_v1.stats.is_some());
+        assert_eq!(
+            ro.read_decayed_stats(found_v1.torrent.id, 1_000).unwrap(),
+            found_v1.stats
+        );
+
+        // O(1) indexed v2 + 32-byte collision defense.
+        let found_v2 = ro
+            .lookup_by_v2(v2_indexed, 1_000, &cancel)
+            .unwrap()
+            .expect("indexed v2");
+        assert_eq!(found_v2.torrent.name, "indexed-v2");
+        assert!(found_v2.stats.is_some());
+        assert!(
+            ro.lookup_by_v2(v2_colliding, 1_000, &cancel)
+                .unwrap()
+                .is_none()
+        );
+
+        // Unindexed tail rows found via fallback SQLite check with stats=None.
+        let tail1 = ro
+            .lookup_by_v1(v1_tail, 2_000, &cancel)
+            .unwrap()
+            .expect("tail v1");
+        assert_eq!(tail1.torrent.name, "tail-v1");
+        assert!(tail1.stats.is_none());
+
+        let tail2 = ro
+            .lookup_by_v2(v2_tail, 2_000, &cancel)
+            .unwrap()
+            .expect("tail v2");
+        assert_eq!(tail2.torrent.name, "tail-v2");
+        assert!(tail2.stats.is_none());
+
+        // Missing hash returns Ok(None).
+        assert!(
+            ro.lookup_by_v1(v1_hash(99), 2_000, &cancel)
+                .unwrap()
+                .is_none()
+        );
+
+        // Cancelled tail scan returns Err(StoreError::Cancelled), never Ok(None).
+        let cancelled = BackfillCancellation::new();
+        cancelled.cancel();
+        assert!(matches!(
+            ro.lookup_by_v1(v1_hash(99), 2_000, &cancelled),
+            Err(StoreError::Cancelled)
         ));
     }
 }

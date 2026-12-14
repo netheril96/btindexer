@@ -24,12 +24,12 @@ use bt_dht::{
 use bt_metainfo::{LiveMetadataFetcher, MetainfoMetrics};
 use bt_search::{
     LinearScanEngine, LiveStatsLookup, NoStatsLookup, ParsedQuery, SearchEngine, SearchRequest,
-    SqliteSourceFactory,
+    SqliteSourceFactory, StatsLookup,
 };
 use bt_store::{
-    BackfillCancellation, BackfillOutcome, RebuildStats, SqliteMetadataReader, StoreError,
-    TorrentStore, TorrentWithStats, inspect_derived_watermark, lookup_offline_v1,
-    lookup_offline_v2, rebuild_derived,
+    BackfillCancellation, BackfillOutcome, ReadOnlyLookupStore, RebuildStats, SqliteMetadataReader,
+    StoreError, SwarmStats, TorrentId, TorrentStore, TorrentWithStats, inspect_derived_watermark,
+    lookup_offline_v1, lookup_offline_v2, rebuild_derived,
 };
 use tokio::sync::watch;
 
@@ -201,14 +201,75 @@ fn collect_readonly_stats(storage: &StorageConfigResolved) -> Result<StatsDto, S
     })
 }
 
-struct UnavailableLookupService;
+struct ReadOnlyStatsLookup(Arc<ReadOnlyLookupStore>);
 
-impl LookupService for UnavailableLookupService {
+impl StatsLookup for ReadOnlyStatsLookup {
+    fn get_live_stats(
+        &self,
+        id: TorrentId,
+        now_unix: u64,
+    ) -> Result<Option<SwarmStats>, StoreError> {
+        self.0.read_decayed_stats(id, now_unix)
+    }
+}
+
+struct CancelOnDrop(Option<BackfillCancellation>);
+
+impl CancelOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0.take() {
+            cancel.cancel();
+        }
+    }
+}
+
+struct ReadOnlyDerivedLookupService {
+    store: Arc<ReadOnlyLookupStore>,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+impl LookupService for ReadOnlyDerivedLookupService {
     fn lookup(
         &self,
-        _hash: LookupHash,
+        hash: LookupHash,
     ) -> ServiceFuture<'_, Result<Option<TorrentWithStats>, LookupError>> {
-        Box::pin(async { Err(LookupError::Unavailable) })
+        let store = Arc::clone(&self.store);
+        let mut shutdown_rx = self.shutdown_rx.clone();
+        Box::pin(async move {
+            if *shutdown_rx.borrow() {
+                return Err(LookupError::Cancelled);
+            }
+
+            let req_cancel = BackfillCancellation::new();
+            let mut drop_guard = CancelOnDrop(Some(req_cancel.clone()));
+            let blocking_cancel = req_cancel.clone();
+            let now_unix = current_unix_secs();
+            let mut join = tokio::task::spawn_blocking(move || match hash {
+                LookupHash::V1(v1) => store.lookup_by_v1(v1, now_unix, &blocking_cancel),
+                LookupHash::V2(v2) => store.lookup_by_v2(v2, now_unix, &blocking_cancel),
+            });
+
+            let res = tokio::select! {
+                biased;
+                () = crate::api::wait_for_shutdown(&mut shutdown_rx) => {
+                    req_cancel.cancel();
+                    drop_guard.disarm();
+                    let _ = join.await;
+                    return Err(LookupError::Cancelled);
+                }
+                res = &mut join => res,
+            };
+
+            drop_guard.disarm();
+            res.map_err(|err| LookupError::Store(StoreError::Io(io::Error::other(err))))?
+                .map_err(LookupError::from)
+        })
     }
 }
 
@@ -235,18 +296,35 @@ impl LookupService for LiveLookupService {
     }
 }
 
-struct ReadOnlyStatsService {
-    storage: StorageConfigResolved,
+struct ReadOnlyDerivedStatsService {
+    store: Arc<ReadOnlyLookupStore>,
 }
 
-impl StatsService for ReadOnlyStatsService {
+impl StatsService for ReadOnlyDerivedStatsService {
     fn snapshot(&self) -> ServiceFuture<'_, Result<StatsDto, ApiError>> {
-        let storage = self.storage.clone();
+        let store = Arc::clone(&self.store);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || collect_readonly_stats(&storage))
+            let (meta, last_indexed_id) = tokio::task::spawn_blocking(move || store.stats())
                 .await
-                .map_err(|err| ApiError::Internal(format!("stats task failed: {err}")))?
-                .map_err(ApiError::from)
+                .map_err(|err| ApiError::Internal(format!("stats task failed: {err}")))??;
+
+            Ok(StatsDto {
+                mode: ServerMode::SearchOnly,
+                store: StoreStatsDto {
+                    max_id: meta.max_id,
+                    torrent_count: meta.torrent_count,
+                    db_size_bytes: meta.db_size_bytes,
+                    last_indexed_id: Some(last_indexed_id),
+                    derived_locked: false,
+                    dirty_stats_entries: None,
+                    dropped_stats_updates: None,
+                    triage_cache_len: None,
+                    in_flight_count: None,
+                },
+                dht: None,
+                metainfo: None,
+                crawler: None,
+            })
         })
     }
 }
@@ -281,20 +359,17 @@ impl StatsService for LiveStatsService {
     }
 }
 
-struct SqliteHealthService {
-    metadata_db_path: PathBuf,
+struct ReadOnlyHealthService {
+    store: Arc<ReadOnlyLookupStore>,
 }
 
-impl HealthService for SqliteHealthService {
+impl HealthService for ReadOnlyHealthService {
     fn check(&self) -> ServiceFuture<'_, Result<(), ApiError>> {
-        let path = self.metadata_db_path.clone();
+        let store = Arc::clone(&self.store);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                let reader = SqliteMetadataReader::open_readonly(&path)?;
-                reader.health_check()
-            })
-            .await
-            .map_err(|err| ApiError::Internal(format!("health task failed: {err}")))??;
+            tokio::task::spawn_blocking(move || store.health_check())
+                .await
+                .map_err(|err| ApiError::Internal(format!("health task failed: {err}")))??;
             Ok(())
         })
     }
@@ -706,29 +781,50 @@ async fn run_serve_search_only_with_shutdown<F: Future<Output = &'static str>>(
         ));
     };
 
-    // Fail fast if metadata.db does not exist or is unreadable (without creating files).
-    let db_path = cfg.storage.metadata_db_path.clone();
-    tokio::task::spawn_blocking(move || SqliteMetadataReader::open_readonly(&db_path))
-        .await
-        .map_err(|err| AppError::Io(io::Error::other(err)))??;
+    // Fail fast if metadata.db or derived/ is missing, locked, or ahead of metadata.
+    let storage_cfg = cfg.storage.clone();
+    let store_res =
+        tokio::task::spawn_blocking(move || ReadOnlyLookupStore::open_existing(&storage_cfg))
+            .await
+            .map_err(|err| AppError::Io(io::Error::other(err)))?;
+    let store = match store_res {
+        Ok(store) => Arc::new(store),
+        Err(StoreError::StoreLocked(path)) => {
+            tracing::error!(
+                lock_path = %path.display(),
+                "store lock is held by another running btindexer instance; full `btindexer serve` already serves /v1/search and /v1/torrents/{{hash}}"
+            );
+            return Err(AppError::Store(StoreError::StoreLocked(path)));
+        }
+        Err(StoreError::DerivedMissing(path)) => {
+            tracing::error!(
+                derived_dir = %path.display(),
+                "derived index directory is missing or uninitialized; run `btindexer rebuild-derived` before starting `btindexer serve --search-only`"
+            );
+            return Err(AppError::Store(StoreError::DerivedMissing(path)));
+        }
+        Err(err) => return Err(AppError::Store(err)),
+    };
 
     let search = Arc::new(LinearScanEngine::new(
         Arc::new(SqliteSourceFactory::new(&cfg.storage.metadata_db_path)),
-        Arc::new(NoStatsLookup),
+        Arc::new(ReadOnlyStatsLookup(Arc::clone(&store))),
         scan_chunk_size,
         max_concurrent_searches,
     )?);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let shutdown_cancel = shutdown_tx.clone();
     let state = ApiState {
         search,
-        lookup: Arc::new(UnavailableLookupService),
-        stats: Arc::new(ReadOnlyStatsService {
-            storage: cfg.storage.clone(),
+        lookup: Arc::new(ReadOnlyDerivedLookupService {
+            store: Arc::clone(&store),
+            shutdown_rx: shutdown_rx.clone(),
         }),
-        health: Arc::new(SqliteHealthService {
-            metadata_db_path: cfg.storage.metadata_db_path.clone(),
+        stats: Arc::new(ReadOnlyDerivedStatsService {
+            store: Arc::clone(&store),
         }),
+        health: Arc::new(ReadOnlyHealthService { store }),
         shutdown_rx,
     };
 
@@ -738,6 +834,7 @@ async fn run_serve_search_only_with_shutdown<F: Future<Output = &'static str>>(
     let sig = shutdown_signal.await;
     tracing::info!(signal = sig, "shutdown signal received; draining HTTP API");
 
+    let _ = shutdown_cancel.send(true);
     api_handle.shutdown().await;
     Ok(())
 }
@@ -1681,6 +1778,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_only_search_only_services_and_cancellation() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg_path = write_test_config(&dir, false);
+        let v1 = populate_single_torrent(&cfg_path);
+        let cfg = bt_config::load_from_file(&cfg_path)
+            .expect("load config")
+            .config;
+
+        let ro_store = Arc::new(
+            ReadOnlyLookupStore::open_existing(&cfg.storage).expect("open ReadOnlyLookupStore"),
+        );
+        let ro_health = ReadOnlyHealthService {
+            store: Arc::clone(&ro_store),
+        };
+        ro_health.check().await.expect("ro health ok");
+        let ro_stats = ReadOnlyDerivedStatsService {
+            store: Arc::clone(&ro_store),
+        };
+        let snap = ro_stats.snapshot().await.expect("ro stats ok");
+        assert_eq!(snap.mode, ServerMode::SearchOnly);
+        assert_eq!(snap.store.last_indexed_id, Some(1));
+        assert!(!snap.store.derived_locked);
+        assert!(
+            ReadOnlyStatsLookup(Arc::clone(&ro_store))
+                .get_live_stats(TorrentId::try_from_u64(1).expect("id"), 1_700_000_005)
+                .expect("stats lookup")
+                .is_some()
+        );
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let ro_lookup = ReadOnlyDerivedLookupService {
+            store: Arc::clone(&ro_store),
+            shutdown_rx,
+        };
+        let found = ro_lookup
+            .lookup(LookupHash::V1(v1))
+            .await
+            .expect("lookup ok")
+            .expect("torrent present");
+        assert_eq!(found.torrent.name, "Ubuntu 24.04");
+        let _ = shutdown_tx.send(true);
+        assert!(matches!(
+            ro_lookup.lookup(LookupHash::V1(v1)).await,
+            Err(LookupError::Cancelled)
+        ));
+        drop(ro_lookup);
+        drop(ro_stats);
+        drop(ro_health);
+        drop(ro_store);
+
+        // ReadOnlyHealthService fails closed if metadata.db disappears.
+        let missing_ro_dir = TempDir::new().expect("missing ro dir");
+        let missing_ro_cfg_path = write_test_config(&missing_ro_dir, true);
+        let _ = populate_single_torrent(&missing_ro_cfg_path);
+        let missing_ro_cfg = bt_config::load_from_file(&missing_ro_cfg_path)
+            .expect("load missing ro")
+            .config;
+        let broken_ro_store = Arc::new(
+            ReadOnlyLookupStore::open_existing(&missing_ro_cfg.storage).expect("open broken ro"),
+        );
+        let broken_ro_health = ReadOnlyHealthService {
+            store: broken_ro_store,
+        };
+        std::fs::remove_file(&missing_ro_cfg.storage.metadata_db_path).expect("remove ro db");
+        assert!(broken_ro_health.check().await.is_err());
+    }
+
+    #[tokio::test]
     async fn health_services_and_daemon_backfill_lifecycle_and_cancellation() {
         let dir = TempDir::new().expect("tempdir");
         let cfg_path = write_test_config(&dir, false);
@@ -1689,16 +1854,6 @@ mod tests {
             .expect("load config")
             .config;
         let db_path = cfg.storage.metadata_db_path.clone();
-
-        // 1. SqliteHealthService succeeds on valid DB and fails closed on missing DB.
-        let ok_health = SqliteHealthService {
-            metadata_db_path: db_path.clone(),
-        };
-        ok_health.check().await.expect("sqlite health ok");
-        let missing_health = SqliteHealthService {
-            metadata_db_path: dir.path().join("missing.db"),
-        };
-        assert!(missing_health.check().await.is_err());
 
         // 2. LiveHealthService succeeds on live TorrentStore and fails closed if DB disappears.
         let (store, _) = TorrentStore::open(&cfg.storage).expect("open store");

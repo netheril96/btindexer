@@ -99,4 +99,8 @@ pub enum StoreError {
     /// Underlying filesystem or stream I/O error.
     #[error("storage I/O error: {0}")]
     Io(#[from] io::Error),
+
+    /// Operation was cancelled via an active cancellation token.
+    #[error("operation cancelled")]
+    Cancelled,
 }

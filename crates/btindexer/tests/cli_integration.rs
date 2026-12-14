@@ -361,6 +361,21 @@ fn send_http_request_uds(path: &Path, req: &str) -> std::io::Result<String> {
 }
 
 #[cfg(unix)]
+fn uds_get_body(uds_path: &Path, path_and_query: &str, expected_status: &str) -> String {
+    let req =
+        format!("GET {path_and_query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let resp = send_http_request_uds(uds_path, &req).expect("UDS GET");
+    assert!(
+        resp.starts_with(expected_status),
+        "expected {expected_status} for {path_and_query}, got:\n{resp}"
+    );
+    let (_, body) = resp
+        .split_once("\r\n\r\n")
+        .expect("HTTP headers/body separator");
+    body.to_owned()
+}
+
+#[cfg(unix)]
 #[test]
 fn bin_live_serve_search_only_tcp_and_uds_handles_sigterm_cleanly() {
     let dir = temp_dir_with_spaces("btindexer live ");
@@ -431,36 +446,42 @@ fn bin_live_serve_search_only_tcp_and_uds_handles_sigterm_cleanly() {
     assert!(!search_resp.contains("Ubuntu 24.10 beta"));
 
     // Query /healthz and /v1/stats over UDS against v2 store.
-    let health_uds_resp = send_http_request_uds(
-        &uds_path,
-        "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .expect("UDS /healthz");
-    assert!(health_uds_resp.starts_with("HTTP/1.1 200 OK"));
-    assert!(health_uds_resp.contains(r#"{"status":"ok"}"#));
+    let health_body = uds_get_body(&uds_path, "/healthz", "HTTP/1.1 200 OK");
+    assert!(health_body.contains(r#"{"status":"ok"}"#));
 
-    let stats_uds_resp = send_http_request_uds(
-        &uds_path,
-        "GET /v1/stats HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .expect("UDS /v1/stats");
-    assert!(stats_uds_resp.starts_with("HTTP/1.1 200 OK"));
-    let (_, stats_body) = stats_uds_resp
-        .split_once("\r\n\r\n")
-        .expect("HTTP headers/body separator");
-    let stats_json: serde_json::Value = serde_json::from_str(stats_body).expect("UDS stats json");
+    let stats_body = uds_get_body(&uds_path, "/v1/stats", "HTTP/1.1 200 OK");
+    let stats_json: serde_json::Value = serde_json::from_str(&stats_body).expect("UDS stats json");
     assert_eq!(stats_json["mode"], "search_only");
     assert_eq!(stats_json["store"]["torrent_count"], 2);
     assert_eq!(stats_json["store"]["max_id"], 2);
     assert_eq!(stats_json["store"]["derived_locked"], false);
 
-    // Query /v1/torrents/{hash} over UDS -> 501 Not Implemented JSON.
-    let v1 = sample_v1();
-    let lookup_req =
-        format!("GET /v1/torrents/{v1} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    let uds_resp = send_http_request_uds(&uds_path, &lookup_req).expect("UDS /v1/torrents");
-    assert!(uds_resp.starts_with("HTTP/1.1 501 Not Implemented"));
-    assert!(uds_resp.contains("lookup_unavailable"));
+    // Query /v1/torrents/{v1}, /v1/torrents/{v2}, and missing hash over UDS.
+    let v1_body = uds_get_body(
+        &uds_path,
+        &format!("/v1/torrents/{}", sample_v1()),
+        "HTTP/1.1 200 OK",
+    );
+    let v1_json: serde_json::Value = serde_json::from_str(&v1_body).expect("v1 lookup json");
+    assert_eq!(v1_json["name"], "Ubuntu 24.04 LTS");
+    assert_eq!(v1_json["stats"]["discovery_peers"], 12);
+    assert_eq!(v1_json["files"].as_array().expect("files").len(), 2);
+
+    let v2_body = uds_get_body(
+        &uds_path,
+        &format!("/v1/torrents/{}", sample_v2()),
+        "HTTP/1.1 200 OK",
+    );
+    let v2_json: serde_json::Value = serde_json::from_str(&v2_body).expect("v2 lookup json");
+    assert_eq!(v2_json["name"], "Ubuntu 24.10 beta");
+    assert_eq!(v2_json["stats"]["discovery_peers"], 3);
+
+    let missing_body = uds_get_body(
+        &uds_path,
+        &format!("/v1/torrents/{}", missing_v1()),
+        "HTTP/1.1 404 Not Found",
+    );
+    assert!(missing_body.contains("not_found"));
 
     // Send real SIGTERM without unsafe code.
     let pid_str = child_guard.id().to_string();
@@ -475,6 +496,48 @@ fn bin_live_serve_search_only_tcp_and_uds_handles_sigterm_cleanly() {
     assert!(
         !uds_path.exists(),
         "UDS socket must be unlinked after SIGTERM shutdown"
+    );
+}
+
+#[test]
+fn bin_serve_search_only_aborts_fast_when_locked_or_derived_missing() {
+    let dir = temp_dir_with_spaces("btindexer search-only lock ");
+    let data_dir = dir.path().join("data");
+    let cfg_path = write_config(
+        dir.path(),
+        &data_dir,
+        Some("127.0.0.1:0".parse().unwrap()),
+        None,
+        false,
+    );
+    let cfg_str = cfg_path.to_str().expect("utf8 cfg");
+
+    // 1. Live store holds <derived_dir>.lock -> serve --search-only aborts fast with exit 1.
+    let live_store = populate_store(&cfg_path);
+    let locked_out = btindexer_cmd()
+        .args(["--config", cfg_str, "serve", "--search-only"])
+        .output()
+        .expect("run locked serve --search-only");
+    assert_eq!(locked_out.status.code(), Some(1));
+    let locked_stderr = String::from_utf8_lossy(&locked_out.stderr);
+    assert!(
+        locked_stderr.contains("store lock"),
+        "expected lock message on stderr, got:\n{locked_stderr}"
+    );
+    drop(live_store);
+
+    // 2. Missing derived/ -> serve --search-only aborts fast with exit 1.
+    let outcome = bt_config::load_from_file(&cfg_path).expect("load cfg");
+    fs::remove_dir_all(&outcome.config.storage.derived_dir).expect("remove derived dir");
+    let missing_derived_out = btindexer_cmd()
+        .args(["--config", cfg_str, "serve", "--search-only"])
+        .output()
+        .expect("run missing-derived serve --search-only");
+    assert_eq!(missing_derived_out.status.code(), Some(1));
+    let missing_stderr = String::from_utf8_lossy(&missing_derived_out.stderr);
+    assert!(
+        missing_stderr.contains("rebuild-derived"),
+        "expected rebuild-derived hint on stderr, got:\n{missing_stderr}"
     );
 }
 

@@ -91,6 +91,20 @@ ORDER BY id ASC
 LIMIT ?2
 ";
 
+const FIND_BY_V1_AFTER_SQL: &str = "
+SELECT id, v1_hash, v2_hash, name, total_size, file_count, source, flags, discovered_at, files_zstd
+FROM torrents
+WHERE id > ?1 AND v1_hash = ?2
+LIMIT 1
+";
+
+const FIND_BY_V2_AFTER_SQL: &str = "
+SELECT id, v1_hash, v2_hash, name, total_size, file_count, source, flags, discovered_at, files_zstd
+FROM torrents
+WHERE id > ?1 AND v2_hash = ?2
+LIMIT 1
+";
+
 /// Summary statistics for the permanent SQLite metadata catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetadataDbStats {
@@ -135,19 +149,21 @@ pub enum BackfillSnapshot {
 #[derive(Default)]
 struct BackfillCancelState {
     cancelled: bool,
-    handle: Option<InterruptHandle>,
+    next_id: u64,
+    handles: Vec<(u64, InterruptHandle)>,
 }
 
 impl fmt::Debug for BackfillCancelState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BackfillCancelState")
             .field("cancelled", &self.cancelled)
-            .field("has_handle", &self.handle.is_some())
+            .field("next_id", &self.next_id)
+            .field("handle_count", &self.handles.len())
             .finish()
     }
 }
 
-/// Race-free cancellation token for interrupting an in-flight SQLite `COUNT(*)` backfill scan.
+/// Race-free multi-handle cancellation token for interrupting in-flight SQLite queries.
 #[derive(Debug, Clone, Default)]
 pub struct BackfillCancellation {
     inner: Arc<Mutex<BackfillCancelState>>,
@@ -160,11 +176,11 @@ impl BackfillCancellation {
         Self::default()
     }
 
-    /// Marks the token cancelled and interrupts any currently registered SQLite query.
+    /// Marks the token cancelled and interrupts every currently registered SQLite query.
     pub fn cancel(&self) {
         let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         state.cancelled = true;
-        if let Some(ref handle) = state.handle {
+        for (_, handle) in &state.handles {
             handle.interrupt();
         }
     }
@@ -183,13 +199,16 @@ impl BackfillCancellation {
         if state.cancelled {
             return None;
         }
-        state.handle = Some(conn.get_interrupt_handle());
-        Some(InterruptRegistrationGuard { cancel: self })
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        state.handles.push((id, conn.get_interrupt_handle()));
+        Some(InterruptRegistrationGuard { cancel: self, id })
     }
 }
 
 struct InterruptRegistrationGuard<'a> {
     cancel: &'a BackfillCancellation,
+    id: u64,
 }
 
 impl Drop for InterruptRegistrationGuard<'_> {
@@ -199,7 +218,7 @@ impl Drop for InterruptRegistrationGuard<'_> {
             .inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        state.handle = None;
+        state.handles.retain(|(id, _)| *id != self.id);
     }
 }
 
@@ -613,24 +632,68 @@ impl SqliteMetadataReader {
         let row_opt = stmt
             .query_row([id.as_i64()], |row| Ok(extract_raw_columns(row)))
             .optional()?;
-        match row_opt {
-            None => Ok(None),
-            Some(raw_res) => {
-                let raw = validate_raw_columns(raw_res?)?;
-                let files = raw.decompress_files()?;
-                Ok(Some(StoredTorrent {
-                    id: raw.id,
-                    info_hash: raw.info_hash,
-                    name: raw.name,
-                    total_size: raw.total_size,
-                    file_count: raw.file_count,
-                    source: raw.source,
-                    flags: raw.flags,
-                    discovered_at: raw.discovered_at,
-                    files,
-                }))
+        hydrate_optional_raw(row_opt)
+    }
+
+    /// Searches rows with `id > after_id` for a matching 20-byte `v1_hash`, honoring `cancel`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Cancelled`] if `cancel` is already triggered or interrupts the query
+    /// in flight, or [`StoreError`] on SQLite/corrupt-row/decompression failure.
+    pub fn find_by_v1_after(
+        &self,
+        v1: InfoHashV1,
+        after_id: Option<TorrentId>,
+        cancel: &BackfillCancellation,
+    ) -> Result<Option<StoredTorrent>, StoreError> {
+        self.find_by_hash_after(FIND_BY_V1_AFTER_SQL, v1.as_bytes(), after_id, cancel)
+    }
+
+    /// Searches rows with `id > after_id` for a matching 32-byte `v2_hash`, honoring `cancel`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Cancelled`] if `cancel` is already triggered or interrupts the query
+    /// in flight, or [`StoreError`] on SQLite/corrupt-row/decompression failure.
+    pub fn find_by_v2_after(
+        &self,
+        v2: InfoHashV2,
+        after_id: Option<TorrentId>,
+        cancel: &BackfillCancellation,
+    ) -> Result<Option<StoredTorrent>, StoreError> {
+        self.find_by_hash_after(FIND_BY_V2_AFTER_SQL, v2.as_bytes(), after_id, cancel)
+    }
+
+    fn find_by_hash_after(
+        &self,
+        sql: &str,
+        hash_bytes: &[u8],
+        after_id: Option<TorrentId>,
+        cancel: &BackfillCancellation,
+    ) -> Result<Option<StoredTorrent>, StoreError> {
+        let Some(_interrupt_guard) = cancel.register_interrupt(&self.conn) else {
+            return Err(StoreError::Cancelled);
+        };
+        let after_i64 = after_id.map_or(0_i64, |id| id.as_i64());
+        let map_sqlite_err = |err: rusqlite::Error| -> StoreError {
+            if is_operation_interrupted(&err) && cancel.is_cancelled() {
+                StoreError::Cancelled
+            } else {
+                StoreError::Sqlite(err)
             }
+        };
+        let mut stmt = self.conn.prepare_cached(sql).map_err(map_sqlite_err)?;
+        let row_opt = stmt
+            .query_row(params![after_i64, hash_bytes], |row| {
+                Ok(extract_raw_columns(row))
+            })
+            .optional()
+            .map_err(map_sqlite_err)?;
+        if row_opt.is_none() && cancel.is_cancelled() {
+            return Err(StoreError::Cancelled);
         }
+        hydrate_optional_raw(row_opt)
     }
 
     /// Streams up to `limit` rows with `id > after_id` in ascending `id` order without
@@ -899,6 +962,27 @@ fn extract_raw_columns(row: &Row<'_>) -> rusqlite::Result<RawRowColumns> {
         discovered_at: row.get(8)?,
         files_zstd: row.get(9)?,
     })
+}
+
+fn hydrate_optional_raw(
+    row_opt: Option<rusqlite::Result<RawRowColumns>>,
+) -> Result<Option<StoredTorrent>, StoreError> {
+    let Some(raw_res) = row_opt else {
+        return Ok(None);
+    };
+    let raw = validate_raw_columns(raw_res?)?;
+    let files = raw.decompress_files()?;
+    Ok(Some(StoredTorrent {
+        id: raw.id,
+        info_hash: raw.info_hash,
+        name: raw.name,
+        total_size: raw.total_size,
+        file_count: raw.file_count,
+        source: raw.source,
+        flags: raw.flags,
+        discovered_at: raw.discovered_at,
+        files,
+    }))
 }
 
 fn validate_raw_columns(cols: RawRowColumns) -> Result<RawScannedRow, StoreError> {
@@ -2326,5 +2410,151 @@ mod tests {
             seen.into_iter().all(|flag| flag),
             "all trace events must occur"
         );
+    }
+
+    #[test]
+    fn multi_handle_cancellation_retains_surviving_handles_after_sibling_drop() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = test_sqlite_cfg(SqlitePageSize::B4096);
+        let db_path = dir.path().join("multi_cancel.db");
+        create_v1_db_with_ids(&db_path, &[(1, 1), (2, 2)]);
+
+        let store = SqliteMetadataStore::open(&db_path, &cfg).expect("open");
+        let reader1 = store.open_reader().expect("reader1");
+        let reader2 = store.open_reader().expect("reader2");
+        let cancel = BackfillCancellation::new();
+
+        let guard1 = cancel.register_interrupt(&reader1.conn).expect("guard1");
+        let _guard2 = cancel.register_interrupt(&reader2.conn).expect("guard2");
+
+        // Dropping guard1 must remove ONLY guard1's handle, leaving guard2 active.
+        drop(guard1);
+
+        let mut stmt = reader2
+            .conn
+            .prepare("WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM c WHERE x < 10000000) SELECT x FROM c")
+            .expect("prepare");
+        let mut rows = stmt.query([]).expect("query");
+        assert_eq!(
+            rows.next()
+                .expect("row 1")
+                .expect("some")
+                .get::<_, i64>(0)
+                .expect("i64"),
+            1
+        );
+
+        cancel.cancel();
+        let err = rows
+            .next()
+            .expect_err("surviving guard2 handle must still interrupt active query");
+        assert!(is_operation_interrupted(&err), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn find_by_v1_and_v2_after_respect_after_id_and_return_cancelled_on_interrupt() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = test_sqlite_cfg(SqlitePageSize::B4096);
+        let db_path = dir.path().join("tail_find.db");
+
+        let v1_first = InfoHashV1::new([0x11; 20]);
+        let v1_second = InfoHashV1::new([0x22; 20]);
+        let v2_third = InfoHashV2::new([0x33; 32]);
+        let v1_missing = InfoHashV1::new([0x99; 20]);
+
+        let mut store = SqliteMetadataStore::open(&db_path, &cfg).expect("open");
+        let r1 = NewTorrentRecord::new(
+            InfoHash::V1(v1_first),
+            "first".to_owned(),
+            1000,
+            StoredFilesLayout::SingleFile,
+            false,
+            None,
+            1_700_000_001,
+            1,
+        )
+        .unwrap();
+        let r2 = NewTorrentRecord::new(
+            InfoHash::V1(v1_second),
+            "second".to_owned(),
+            2000,
+            StoredFilesLayout::MultiFile {
+                total_files: NonZeroU64::new(1).unwrap(),
+                top_files: vec![TorrentFile {
+                    path: "file.bin".to_owned(),
+                    size: 2000,
+                }],
+            },
+            false,
+            Some("dht".to_owned()),
+            1_700_000_002,
+            2,
+        )
+        .unwrap();
+        let r3 = NewTorrentRecord::new(
+            InfoHash::V2(v2_third),
+            "third".to_owned(),
+            3000,
+            StoredFilesLayout::SingleFile,
+            false,
+            None,
+            1_700_000_003,
+            3,
+        )
+        .unwrap();
+
+        let b2 = compress_files(r2.files_to_compress().unwrap()).unwrap();
+        let ids = store
+            .append_batch(&[
+                PreparedAppend::new(&r1, None).unwrap(),
+                PreparedAppend::new(&r2, Some(&b2)).unwrap(),
+                PreparedAppend::new(&r3, None).unwrap(),
+            ])
+            .expect("append");
+        assert_eq!(ids.len(), 3);
+
+        let reader = store.open_reader().expect("reader");
+        let cancel = BackfillCancellation::new();
+
+        // Rows at or before after_id are skipped; rows strictly after after_id are hydrated.
+        assert!(
+            reader
+                .find_by_v1_after(v1_first, Some(ids[0]), &cancel)
+                .expect("after id[0]")
+                .is_none()
+        );
+        let found_v1 = reader
+            .find_by_v1_after(v1_second, Some(ids[0]), &cancel)
+            .expect("find v1")
+            .expect("v1 present");
+        assert_eq!(found_v1.id, ids[1]);
+        assert_eq!(found_v1.name, "second");
+        assert_eq!(found_v1.files.len(), 1);
+
+        let found_v2 = reader
+            .find_by_v2_after(v2_third, Some(ids[1]), &cancel)
+            .expect("find v2")
+            .expect("v2 present");
+        assert_eq!(found_v2.id, ids[2]);
+        assert_eq!(found_v2.name, "third");
+
+        assert!(
+            reader
+                .find_by_v1_after(v1_missing, None, &cancel)
+                .expect("missing")
+                .is_none()
+        );
+
+        // Pre-cancelled token strictly returns Err(StoreError::Cancelled), never Ok(None).
+        let cancelled = BackfillCancellation::new();
+        cancelled.cancel();
+        assert!(matches!(
+            reader.find_by_v1_after(v1_missing, None, &cancelled),
+            Err(StoreError::Cancelled)
+        ));
+        assert!(matches!(
+            reader.find_by_v2_after(v2_third, None, &cancelled),
+            Err(StoreError::Cancelled)
+        ));
     }
 }
