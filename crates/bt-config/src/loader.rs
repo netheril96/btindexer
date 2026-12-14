@@ -432,6 +432,8 @@ mod tests {
             "",
             "dht { disable_ipv4: true }\nmetainfo { disable_tcp: true }\napi { disable_api: true }\n",
             "dht { disable_ipv6: true }\nmetainfo { disable_utp: true }\napi { listen_unix: \"/tmp/bt.sock\" }\n",
+            "dht { disable_node_persistence: true }\n",
+            "dht { persisted_nodes_path: \"/var/lib/bt/custom.pb\" max_persisted_nodes_per_family: 1234 }\n",
             "crawler { filter { max_files_per_torrent: 0 min_name_length: 0 min_total_size_bytes: 0 } }\n",
         ] {
             let hdd_outcome = load_from_str_with_probe(raw_input, &hdd_probe).unwrap();

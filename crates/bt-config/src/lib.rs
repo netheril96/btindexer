@@ -22,13 +22,14 @@ pub use loader::{
 pub use resolved::{
     ApiConfigResolved, ApiListeners, BackoffMultiplier, BackoffPolicy, BootstrapNode,
     BootstrapNodeKind, CrawlerConfigResolved, DEFAULT_BOOTSTRAP_NODES, DEFAULT_DATA_DIR,
-    DEFAULT_MAX_CONCURRENT_SEARCHES, DEFAULT_METADATA_SIZE_BYTES, DEFAULT_SCAN_CHUNK_SIZE,
-    DEFAULT_UNIX_SOCKET_MODE, DhtConfigResolved, FilterConfigResolved, FjallConfigResolved,
-    IpFamilies, Ipv4DhtEndpoint, Ipv6DhtEndpoint, LogLevel, LoggingConfigResolved,
-    MAX_FILES_PER_TORRENT_CAP, MAX_MEMORY_MB, MAX_METADATA_SIZE_BYTES, MAX_UNIX_SOCKET_PATH_BYTES,
+    DEFAULT_MAX_CONCURRENT_SEARCHES, DEFAULT_MAX_PERSISTED_NODES_CAP, DEFAULT_METADATA_SIZE_BYTES,
+    DEFAULT_PERSISTED_NODES_FILENAME, DEFAULT_SCAN_CHUNK_SIZE, DEFAULT_UNIX_SOCKET_MODE,
+    DhtConfigResolved, FilterConfigResolved, FjallConfigResolved, IpFamilies, Ipv4DhtEndpoint,
+    Ipv6DhtEndpoint, LogLevel, LoggingConfigResolved, MAX_FILES_PER_TORRENT_CAP, MAX_MEMORY_MB,
+    MAX_METADATA_SIZE_BYTES, MAX_PERSISTED_NODES_PER_FAMILY, MAX_UNIX_SOCKET_PATH_BYTES,
     MAX_VIRTUAL_NODES_PER_FAMILY, MIN_METADATA_SIZE_BYTES, MemorySizeMb, MetadataSizeLimit,
-    MetainfoConfigResolved, PeerTransports, PositiveF64, RateLimit, ResolvedConfig,
-    SqliteConfigResolved, SqlitePageSize, SqliteSynchronous, StorageConfigResolved,
+    MetainfoConfigResolved, NodePersistenceConfig, PeerTransports, PositiveF64, RateLimit,
+    ResolvedConfig, SqliteConfigResolved, SqlitePageSize, SqliteSynchronous, StorageConfigResolved,
     TcpTransportConfig, TriageCacheConfigResolved, UnixSocketConfig, UnixSocketMode,
     UnixSocketPath, UtpTransportConfig, resolve_storage_paths, resolve_with_resources,
 };
@@ -183,6 +184,19 @@ mod tests {
             );
         }
 
+        let dht = pool
+            .get_message_by_name("btindexer.config.v1.DhtConfig")
+            .expect("DhtConfig exists");
+        for opt_field in ["persisted_nodes_path", "max_persisted_nodes_per_family"] {
+            let f = dht
+                .get_field_by_name(opt_field)
+                .unwrap_or_else(|| panic!("DhtConfig.{opt_field} exists"));
+            assert!(
+                f.supports_presence(),
+                "DhtConfig.{opt_field} must be proto3 optional to distinguish omitted vs default/zero"
+            );
+        }
+
         let disable_booleans = [
             ("btindexer.config.v1.DhtConfig", "disable_ipv4"),
             ("btindexer.config.v1.DhtConfig", "disable_ipv6"),
@@ -195,6 +209,7 @@ mod tests {
                 "btindexer.config.v1.DhtConfig",
                 "disable_incoming_announce_harvesting",
             ),
+            ("btindexer.config.v1.DhtConfig", "disable_node_persistence"),
             ("btindexer.config.v1.MetainfoConfig", "disable_tcp"),
             ("btindexer.config.v1.MetainfoConfig", "disable_utp"),
             (

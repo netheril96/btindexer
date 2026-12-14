@@ -69,6 +69,9 @@ message DhtConfig {
   optional uint32 bep51_zero_yield_backoff_secs = 16;
   optional uint32 find_node_target_rotate_secs = 17;
   bool disable_incoming_announce_harvesting = 18;
+  bool disable_node_persistence = 19;
+  optional string persisted_nodes_path = 20;
+  optional uint32 max_persisted_nodes_per_family = 21;
 }
 
 message MetainfoConfig {

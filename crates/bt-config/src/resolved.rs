@@ -29,6 +29,15 @@ pub const MAX_FILES_PER_TORRENT_CAP: usize = 10_000;
 /// Maximum allowed `dht.virtual_nodes_per_family` (BEP 42 uses `rand: u8`, at most 256 prefixes).
 pub const MAX_VIRTUAL_NODES_PER_FAMILY: u16 = 256;
 
+/// Default filename inside `storage.data_dir` for persisted DHT routing-table contacts.
+pub const DEFAULT_PERSISTED_NODES_FILENAME: &str = "dht_nodes.pb";
+
+/// Default per-IP-family cap for persisted DHT contacts when `dht.max_persisted_nodes_per_family` is omitted.
+pub const DEFAULT_MAX_PERSISTED_NODES_CAP: usize = 2_000;
+
+/// Maximum allowed `dht.max_persisted_nodes_per_family` (`65_536`).
+pub const MAX_PERSISTED_NODES_PER_FAMILY: usize = 65_536;
+
 /// Maximum UTF-8 byte length for a Linux `sockaddr_un.sun_path` (108 bytes minus trailing NUL).
 pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
 
@@ -879,6 +888,16 @@ pub struct StorageConfigResolved {
     pub triage_cache: TriageCacheConfigResolved,
 }
 
+/// Resolved DHT routing-table node persistence configuration (`Disabled` or `Enabled`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodePersistenceConfig {
+    Disabled,
+    Enabled {
+        path: PathBuf,
+        max_nodes_per_family: NonZeroUsize,
+    },
+}
+
 /// Resolved `BitTorrent` DHT crawler configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DhtConfigResolved {
@@ -896,6 +915,7 @@ pub struct DhtConfigResolved {
     pub bep51_zero_yield_backoff: Duration,
     pub find_node_target_rotate: Duration,
     pub enable_incoming_announce_harvesting: bool,
+    pub node_persistence: NodePersistenceConfig,
 }
 
 /// Resolved BEP 9 / BEP 10 metainfo fetch configuration.
@@ -976,11 +996,13 @@ pub fn resolve_with_resources(
 ) -> Result<ResolvedConfig, ConfigError> {
     let auto = AutoDefaults::compute(host);
     let storage = resolve_storage(raw.storage.as_ref(), &auto)?;
-    let dht = resolve_dht(raw.dht.as_ref())?;
+    let dht = resolve_dht(raw.dht.as_ref(), &storage.data_dir)?;
     let metainfo = resolve_metainfo(raw.metainfo.as_ref())?;
     let crawler = resolve_crawler(raw.crawler.as_ref())?;
     let api = resolve_api(raw.api.as_ref())?;
     let logging = resolve_logging(raw.logging.as_ref())?;
+
+    validate_cross_subsystem_paths(&storage, &dht, &api)?;
 
     Ok(ResolvedConfig {
         storage,
@@ -1051,6 +1073,19 @@ impl DhtConfigResolved {
             ),
         };
 
+        let (disable_node_persistence, persisted_nodes_path, max_persisted_nodes_per_family) =
+            match &self.node_persistence {
+                NodePersistenceConfig::Disabled => (true, None, None),
+                NodePersistenceConfig::Enabled {
+                    path,
+                    max_nodes_per_family,
+                } => (
+                    false,
+                    Some(path.to_string_lossy().into_owned()),
+                    Some(usize_to_u32(max_nodes_per_family.get())),
+                ),
+            };
+
         proto::DhtConfig {
             disable_ipv4,
             disable_ipv6,
@@ -1074,6 +1109,9 @@ impl DhtConfigResolved {
             bep51_zero_yield_backoff_secs: Some(duration_secs_u32(self.bep51_zero_yield_backoff)),
             find_node_target_rotate_secs: Some(duration_secs_u32(self.find_node_target_rotate)),
             disable_incoming_announce_harvesting: !self.enable_incoming_announce_harvesting,
+            disable_node_persistence,
+            persisted_nodes_path,
+            max_persisted_nodes_per_family,
         }
     }
 }
@@ -1327,6 +1365,168 @@ fn is_same_or_descendant(candidate: &Path, ancestor: &Path) -> bool {
     candidate.starts_with(ancestor)
 }
 
+fn validate_persisted_nodes_path_str(raw: &str) -> Result<(), ConfigError> {
+    const FIELD: &str = "dht.persisted_nodes_path";
+    if raw.trim().is_empty() {
+        return Err(ConfigError::InvalidStoragePath {
+            field: FIELD,
+            reason: "path must not be empty or whitespace-only".to_owned(),
+        });
+    }
+    if raw.contains('\0') {
+        return Err(ConfigError::InvalidStoragePath {
+            field: FIELD,
+            reason: "path must not contain interior NUL bytes".to_owned(),
+        });
+    }
+    if raw.ends_with('/') || raw.ends_with('\\') {
+        return Err(ConfigError::InvalidStoragePath {
+            field: FIELD,
+            reason: "path must not end with '/' or '\\'".to_owned(),
+        });
+    }
+    if raw == "." || raw.ends_with("/.") || raw.ends_with("\\.") {
+        return Err(ConfigError::InvalidStoragePath {
+            field: FIELD,
+            reason: "path must refer to a file, not a directory".to_owned(),
+        });
+    }
+    let path = Path::new(raw);
+    if !matches!(path.components().next_back(), Some(Component::Normal(_)))
+        || lexical_normalize(path).file_name().is_none()
+    {
+        return Err(ConfigError::InvalidStoragePath {
+            field: FIELD,
+            reason: "path must end with a file name".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn append_path_suffix(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn check_bidirectional_path_conflict(
+    a: &Path,
+    a_label: &str,
+    a_raw: &Path,
+    b: &Path,
+    b_label: &str,
+    b_raw: &Path,
+) -> Result<(), ConfigError> {
+    if is_same_or_descendant(a, b) || is_same_or_descendant(b, a) {
+        return Err(ConfigError::StoragePathConflict {
+            reason: format!(
+                "{a_label} ('{}') conflicts with {b_label} ('{}')",
+                a_raw.display(),
+                b_raw.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_cross_subsystem_paths(
+    storage: &StorageConfigResolved,
+    dht: &DhtConfigResolved,
+    api: &ApiConfigResolved,
+) -> Result<(), ConfigError> {
+    let NodePersistenceConfig::Enabled {
+        path: persisted_path,
+        ..
+    } = &dht.node_persistence
+    else {
+        return Ok(());
+    };
+
+    let norm_persisted = lexical_normalize(persisted_path);
+    let norm_data_dir = lexical_normalize(&storage.data_dir);
+    let norm_meta = lexical_normalize(&storage.metadata_db_path);
+    let norm_derived = lexical_normalize(&storage.derived_dir);
+
+    if norm_persisted == norm_data_dir || is_same_or_descendant(&norm_data_dir, &norm_persisted) {
+        return Err(ConfigError::StoragePathConflict {
+            reason: format!(
+                "dht.persisted_nodes_path ('{}') conflicts with storage.data_dir ('{}')",
+                persisted_path.display(),
+                storage.data_dir.display()
+            ),
+        });
+    }
+
+    check_bidirectional_path_conflict(
+        &norm_persisted,
+        "dht.persisted_nodes_path",
+        persisted_path,
+        &norm_meta,
+        "storage.metadata_db_path",
+        &storage.metadata_db_path,
+    )?;
+
+    if norm_meta.file_name().is_some() {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = append_path_suffix(&norm_meta, suffix);
+            check_bidirectional_path_conflict(
+                &norm_persisted,
+                "dht.persisted_nodes_path",
+                persisted_path,
+                &sidecar,
+                "SQLite sidecar path",
+                &sidecar,
+            )?;
+        }
+    }
+
+    check_bidirectional_path_conflict(
+        &norm_persisted,
+        "dht.persisted_nodes_path",
+        persisted_path,
+        &norm_derived,
+        "storage.derived_dir",
+        &storage.derived_dir,
+    )?;
+
+    if norm_derived.file_name().is_some() {
+        let derived_lock = append_path_suffix(&norm_derived, ".lock");
+        check_bidirectional_path_conflict(
+            &norm_persisted,
+            "dht.persisted_nodes_path",
+            persisted_path,
+            &derived_lock,
+            "derived_dir lock path",
+            &derived_lock,
+        )?;
+    }
+
+    let unix_socket_path = match api {
+        ApiConfigResolved::Enabled {
+            listeners: ApiListeners::UnixOnly(unix) | ApiListeners::Both { unix, .. },
+            ..
+        } => Some(unix.path.as_path()),
+        ApiConfigResolved::Disabled
+        | ApiConfigResolved::Enabled {
+            listeners: ApiListeners::TcpOnly(_),
+            ..
+        } => None,
+    };
+    if let Some(unix_path) = unix_socket_path {
+        let norm_unix = lexical_normalize(unix_path);
+        check_bidirectional_path_conflict(
+            &norm_persisted,
+            "dht.persisted_nodes_path",
+            persisted_path,
+            &norm_unix,
+            "api.listen_unix",
+            unix_path,
+        )?;
+    }
+
+    Ok(())
+}
+
 fn resolve_storage(
     raw: Option<&proto::StorageConfig>,
     auto: &AutoDefaults,
@@ -1459,7 +1659,61 @@ fn resolve_dht_bootstrap_nodes(
     }
 }
 
-fn resolve_dht(raw: Option<&proto::DhtConfig>) -> Result<DhtConfigResolved, ConfigError> {
+fn resolve_dht_node_persistence(
+    raw: Option<&proto::DhtConfig>,
+    data_dir: &Path,
+    max_nodes_per_family: NonZeroUsize,
+) -> Result<NodePersistenceConfig, ConfigError> {
+    if let Some(dht) = raw
+        && dht.disable_node_persistence
+    {
+        if dht.persisted_nodes_path.is_some() || dht.max_persisted_nodes_per_family.is_some() {
+            return Err(ConfigError::InvalidConstraint(
+                "dht.disable_node_persistence is true, so dht.persisted_nodes_path and dht.max_persisted_nodes_per_family must not be set".to_owned(),
+            ));
+        }
+        return Ok(NodePersistenceConfig::Disabled);
+    }
+
+    let path = match raw.and_then(|d| d.persisted_nodes_path.as_deref()) {
+        Some(raw_path) => {
+            validate_persisted_nodes_path_str(raw_path)?;
+            PathBuf::from(raw_path)
+        }
+        None => data_dir.join(DEFAULT_PERSISTED_NODES_FILENAME),
+    };
+    let persisted_cap = match raw.and_then(|d| d.max_persisted_nodes_per_family) {
+        Some(v) => {
+            let nz = nonzero_usize_from_u32(v, "dht.max_persisted_nodes_per_family")?;
+            if nz.get() > MAX_PERSISTED_NODES_PER_FAMILY {
+                return Err(ConfigError::InvalidIntegerField {
+                    field: "dht.max_persisted_nodes_per_family",
+                    reason: format!(
+                        "{} must be in [1, {MAX_PERSISTED_NODES_PER_FAMILY}]",
+                        nz.get()
+                    ),
+                });
+            }
+            nz
+        }
+        None => NonZeroUsize::new(
+            max_nodes_per_family
+                .get()
+                .min(DEFAULT_MAX_PERSISTED_NODES_CAP),
+        )
+        .expect(">= 1"),
+    };
+
+    Ok(NodePersistenceConfig::Enabled {
+        path,
+        max_nodes_per_family: persisted_cap,
+    })
+}
+
+fn resolve_dht(
+    raw: Option<&proto::DhtConfig>,
+    data_dir: &Path,
+) -> Result<DhtConfigResolved, ConfigError> {
     let ip_families = resolve_dht_ip_families(raw)?;
 
     let vnodes_raw = raw.and_then(|d| d.virtual_nodes_per_family).unwrap_or(1);
@@ -1532,6 +1786,8 @@ fn resolve_dht(raw: Option<&proto::DhtConfig>) -> Result<DhtConfigResolved, Conf
         "dht.find_node_target_rotate_secs",
     )?;
 
+    let node_persistence = resolve_dht_node_persistence(raw, data_dir, max_nodes_per_family)?;
+
     Ok(DhtConfigResolved {
         ip_families,
         virtual_nodes_per_family,
@@ -1548,6 +1804,7 @@ fn resolve_dht(raw: Option<&proto::DhtConfig>) -> Result<DhtConfigResolved, Conf
         find_node_target_rotate,
         enable_incoming_announce_harvesting: !raw
             .is_some_and(|d| d.disable_incoming_announce_harvesting),
+        node_persistence,
     })
 }
 
@@ -3135,5 +3392,429 @@ mod tests {
                 "expected InvalidIntegerField for {field}"
             );
         }
+    }
+
+    #[test]
+    fn dht_node_persistence_defaults_and_disable_validate() {
+        let host = hdd_host();
+
+        // Default config enables persistence inside data_dir with cap min(4000, 2000) = 2000
+        let default_resolved = resolve_with_resources(&proto::Config::default(), &host).unwrap();
+        assert_eq!(
+            default_resolved.dht.node_persistence,
+            NodePersistenceConfig::Enabled {
+                path: PathBuf::from("./data/dht_nodes.pb"),
+                max_nodes_per_family: NonZeroUsize::new(DEFAULT_MAX_PERSISTED_NODES_CAP).unwrap(),
+            }
+        );
+
+        // Custom data_dir and smaller max_nodes_per_family cap default persistence cap
+        let capped = resolve_with_resources(
+            &proto::Config {
+                storage: Some(proto::StorageConfig {
+                    data_dir: Some("/var/lib/bt".to_owned()),
+                    ..Default::default()
+                }),
+                dht: Some(proto::DhtConfig {
+                    max_nodes_per_family: Some(500),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &host,
+        )
+        .unwrap();
+        assert_eq!(
+            capped.dht.node_persistence,
+            NodePersistenceConfig::Enabled {
+                path: PathBuf::from("/var/lib/bt/dht_nodes.pb"),
+                max_nodes_per_family: NonZeroUsize::new(500).unwrap(),
+            }
+        );
+        assert_eq!(
+            resolve_with_resources(&capped.to_proto(), &host).unwrap(),
+            capped
+        );
+
+        // Larger max_nodes_per_family still defaults persistence cap to 2000
+        let uncapped = resolve_with_resources(
+            &proto::Config {
+                dht: Some(proto::DhtConfig {
+                    max_nodes_per_family: Some(5000),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &host,
+        )
+        .unwrap();
+        assert_eq!(
+            uncapped.dht.node_persistence,
+            NodePersistenceConfig::Enabled {
+                path: PathBuf::from("./data/dht_nodes.pb"),
+                max_nodes_per_family: NonZeroUsize::new(DEFAULT_MAX_PERSISTED_NODES_CAP).unwrap(),
+            }
+        );
+
+        // disable_node_persistence: true resolves to Disabled and round-trips
+        let disabled = resolve_with_resources(
+            &proto::Config {
+                dht: Some(proto::DhtConfig {
+                    disable_node_persistence: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &host,
+        )
+        .unwrap();
+        assert_eq!(
+            disabled.dht.node_persistence,
+            NodePersistenceConfig::Disabled
+        );
+        assert_eq!(
+            resolve_with_resources(&disabled.to_proto(), &host).unwrap(),
+            disabled
+        );
+    }
+
+    #[test]
+    fn dht_node_persistence_disable_contradictions_and_cap_bounds_validate() {
+        let host = hdd_host();
+
+        // disable_node_persistence: true with explicit path or cap -> InvalidConstraint
+        for bad_disabled in [
+            proto::DhtConfig {
+                disable_node_persistence: true,
+                persisted_nodes_path: Some("/tmp/dht_nodes.pb".to_owned()),
+                ..Default::default()
+            },
+            proto::DhtConfig {
+                disable_node_persistence: true,
+                max_persisted_nodes_per_family: Some(100),
+                ..Default::default()
+            },
+            proto::DhtConfig {
+                disable_node_persistence: true,
+                persisted_nodes_path: Some("/tmp/dht_nodes.pb".to_owned()),
+                max_persisted_nodes_per_family: Some(100),
+                ..Default::default()
+            },
+        ] {
+            let raw = proto::Config {
+                dht: Some(bad_disabled),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_with_resources(&raw, &host),
+                    Err(ConfigError::InvalidConstraint(_))
+                ),
+                "expected InvalidConstraint for disabled persistence with explicit overrides"
+            );
+        }
+
+        // max_persisted_nodes_per_family bounds [1, 65_536]
+        for (cap, valid) in [
+            (0, false),
+            (1, true),
+            (u32::try_from(MAX_PERSISTED_NODES_PER_FAMILY).unwrap(), true),
+            (
+                u32::try_from(MAX_PERSISTED_NODES_PER_FAMILY + 1).unwrap(),
+                false,
+            ),
+        ] {
+            let raw = proto::Config {
+                dht: Some(proto::DhtConfig {
+                    max_persisted_nodes_per_family: Some(cap),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let res = resolve_with_resources(&raw, &host);
+            if valid {
+                let cfg = res.unwrap_or_else(|e| panic!("expected ok for cap={cap}: {e}"));
+                assert_eq!(
+                    cfg.dht.node_persistence,
+                    NodePersistenceConfig::Enabled {
+                        path: PathBuf::from("./data/dht_nodes.pb"),
+                        max_nodes_per_family: NonZeroUsize::new(usize::try_from(cap).unwrap())
+                            .unwrap(),
+                    }
+                );
+                assert_eq!(resolve_with_resources(&cfg.to_proto(), &host).unwrap(), cfg);
+            } else {
+                assert!(
+                    matches!(
+                        res,
+                        Err(ConfigError::InvalidIntegerField {
+                            field: "dht.max_persisted_nodes_per_family",
+                            ..
+                        })
+                    ),
+                    "expected InvalidIntegerField for cap={cap}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dht_persisted_nodes_path_syntax_rejects_invalid_and_directory_paths() {
+        let host = hdd_host();
+
+        for bad in [
+            "",
+            "   ",
+            "/tmp/bad\0nodes.pb",
+            "/tmp/dir/",
+            "foo\\",
+            ".",
+            "..",
+            "foo/.",
+            "foo\\.",
+            "foo/..",
+            "a/b/../..",
+            "/",
+            "\\",
+        ] {
+            let raw = proto::Config {
+                dht: Some(proto::DhtConfig {
+                    persisted_nodes_path: Some(bad.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_with_resources(&raw, &host),
+                    Err(ConfigError::InvalidStoragePath {
+                        field: "dht.persisted_nodes_path",
+                        ..
+                    })
+                ),
+                "expected InvalidStoragePath for persisted_nodes_path={bad:?}"
+            );
+        }
+
+        for good in [
+            "dht_nodes.pb",
+            ".hidden.pb",
+            "foo/file.",
+            "./data/custom nodes 日本語.pb",
+            "a/../b.pb",
+        ] {
+            let raw = proto::Config {
+                dht: Some(proto::DhtConfig {
+                    persisted_nodes_path: Some(good.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let cfg = resolve_with_resources(&raw, &host)
+                .unwrap_or_else(|e| panic!("expected ok for persisted_nodes_path={good:?}: {e}"));
+            assert_eq!(resolve_with_resources(&cfg.to_proto(), &host).unwrap(), cfg);
+        }
+    }
+
+    fn assert_storage_path_conflicts(
+        cases: &[(&str, Option<&str>, Option<&str>, &str)],
+        host: &HostResources,
+    ) {
+        for &(data_dir, meta, derived, persisted) in cases {
+            let raw = proto::Config {
+                storage: Some(proto::StorageConfig {
+                    data_dir: Some(data_dir.to_owned()),
+                    metadata_db_path: meta.map(str::to_owned),
+                    derived_dir: derived.map(str::to_owned),
+                    ..Default::default()
+                }),
+                dht: Some(proto::DhtConfig {
+                    persisted_nodes_path: Some(persisted.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_with_resources(&raw, host),
+                    Err(ConfigError::StoragePathConflict { .. })
+                ),
+                "expected StoragePathConflict for data={data_dir}, meta={meta:?}, derived={derived:?}, persisted={persisted}"
+            );
+        }
+    }
+
+    #[test]
+    fn dht_persisted_nodes_path_data_dir_and_metadata_conflicts_fail_fast() {
+        let host = hdd_host();
+
+        // Valid baseline: persisted_nodes_path inside data_dir (including "." data_dir)
+        for (data_dir, persisted) in [
+            ("./data", Some("./data/dht_nodes.pb")),
+            ("./data", Some("./data/sub/dht_nodes.pb")),
+            (".", Some("dht_nodes.pb")),
+        ] {
+            let raw = proto::Config {
+                storage: Some(proto::StorageConfig {
+                    data_dir: Some(data_dir.to_owned()),
+                    ..Default::default()
+                }),
+                dht: Some(proto::DhtConfig {
+                    persisted_nodes_path: persisted.map(str::to_owned),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                resolve_with_resources(&raw, &host).is_ok(),
+                "expected ok for data_dir={data_dir}, persisted={persisted:?}"
+            );
+        }
+
+        assert_storage_path_conflicts(
+            &[
+                ("./data", None, None, "./data"),
+                ("./data/sub", None, None, "./data"),
+                (
+                    "./data",
+                    Some("./data/metadata.db"),
+                    None,
+                    "./data/metadata.db",
+                ),
+                (
+                    "./data",
+                    Some("./data/metadata.db"),
+                    None,
+                    "./data/metadata.db/nodes.pb",
+                ),
+                ("./data", Some("./data/sub/metadata.db"), None, "./data/sub"),
+                (
+                    "./data",
+                    Some("./data/metadata.db"),
+                    None,
+                    "./data/metadata.db-wal",
+                ),
+                (
+                    "./data",
+                    Some("./data/metadata.db"),
+                    None,
+                    "./data/metadata.db-shm",
+                ),
+                (
+                    "./data",
+                    Some("./data/metadata.db"),
+                    None,
+                    "./data/metadata.db-journal",
+                ),
+                (
+                    "./data",
+                    Some("./data/metadata.db"),
+                    None,
+                    "./data/metadata.db-wal/nodes.pb",
+                ),
+            ],
+            &host,
+        );
+    }
+
+    #[test]
+    fn dht_persisted_nodes_path_derived_and_relative_conflicts_fail_fast() {
+        let host = hdd_host();
+
+        assert_storage_path_conflicts(
+            &[
+                ("./data", None, Some("./data/derived"), "./data/derived"),
+                (
+                    "./data",
+                    None,
+                    Some("./data/derived"),
+                    "./data/derived/dht_nodes.pb",
+                ),
+                ("./data", None, Some("./data/derived/sub"), "./data/derived"),
+                (
+                    "./data",
+                    None,
+                    Some("./data/derived"),
+                    "./data/derived.lock",
+                ),
+                (
+                    "./data",
+                    None,
+                    Some("./data/derived"),
+                    "./data/derived.lock/nodes.pb",
+                ),
+                (".", Some("meta.db"), Some("derived"), "derived/nodes.pb"),
+                (".", Some("meta.db"), Some("derived"), "derived.lock"),
+                (".", Some("meta.db"), Some("derived"), "meta.db-wal"),
+            ],
+            &host,
+        );
+    }
+
+    #[test]
+    fn dht_persisted_nodes_path_api_unix_conflicts_fail_fast() {
+        let host = hdd_host();
+
+        // Conflicts with api.listen_unix for both default and explicit paths, UnixOnly & Both
+        let api_conflicts = [
+            // Default <data_dir>/dht_nodes.pb vs api.listen_unix (UnixOnly)
+            ("./data", None, None, "./data/dht_nodes.pb"),
+            (".", None, None, "dht_nodes.pb"),
+            // Default <data_dir>/dht_nodes.pb vs api.listen_unix (Both)
+            (
+                "./data",
+                None,
+                Some("127.0.0.1:8080"),
+                "./data/dht_nodes.pb/api.sock",
+            ),
+            // Explicit persisted_nodes_path vs api.listen_unix (bidirectional)
+            ("./data", Some("/run/bt/nodes.pb"), None, "/run/bt/nodes.pb"),
+            ("./data", Some("/run/bt/dir/nodes.pb"), None, "/run/bt/dir"),
+            (
+                "./data",
+                Some("/run/bt/dir"),
+                Some("127.0.0.1:8080"),
+                "/run/bt/dir/api.sock",
+            ),
+        ];
+        for (data_dir, persisted, listen_addr, listen_unix) in api_conflicts {
+            let raw = proto::Config {
+                storage: Some(proto::StorageConfig {
+                    data_dir: Some(data_dir.to_owned()),
+                    ..Default::default()
+                }),
+                dht: Some(proto::DhtConfig {
+                    persisted_nodes_path: persisted.map(str::to_owned),
+                    ..Default::default()
+                }),
+                api: Some(proto::ApiConfig {
+                    listen_addr: listen_addr.map(str::to_owned),
+                    listen_unix: Some(listen_unix.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_with_resources(&raw, &host),
+                    Err(ConfigError::StoragePathConflict { .. })
+                ),
+                "expected StoragePathConflict for data={data_dir}, persisted={persisted:?}, listen_addr={listen_addr:?}, listen_unix={listen_unix}"
+            );
+        }
+
+        // Disabled node persistence does not conflict with default path
+        let disabled_no_conflict = proto::Config {
+            dht: Some(proto::DhtConfig {
+                disable_node_persistence: true,
+                ..Default::default()
+            }),
+            api: Some(proto::ApiConfig {
+                listen_unix: Some("./data/dht_nodes.pb".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(resolve_with_resources(&disabled_no_conflict, &host).is_ok());
     }
 }

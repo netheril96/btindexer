@@ -814,6 +814,7 @@ mod tests {
             bep51_zero_yield_backoff: Duration::from_secs(120),
             find_node_target_rotate: Duration::from_mins(5),
             enable_incoming_announce_harvesting: true,
+            node_persistence: bt_config::NodePersistenceConfig::Disabled,
         }
     }
 

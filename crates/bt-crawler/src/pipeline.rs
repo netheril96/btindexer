@@ -1785,6 +1785,7 @@ mod tests {
                 bep51_zero_yield_backoff: Duration::from_secs(60),
                 find_node_target_rotate: Duration::from_secs(10),
                 enable_incoming_announce_harvesting: true,
+                node_persistence: bt_config::NodePersistenceConfig::Disabled,
             },
             metainfo: MetainfoConfigResolved {
                 transports: PeerTransports::TcpOnly(TcpTransportConfig {
