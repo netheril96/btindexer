@@ -1,7 +1,7 @@
 //! Dual-stack, multi-virtual-node [`DhtService`] coordinator and crawler API.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::num::{NonZeroU8, NonZeroUsize};
 use std::sync::Arc;
@@ -526,6 +526,42 @@ impl DhtService {
         for task in handles {
             let _ = task.await;
         }
+    }
+
+    /// Returns up to `limit` globally XOR-closest routing-table contacts to `target` across all
+    /// active virtual nodes, deduplicated by [`CanonicalAddr`].
+    pub async fn closest_nodes(&self, target: NodeId, limit: usize) -> Vec<RoutedNode> {
+        if limit == 0 || *self.shutdown_tx.borrow() {
+            return Vec::new();
+        }
+
+        let mut join_set = JoinSet::new();
+        for handle in self.v4_handles.iter().chain(self.v6_handles.iter()) {
+            let handle = handle.clone();
+            let owner = handle.vnode();
+            join_set.spawn(async move { (owner, handle.closest_nodes(target, limit).await) });
+        }
+
+        let mut all = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((owner, Ok(nodes))) = joined {
+                all.extend(nodes.into_iter().map(|node| RoutedNode { owner, node }));
+            }
+        }
+
+        all.sort_unstable_by_key(|rn| (target.xor_distance(&rn.node.id), rn.node.addr, rn.owner));
+
+        let mut seen = HashSet::with_capacity(all.len().min(limit));
+        let mut out = Vec::with_capacity(limit.min(all.len()));
+        for rn in all {
+            if seen.insert(rn.node.addr) {
+                out.push(rn);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     /// Concurrently snapshots all virtual nodes' live routing tables, deduplicates across
@@ -1554,5 +1590,84 @@ mod tests {
 
         svc_a.shutdown().await;
         svc_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn multi_vnode_gauges_and_closest_nodes_global_sort_dedup() {
+        // 2 IPv4 vnodes + 2 IPv6 vnodes on svc_a; 3 remote peer nodes.
+        let cfg_a = loopback_dual_config(6881, 6881, 2);
+        let (svc_a, _passive_a) = DhtService::bind(&cfg_a, nz(64)).expect("bind svc_a");
+
+        let cfg_p1 = loopback_dual_config(6881, 6881, 1);
+        let (svc_p1, _rx1, p1_v4, p1_v6) = spawn_ephemeral_dual_stack(&cfg_p1);
+        let cfg_p2 = loopback_dual_config(6882, 6882, 1);
+        let (svc_p2, _rx2, p2_v4, p2_v6) = spawn_ephemeral_dual_stack(&cfg_p2);
+
+        let v4_0 = VirtualNodeId::new(IpFamily::V4, 0);
+        let v4_1 = VirtualNodeId::new(IpFamily::V4, 1);
+        let v6_0 = VirtualNodeId::new(IpFamily::V6, 0);
+        let v6_1 = VirtualNodeId::new(IpFamily::V6, 1);
+
+        // Ping p1_v4 from BOTH v4_0 and v4_1 (overlap across vnodes!), plus p2_v4 from v4_1.
+        let r_p1_v4_0 = svc_a.query_ping_on(v4_0, p1_v4).await.expect("v4_0 -> p1");
+        let _ = svc_a.query_ping_on(v4_1, p1_v4).await.expect("v4_1 -> p1");
+        let r_p2_v4_1 = svc_a.query_ping_on(v4_1, p2_v4).await.expect("v4_1 -> p2");
+
+        // Ping p1_v6 from v6_0 and p2_v6 from v6_1.
+        let r_p1_v6_0 = svc_a.query_ping_on(v6_0, p1_v6).await.expect("v6_0 -> p1");
+        let r_p2_v6_1 = svc_a.query_ping_on(v6_1, p2_v6).await.expect("v6_1 -> p2");
+
+        // Multi-vnode gauge aggregation: v4_0 has 1, v4_1 has 2 -> routing_nodes_v4 == 3;
+        // v6_0 has 1, v6_1 has 1 -> routing_nodes_v6 == 2.
+        let metrics = svc_a.metrics();
+        assert_eq!(metrics.routing_nodes_v4, 3);
+        assert_eq!(metrics.routing_nodes_v6, 2);
+
+        // limit == 0 returns empty vec immediately.
+        assert_eq!(svc_a.closest_nodes(NodeId::ZERO, 0).await, Vec::new());
+
+        // Target exactly equal to p2_v6's NodeId -> p2_v6 must rank first, and p1_v4 is deduplicated!
+        let target = r_p2_v6_1.id;
+        let all_closest = svc_a.closest_nodes(target, 10).await;
+        assert_eq!(
+            all_closest.len(),
+            4,
+            "duplicate p1_v4 across v4_0/v4_1 must dedup to 1"
+        );
+        assert_eq!(all_closest[0].node.addr, p2_v6);
+
+        // Verify global XOR order matches exact sorted distances across all 4 unique addrs.
+        let mut expected_addrs = vec![
+            (target.xor_distance(&r_p1_v4_0.id), p1_v4),
+            (target.xor_distance(&r_p2_v4_1.id), p2_v4),
+            (target.xor_distance(&r_p1_v6_0.id), p1_v6),
+            (target.xor_distance(&r_p2_v6_1.id), p2_v6),
+        ];
+        expected_addrs.sort_unstable();
+        let got_addrs: Vec<CanonicalAddr> = all_closest.iter().map(|rn| rn.node.addr).collect();
+        let want_addrs: Vec<CanonicalAddr> = expected_addrs.into_iter().map(|(_, a)| a).collect();
+        assert_eq!(got_addrs, want_addrs);
+
+        // Truncation to limit == 2 returns the 2 globally closest unique contacts.
+        let top2 = svc_a.closest_nodes(target, 2).await;
+        assert_eq!(top2.len(), 2);
+        assert_eq!(top2[0].node.addr, want_addrs[0]);
+        assert_eq!(top2[1].node.addr, want_addrs[1]);
+
+        // Tie-breaker keeps lower owner VirtualNodeId for duplicate p1_v4 across v4_0 and v4_1.
+        let p1_entry = all_closest
+            .iter()
+            .find(|rn| rn.node.addr == p1_v4)
+            .expect("p1_v4 present");
+        assert_eq!(p1_entry.owner, v4_0);
+
+        let metrics_handle = svc_a.metrics_handle();
+        svc_a.shutdown().await;
+        svc_p1.shutdown().await;
+        svc_p2.shutdown().await;
+
+        let after_shutdown = metrics_handle.snapshot();
+        assert_eq!(after_shutdown.routing_nodes_v4, 0);
+        assert_eq!(after_shutdown.routing_nodes_v6, 0);
     }
 }

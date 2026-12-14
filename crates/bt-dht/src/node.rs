@@ -65,6 +65,10 @@ pub struct DhtMetrics {
     pub outbound_timeouts: AtomicU64,
     /// Number of BEP 42 origin `NodeId` rekey operations performed on external-IP consensus.
     pub bep42_rekeys: AtomicU64,
+    /// Live count of IPv4 routing-table contacts across active virtual nodes.
+    pub routing_nodes_v4: AtomicU64,
+    /// Live count of IPv6 routing-table contacts across active virtual nodes.
+    pub routing_nodes_v6: AtomicU64,
 }
 
 impl DhtMetrics {
@@ -80,6 +84,8 @@ impl DhtMetrics {
             passive_announces_dropped: self.passive_announces_dropped.load(Ordering::Relaxed),
             outbound_timeouts: self.outbound_timeouts.load(Ordering::Relaxed),
             bep42_rekeys: self.bep42_rekeys.load(Ordering::Relaxed),
+            routing_nodes_v4: self.routing_nodes_v4.load(Ordering::Relaxed),
+            routing_nodes_v6: self.routing_nodes_v6.load(Ordering::Relaxed),
         }
     }
 }
@@ -103,6 +109,10 @@ pub struct DhtMetricsSnapshot {
     pub outbound_timeouts: u64,
     /// Number of BEP 42 origin `NodeId` rekey operations performed on external-IP consensus.
     pub bep42_rekeys: u64,
+    /// Live count of IPv4 routing-table contacts across active virtual nodes.
+    pub routing_nodes_v4: u64,
+    /// Live count of IPv6 routing-table contacts across active virtual nodes.
+    pub routing_nodes_v6: u64,
 }
 
 /// Passive DHT discovery event emitted to downstream crawlers without blocking UDP I/O.
@@ -267,6 +277,11 @@ enum NodeCommand {
         tx: oneshot::Sender<Option<NodeSnapshot>>,
     },
     SnapshotNodes {
+        tx: oneshot::Sender<Vec<NodeSnapshot>>,
+    },
+    ClosestNodes {
+        target: NodeId,
+        limit: usize,
         tx: oneshot::Sender<Vec<NodeSnapshot>>,
     },
 }
@@ -663,6 +678,25 @@ impl DhtNodeHandle {
         rx.await.map_err(|_| RpcError::Shutdown)
     }
 
+    /// Returns up to `limit` contacts from this node's routing table closest by XOR distance to
+    /// `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::Shutdown`] if the node actor has exited.
+    pub async fn closest_nodes(
+        &self,
+        target: NodeId,
+        limit: usize,
+    ) -> Result<Vec<NodeSnapshot>, RpcError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(NodeCommand::ClosestNodes { target, limit, tx })
+            .await
+            .map_err(|_| RpcError::Shutdown)?;
+        rx.await.map_err(|_| RpcError::Shutdown)
+    }
+
     async fn send_query(
         &self,
         target: CanonicalAddr,
@@ -700,6 +734,7 @@ pub struct DhtNode<T: UdpTransport> {
     passive_tx: mpsc::Sender<PassiveEvent>,
     metrics: Arc<DhtMetrics>,
     routing: RoutingTable,
+    last_reported_routing_len: usize,
     peer_store: PeerStore,
     token_manager: TokenManager,
     voter: ExternalIpVoter,
@@ -719,6 +754,17 @@ pub struct DhtNode<T: UdpTransport> {
     max_pending_queries: usize,
     last_io_err_log: Option<Instant>,
     rng: StdRng,
+}
+
+impl<T: UdpTransport> Drop for DhtNode<T> {
+    fn drop(&mut self) {
+        if self.last_reported_routing_len > 0 {
+            let delta = u64::try_from(self.last_reported_routing_len).unwrap_or(u64::MAX);
+            self.family_routing_gauge()
+                .fetch_sub(delta, Ordering::Relaxed);
+            self.last_reported_routing_len = 0;
+        }
+    }
 }
 
 impl<T: UdpTransport> DhtNode<T> {
@@ -751,6 +797,7 @@ impl<T: UdpTransport> DhtNode<T> {
             passive_tx,
             metrics: Arc::clone(&metrics),
             routing: RoutingTable::new(cfg.vnode.family, origin, cfg.k_bucket_size, cfg.max_nodes),
+            last_reported_routing_len: 0,
             peer_store: PeerStore::new(),
             token_manager: TokenManager::new(now, &mut rng),
             voter: ExternalIpVoter::new(cfg.vnode.family),
@@ -1197,6 +1244,9 @@ impl<T: UdpTransport> DhtNode<T> {
             NodeCommand::SnapshotNodes { tx } => {
                 let _ = tx.send(self.routing.snapshot_all());
             }
+            NodeCommand::ClosestNodes { target, limit, tx } => {
+                let _ = tx.send(self.routing.closest_nodes(&target, limit));
+            }
         }
     }
 
@@ -1296,15 +1346,42 @@ impl<T: UdpTransport> DhtNode<T> {
             }
         }
 
-        if routing_changed && self.snapshot_state != SnapshotPublishState::Uninitialized {
-            self.snapshot_state = SnapshotPublishState::Dirty;
+        if routing_changed {
+            self.sync_routing_len_gauge();
+            if self.snapshot_state != SnapshotPublishState::Uninitialized {
+                self.snapshot_state = SnapshotPublishState::Dirty;
+            }
         }
         if self.snapshot_state == SnapshotPublishState::Dirty {
             self.publish_compact_snapshot();
         }
     }
 
+    fn family_routing_gauge(&self) -> &AtomicU64 {
+        match self.vnode.family {
+            IpFamily::V4 => &self.metrics.routing_nodes_v4,
+            IpFamily::V6 => &self.metrics.routing_nodes_v6,
+        }
+    }
+
+    fn sync_routing_len_gauge(&mut self) {
+        let current = self.routing.len();
+        if current == self.last_reported_routing_len {
+            return;
+        }
+        let gauge = self.family_routing_gauge();
+        if current > self.last_reported_routing_len {
+            let delta = u64::try_from(current - self.last_reported_routing_len).unwrap_or(u64::MAX);
+            gauge.fetch_add(delta, Ordering::Relaxed);
+        } else {
+            let delta = u64::try_from(self.last_reported_routing_len - current).unwrap_or(u64::MAX);
+            gauge.fetch_sub(delta, Ordering::Relaxed);
+        }
+        self.last_reported_routing_len = current;
+    }
+
     fn on_routing_mutated(&mut self) {
+        self.sync_routing_len_gauge();
         if self.snapshot_state == SnapshotPublishState::Uninitialized && !self.routing.is_empty() {
             self.publish_compact_snapshot();
         } else if self.snapshot_state != SnapshotPublishState::Uninitialized {
@@ -2642,5 +2719,123 @@ mod tests {
         assert_eq!(snap.bep51_support, Bep51Support::Unsupported);
 
         node.shutdown().await;
+    }
+
+    async fn ping_and_respond(
+        node: &mut TestNode,
+        peer: CanonicalAddr,
+        responder_id: NodeId,
+        external_ip: Option<SocketAddr>,
+    ) {
+        let h = node.handle.clone();
+        let fut = tokio::spawn(async move { h.ping(peer).await });
+        let (req, _) = node.wire.next_sent().await;
+        node.wire.inject_krpc(
+            &KrpcMessageOut {
+                tx_id: req.tx_id,
+                external_ip,
+                body: KrpcBodyOut::Response(empty_response(responder_id)),
+            },
+            peer,
+        );
+        fut.await.expect("join").expect("ping ok");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn routing_nodes_gauge_tracks_mutations_sweep_rekey_closest_nodes_and_shutdown() {
+        let mut cfg = test_config(VirtualNodeId::new(IpFamily::V4, 0));
+        cfg.bep42_enabled = true;
+        let (mut node, _) = spawn_test_node(cfg, v4(1, 6881), 8, SiblingSnapshots::default());
+
+        assert_eq!(node.handle.metrics().routing_nodes_v4, 0);
+        assert_eq!(node.handle.metrics().routing_nodes_v6, 0);
+
+        let peer1 = v4(11, 6881);
+        let peer2 = v4(12, 6881);
+        let peer3 = v4(13, 6881);
+        let peer4 = v4(14, 6881);
+        let id1 = NodeId::new([0x10; 20]);
+        let id2 = NodeId::new([0xF0; 20]);
+        let id3 = NodeId::new([0x55; 20]);
+        let id4 = NodeId::new([0x77; 20]);
+        let ext = Some(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(198, 51, 100, 10),
+            6881,
+        )));
+
+        // Insert + duplicate update + BEP 42 rekey on 3rd distinct voter.
+        ping_and_respond(&mut node, peer1, id1, ext).await;
+        ping_and_respond(&mut node, peer1, id1, ext).await;
+        ping_and_respond(&mut node, peer2, id2, ext).await;
+        assert_eq!(node.handle.metrics().routing_nodes_v4, 2);
+
+        // closest_nodes orders by XOR distance and honors limit.
+        let target = NodeId::new([0x11; 20]);
+        let closest1 = node
+            .handle
+            .closest_nodes(target, 1)
+            .await
+            .expect("closest 1");
+        assert_eq!(closest1.len(), 1);
+        assert_eq!(closest1[0].id, id1);
+        assert_eq!(
+            node.handle
+                .closest_nodes(target, 0)
+                .await
+                .expect("closest 0"),
+            Vec::new()
+        );
+
+        ping_and_respond(&mut node, peer3, id3, ext).await;
+        ping_and_respond(&mut node, peer4, id4, ext).await;
+        assert_eq!(node.handle.metrics().routing_nodes_v4, 4);
+
+        // record_failure_by_id & record_failure_by_addr evictions decrement gauge.
+        assert!(
+            node.handle
+                .record_failure_by_id(id2, NonZeroU8::new(1).expect("1"))
+                .await
+                .expect("fail by id")
+        );
+        assert_eq!(node.handle.metrics().routing_nodes_v4, 3);
+        assert_eq!(
+            node.handle
+                .record_failure_by_addr(peer4, NonZeroU8::new(1).expect("1"))
+                .await
+                .expect("fail by addr"),
+            Some(id4)
+        );
+        assert_eq!(node.handle.metrics().routing_nodes_v4, 2);
+
+        // handle_sweep timeout eviction (3 consecutive timeouts on peer1) decrements gauge to 1.
+        for _ in 0..3 {
+            let h = node.handle.clone();
+            let fut = tokio::spawn(async move { h.ping(peer1).await });
+            let _ = node.wire.next_sent().await;
+            tokio::time::advance(cfg.query_timeout + SWEEP_INTERVAL).await;
+            assert!(matches!(fut.await.expect("join"), Err(RpcError::Timeout)));
+        }
+        assert_eq!(node.handle.metrics().routing_nodes_v4, 1);
+
+        // Graceful shutdown (Drop) resets remaining gauge count (id3) to 0 without underflow.
+        let metrics = node.handle.metrics_handle();
+        node.shutdown().await;
+        assert_eq!(metrics.snapshot().routing_nodes_v4, 0);
+        assert_eq!(metrics.snapshot().routing_nodes_v6, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn routing_nodes_v6_gauge_resets_on_task_abort() {
+        let cfg_v6 = test_config(VirtualNodeId::new(IpFamily::V6, 0));
+        let (mut node_v6, _) = spawn_test_node(cfg_v6, v6(1, 6881), 8, SiblingSnapshots::default());
+        ping_and_respond(&mut node_v6, v6(20, 6881), NodeId::new([0x22; 20]), None).await;
+        assert_eq!(node_v6.handle.metrics().routing_nodes_v6, 1);
+        assert_eq!(node_v6.handle.metrics().routing_nodes_v4, 0);
+
+        let metrics_v6 = node_v6.handle.metrics_handle();
+        node_v6.task.abort();
+        let _ = node_v6.task.await;
+        assert_eq!(metrics_v6.snapshot().routing_nodes_v6, 0);
+        assert_eq!(metrics_v6.snapshot().routing_nodes_v4, 0);
     }
 }

@@ -129,6 +129,10 @@ pub struct DhtStatsDto {
     pub outbound_timeouts: u64,
     /// Number of BEP 42 origin `NodeId` rekey operations performed on external-IP consensus.
     pub bep42_rekeys: u64,
+    /// Live count of IPv4 routing-table contacts across active virtual nodes.
+    pub routing_nodes_v4: u64,
+    /// Live count of IPv6 routing-table contacts across active virtual nodes.
+    pub routing_nodes_v6: u64,
 }
 
 /// Point-in-time snapshot of metadata fetcher metrics (mirrors `bt_metainfo::MetainfoMetricsSnapshot`).
@@ -370,6 +374,8 @@ impl From<DhtMetricsSnapshot> for DhtStatsDto {
             passive_announces_dropped: m.passive_announces_dropped,
             outbound_timeouts: m.outbound_timeouts,
             bep42_rekeys: m.bep42_rekeys,
+            routing_nodes_v4: m.routing_nodes_v4,
+            routing_nodes_v6: m.routing_nodes_v6,
         }
     }
 }
@@ -529,6 +535,8 @@ fn write_dht_stats(out: &mut String, dht: DhtStatsDto) {
     );
     let _ = writeln!(out, "  outbound_timeouts: {}", dht.outbound_timeouts);
     let _ = writeln!(out, "  bep42_rekeys: {}", dht.bep42_rekeys);
+    let _ = writeln!(out, "  routing_nodes_v4: {}", dht.routing_nodes_v4);
+    let _ = writeln!(out, "  routing_nodes_v6: {}", dht.routing_nodes_v6);
 }
 
 fn write_metainfo_stats(out: &mut String, metainfo: MetainfoStatsDto) {
@@ -896,6 +904,8 @@ mod tests {
         assert!(daemon_text.contains("last_indexed_id: 10"));
         assert!(daemon_text.contains("dirty_stats_entries: 2"));
         assert!(daemon_text.contains("DHT:"));
+        assert!(daemon_text.contains("routing_nodes_v4: 0"));
+        assert!(daemon_text.contains("routing_nodes_v6: 0"));
         assert!(daemon_text.contains("Metainfo:"));
         assert!(daemon_text.contains("v4_attempts: 0"));
         assert!(daemon_text.contains("connect_errors: 0"));
@@ -993,9 +1003,13 @@ mod tests {
             passive_announces_dropped: 6,
             outbound_timeouts: 7,
             bep42_rekeys: 8,
+            routing_nodes_v4: 9,
+            routing_nodes_v6: 10,
         });
         assert_eq!(dht.packets_sent, 1);
         assert_eq!(dht.bep42_rekeys, 8);
+        assert_eq!(dht.routing_nodes_v4, 9);
+        assert_eq!(dht.routing_nodes_v6, 10);
 
         let metainfo = MetainfoStatsDto::from(MetainfoMetricsSnapshot {
             tcp_attempts: 10,
