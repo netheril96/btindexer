@@ -1,0 +1,24 @@
+syntax = "proto3";
+
+package btindexer.dht.v1;
+
+enum Bep51SupportProto {
+  BEP51_SUPPORT_UNKNOWN = 0;
+  BEP51_SUPPORT_SUPPORTED = 1;
+  BEP51_SUPPORT_UNSUPPORTED = 2;
+}
+
+message PersistedNode {
+  bytes node_id = 1;
+  bytes ip = 2;
+  uint32 port = 3;
+  bool bep42_verified = 4;
+  Bep51SupportProto bep51_support = 5;
+  uint64 last_responded_unix = 6;
+}
+
+message PersistedNodeSet {
+  uint32 format_version = 1;
+  uint64 saved_at_unix = 2;
+  repeated PersistedNode nodes = 3;
+}

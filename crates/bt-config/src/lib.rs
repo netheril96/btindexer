@@ -244,6 +244,10 @@ mod tests {
                 include_bytes!("../../../proto/config.proto").as_slice(),
             ),
             (
+                "proto/dht_nodes.proto",
+                include_bytes!("../../../proto/dht_nodes.proto").as_slice(),
+            ),
+            (
                 "proto/metadata.proto",
                 include_bytes!("../../../proto/metadata.proto").as_slice(),
             ),
