@@ -1788,7 +1788,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn reachability_cache_suppresses_after_two_timeouts_backfills_and_expires_after_120s() {
+    async fn reachability_cache_suppresses_after_two_timeouts_backfills_and_expires_after_300s() {
         let info = v1_single_info(b"reachability.bin", 512);
         let hash = sha1_dht(&info);
         let dead_peer: SocketAddr = "10.9.0.1:6881".parse().expect("valid");
@@ -1847,8 +1847,8 @@ mod tests {
         ));
         assert_eq!(fetcher.metrics().tcp_attempts, 3);
 
-        // Advancing 119s keeps dead_peer suppressed; advancing past 120s re-enables it!
-        tokio::time::advance(Duration::from_secs(119)).await;
+        // Advancing 299s keeps dead_peer suppressed; advancing past 300s re-enables it!
+        tokio::time::advance(Duration::from_secs(299)).await;
         assert!(matches!(
             fetcher.fetch(hash, &[dead_peer]).await,
             FetchOutcome::NoUsablePeers

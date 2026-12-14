@@ -30,6 +30,9 @@ pub const MAX_NON_METADATA_MESSAGES: usize = 128;
 /// Maximum number of `ut_metadata` piece requests pipelined concurrently.
 pub const MAX_PIPELINED_REQUESTS: usize = 256;
 
+/// Maximum pre-handshake exchange timeout (`1.5s`) before failing fast on stalled peers.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1_500);
+
 const STREAM_READ_BUF_BYTES: usize = 8 * 1024;
 const IGNORED_SCRATCH_BYTES: usize = 1024;
 
@@ -58,6 +61,7 @@ pub async fn fetch_metadata_over_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let handshake_timeout = fetch_timeout.min(DEFAULT_HANDSHAKE_TIMEOUT);
     tokio::time::timeout(
         fetch_timeout,
         fetch_metadata_inner(
@@ -66,6 +70,7 @@ where
             peer_id,
             max_metadata_size,
             parse_opts,
+            handshake_timeout,
         ),
     )
     .await
@@ -78,12 +83,18 @@ async fn fetch_metadata_inner<S>(
     peer_id: NodeId,
     max_metadata_size: NonZeroUsize,
     parse_opts: &ParseOptions,
+    handshake_timeout: Duration,
 ) -> Result<ParsedTorrent, FetchError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut io = BufReader::with_capacity(STREAM_READ_BUF_BYTES, stream);
-    exchange_handshakes(&mut io, expected_dht_hash, peer_id).await?;
+    tokio::time::timeout(
+        handshake_timeout,
+        exchange_handshakes(&mut io, expected_dht_hash, peer_id),
+    )
+    .await
+    .map_err(|_| FetchError::Timeout)??;
 
     let mut ext_buf = Vec::new();
     let mut state: Option<MetadataSessionState> = None;
@@ -1206,6 +1217,64 @@ mod tests {
         }
     }
 
+    async fn assert_stalled_fetch_times_out(
+        expected_hash: DhtHash,
+        complete_handshake: bool,
+        fetch_timeout: Duration,
+        pending_advance: Duration,
+        trigger_advance: Duration,
+    ) {
+        let (client, mut peer) = tokio::io::duplex(8 * 1024);
+        let _peer_guard = tokio::spawn(async move {
+            let _ = read_peer_handshake(&mut peer, expected_hash).await;
+            if complete_handshake {
+                peer.write_all(&encode_handshake(
+                    ReservedBits::LTEP,
+                    expected_hash,
+                    NodeId::new([0x2e; 20]),
+                ))
+                .await
+                .expect("hs");
+                let _ = read_one_frame(&mut peer).await;
+            }
+            std::future::pending::<()>().await;
+        });
+
+        let started = tokio::time::Instant::now();
+        let parse_opts = ParseOptions::default();
+        let fetch_fut = fetch_metadata_over_stream(
+            client,
+            expected_hash,
+            NodeId::new([0x11; 20]),
+            nz(1024 * 1024),
+            &parse_opts,
+            fetch_timeout,
+        );
+        tokio::pin!(fetch_fut);
+
+        tokio::select! {
+            _ = &mut fetch_fut => panic!("must not finish before {pending_advance:?}"),
+            () = tokio::time::sleep(pending_advance) => {}
+        }
+        let err = tokio::select! {
+            res = &mut fetch_fut => res.unwrap_err(),
+            () = tokio::time::sleep(trigger_advance) => {
+                panic!(
+                    "timeout did not fire within {:?}",
+                    pending_advance + trigger_advance
+                );
+            }
+        };
+        assert!(
+            started.elapsed() <= pending_advance + trigger_advance,
+            "timeout fired late at {:?} (expected within {:?})",
+            started.elapsed(),
+            pending_advance + trigger_advance,
+        );
+        assert!(matches!(err, FetchError::Timeout));
+        assert!(!err.allows_utp_fallback());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn premature_eof_pre_vs_post_handshake_and_timeout_under_paused_clock() {
         let expected_hash = DhtHash::new([0xcc; 20]);
@@ -1263,35 +1332,35 @@ mod tests {
             assert!(!err.allows_utp_fallback());
         }
 
-        // 3) Timeout expiry driven deterministically by tokio::time::advance().
-        {
-            let (client, mut peer) = tokio::io::duplex(8 * 1024);
-            let _peer_guard = tokio::spawn(async move {
-                let _ = read_peer_handshake(&mut peer, expected_hash).await;
-                // Stall forever before sending remote handshake.
-                std::future::pending::<()>().await;
-            });
+        // 3a) Pre-handshake stall with fetch_timeout = 6s: stays pending at 1.4s, times out past 1.5s.
+        assert_stalled_fetch_times_out(
+            expected_hash,
+            false,
+            Duration::from_secs(6),
+            Duration::from_millis(1_400),
+            Duration::from_millis(200),
+        )
+        .await;
 
-            let parse_opts = ParseOptions::default();
-            let fetch_fut = fetch_metadata_over_stream(
-                client,
-                expected_hash,
-                NodeId::new([0x11; 20]),
-                nz(1024 * 1024),
-                &parse_opts,
-                Duration::from_secs(6),
-            );
-            tokio::pin!(fetch_fut);
+        // 3b) Post-handshake stall with fetch_timeout = 6s: stays pending at 5s, times out past 6s.
+        assert_stalled_fetch_times_out(
+            expected_hash,
+            true,
+            Duration::from_secs(6),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+        )
+        .await;
 
-            // Advancing 5s should keep fetch pending; advancing past 6s triggers Timeout.
-            tokio::select! {
-                _ = &mut fetch_fut => panic!("must not finish before 6s"),
-                () = tokio::time::advance(Duration::from_secs(5)) => {}
-            }
-            tokio::time::advance(Duration::from_secs(2)).await;
-            let err = fetch_fut.await.unwrap_err();
-            assert!(matches!(err, FetchError::Timeout));
-            assert!(!err.allows_utp_fallback());
-        }
+        // 3c) Short fetch_timeout (500ms < 1.5s): pre-handshake stall stays pending at 400ms and
+        //     times out at 500ms without extending the caller's shorter timeout.
+        assert_stalled_fetch_times_out(
+            expected_hash,
+            false,
+            Duration::from_millis(500),
+            Duration::from_millis(400),
+            Duration::from_millis(150),
+        )
+        .await;
     }
 }

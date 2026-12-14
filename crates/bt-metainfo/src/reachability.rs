@@ -6,14 +6,14 @@ use std::time::{Duration, Instant};
 
 use quick_cache::sync::{Cache, EntryAction, EntryResult};
 
-/// Default capacity of [`PeerReachabilityCache`] (`32_768` peer `(IP, port)` entries).
-pub const DEFAULT_PEER_REACHABILITY_CAPACITY: NonZeroUsize = NonZeroUsize::new(32_768).unwrap();
+/// Default capacity of [`PeerReachabilityCache`] (`65_536` peer `(IP, port)` entries).
+pub const DEFAULT_PEER_REACHABILITY_CAPACITY: NonZeroUsize = NonZeroUsize::new(65_536).unwrap();
 
 /// Default number of consecutive connect timeouts before a peer endpoint is suppressed (`2`).
 pub const DEFAULT_CONSECUTIVE_TIMEOUT_THRESHOLD: NonZeroU8 = NonZeroU8::new(2).unwrap();
 
-/// Default cooldown window during which a suppressed peer endpoint is skipped (`120 seconds`).
-pub const DEFAULT_PEER_SUPPRESSION_COOLDOWN: Duration = Duration::from_secs(120);
+/// Default cooldown window during which a suppressed peer endpoint is skipped (`300 seconds`).
+pub const DEFAULT_PEER_SUPPRESSION_COOLDOWN: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PeerFailureState {
@@ -49,8 +49,8 @@ impl std::fmt::Debug for PeerReachabilityCache {
 }
 
 impl PeerReachabilityCache {
-    /// Creates a [`PeerReachabilityCache`] with default capacity (`32_768`), threshold (`2`),
-    /// and cooldown (`120s`).
+    /// Creates a [`PeerReachabilityCache`] with default capacity (`65_536`), threshold (`2`),
+    /// and cooldown (`300s`).
     #[must_use]
     pub fn new() -> Self {
         Self::with_params(
@@ -191,11 +191,22 @@ mod tests {
         assert!(c1.is_suppressed(peer, t0 + Duration::from_secs(59)));
         assert!(!c1.is_suppressed(peer, t0 + Duration::from_secs(60)));
 
-        // threshold = 2: 1st timeout does not suppress; 2nd timeout suppresses until t1 + 120s.
+        assert_eq!(DEFAULT_PEER_REACHABILITY_CAPACITY.get(), 65_536);
+        assert_eq!(DEFAULT_PEER_SUPPRESSION_COOLDOWN, Duration::from_secs(300));
+
+        // Default constructor uses threshold = 2 and cooldown = 300s.
+        let c_default = PeerReachabilityCache::new();
+        c_default.record_connect_timeout(peer, t0);
+        assert!(!c_default.is_suppressed(peer, t0));
+        c_default.record_connect_timeout(peer, t0);
+        assert!(c_default.is_suppressed(peer, t0 + Duration::from_secs(299)));
+        assert!(!c_default.is_suppressed(peer, t0 + Duration::from_secs(300)));
+
+        // threshold = 2: 1st timeout does not suppress; 2nd timeout suppresses until t1 + 300s.
         let c2 = PeerReachabilityCache::with_params(
             NonZeroUsize::new(64).expect("nz"),
             NonZeroU8::new(2).expect("nz"),
-            Duration::from_secs(120),
+            DEFAULT_PEER_SUPPRESSION_COOLDOWN,
         );
         c2.record_connect_timeout(peer, t0);
         assert!(!c2.is_suppressed(peer, t0));
@@ -203,21 +214,21 @@ mod tests {
         let t1 = t0 + Duration::from_secs(5);
         c2.record_connect_timeout(peer, t1);
         assert!(c2.is_suppressed(peer, t1));
-        assert!(c2.is_suppressed(peer, t1 + Duration::from_secs(119)));
-        // Exact boundary t1 + 120s is NOT suppressed (now >= until).
-        assert!(!c2.is_suppressed(peer, t1 + Duration::from_secs(120)));
+        assert!(c2.is_suppressed(peer, t1 + Duration::from_secs(299)));
+        // Exact boundary t1 + 300s is NOT suppressed (now >= until).
+        assert!(!c2.is_suppressed(peer, t1 + Duration::from_secs(300)));
 
         // Even if is_suppressed was NOT called after expiry, a post-expiry timeout resets count
         // to 1 rather than re-suppressing immediately!
         let c_unpolled = PeerReachabilityCache::with_params(
             NonZeroUsize::new(64).expect("nz"),
             NonZeroU8::new(2).expect("nz"),
-            Duration::from_secs(120),
+            DEFAULT_PEER_SUPPRESSION_COOLDOWN,
         );
         c_unpolled.record_connect_timeout(peer, t0);
         c_unpolled.record_connect_timeout(peer, t0);
         assert!(c_unpolled.is_suppressed(peer, t0 + Duration::from_secs(1)));
-        let after_expiry = t0 + Duration::from_secs(120);
+        let after_expiry = t0 + Duration::from_secs(300);
         c_unpolled.record_connect_timeout(peer, after_expiry);
         assert!(!c_unpolled.is_suppressed(peer, after_expiry));
         c_unpolled.record_connect_timeout(peer, after_expiry + Duration::from_secs(1));
@@ -233,7 +244,7 @@ mod tests {
         let cache = PeerReachabilityCache::with_params(
             NonZeroUsize::new(64).expect("nz"),
             NonZeroU8::new(2).expect("nz"),
-            Duration::from_secs(120),
+            DEFAULT_PEER_SUPPRESSION_COOLDOWN,
         );
         cache.record_connect_timeout(peer, t0);
         cache.record_connect_timeout(peer, t0);
@@ -248,10 +259,10 @@ mod tests {
         cache.record_connect_timeout(peer, t_later);
         assert!(cache.is_suppressed(peer, t_later));
         // Now a timeout arrives with an earlier timestamp t0 + 10s (backward jump):
-        // old_until (t_later + 120s) must be preserved!
+        // old_until (t_later + 300s) must be preserved!
         cache.record_connect_timeout(peer, t0 + Duration::from_secs(10));
-        assert!(cache.is_suppressed(peer, t_later + Duration::from_secs(119)));
-        assert!(!cache.is_suppressed(peer, t_later + Duration::from_secs(120)));
+        assert!(cache.is_suppressed(peer, t_later + Duration::from_secs(299)));
+        assert!(!cache.is_suppressed(peer, t_later + Duration::from_secs(300)));
 
         // Duration::ZERO never suppresses.
         let zero_cache = PeerReachabilityCache::with_params(

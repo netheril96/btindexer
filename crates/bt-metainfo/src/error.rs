@@ -60,7 +60,8 @@ pub enum FetchError {
     /// Stream I/O error after the 68-byte `BitTorrent` handshake succeeded.
     #[error("post-handshake I/O error: {0}")]
     PostHandshakeIo(#[source] std::io::Error),
-    /// Entire metadata exchange exceeded `fetch_timeout`.
+    /// Pre-handshake exchange exceeded `min(fetch_timeout,` [`crate::DEFAULT_HANDSHAKE_TIMEOUT`]`)`
+    /// or the overall metadata exchange exceeded `fetch_timeout`.
     #[error("metadata fetch timed out")]
     Timeout,
     /// Remote handshake `info_hash` did not match the expected DHT hash.
