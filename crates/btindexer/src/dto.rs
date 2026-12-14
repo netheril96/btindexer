@@ -199,6 +199,10 @@ pub struct CrawlerStatsDto {
     pub get_peers_ok: u64,
     /// Total single-hop `get_peers` responses yielding zero peers.
     pub get_peers_empty: u64,
+    /// Total extra fan-out `get_peers` RPC queries dispatched when initial peers are insufficient.
+    pub get_peers_fanout_queries: u64,
+    /// Total dialable peer addresses discovered by `get_peers` fan-out queries.
+    pub get_peers_fanout_peers_found: u64,
     /// Total metadata fetches succeeding with verified metainfo.
     pub metadata_fetched: u64,
     /// Total metadata fetches failing due to invalid metainfo, no usable peers, or peer errors.
@@ -418,6 +422,8 @@ impl From<CrawlerMetricsSnapshot> for CrawlerStatsDto {
             triage_errors: m.triage_errors,
             get_peers_ok: m.get_peers_ok,
             get_peers_empty: m.get_peers_empty,
+            get_peers_fanout_queries: m.get_peers_fanout_queries,
+            get_peers_fanout_peers_found: m.get_peers_fanout_peers_found,
             metadata_fetched: m.metadata_fetched,
             metadata_failed: m.metadata_failed,
             metadata_rate_limited: m.metadata_rate_limited,
@@ -581,6 +587,16 @@ fn write_crawler_stats(out: &mut String, crawler: CrawlerStatsDto) {
     let _ = writeln!(out, "  triage_errors: {}", crawler.triage_errors);
     let _ = writeln!(out, "  get_peers_ok: {}", crawler.get_peers_ok);
     let _ = writeln!(out, "  get_peers_empty: {}", crawler.get_peers_empty);
+    let _ = writeln!(
+        out,
+        "  get_peers_fanout_queries: {}",
+        crawler.get_peers_fanout_queries
+    );
+    let _ = writeln!(
+        out,
+        "  get_peers_fanout_peers_found: {}",
+        crawler.get_peers_fanout_peers_found
+    );
     let _ = writeln!(out, "  metadata_fetched: {}", crawler.metadata_fetched);
     let _ = writeln!(out, "  metadata_failed: {}", crawler.metadata_failed);
     let _ = writeln!(
@@ -911,6 +927,8 @@ mod tests {
         assert!(daemon_text.contains("connect_errors: 0"));
         assert!(daemon_text.contains("protocol_errors: 0"));
         assert!(daemon_text.contains("Crawler:"));
+        assert!(daemon_text.contains("get_peers_fanout_queries: 0"));
+        assert!(daemon_text.contains("get_peers_fanout_peers_found: 0"));
     }
 
     #[test]
@@ -1051,6 +1069,8 @@ mod tests {
             triage_errors: 9,
             get_peers_ok: 10,
             get_peers_empty: 11,
+            get_peers_fanout_queries: 26,
+            get_peers_fanout_peers_found: 27,
             metadata_fetched: 12,
             metadata_failed: 13,
             metadata_rate_limited: 14,
@@ -1067,6 +1087,8 @@ mod tests {
             wal_checkpoint_errors: 25,
         });
         assert_eq!(crawler.bootstrap_runs, 1);
+        assert_eq!(crawler.get_peers_fanout_queries, 26);
+        assert_eq!(crawler.get_peers_fanout_peers_found, 27);
         assert_eq!(crawler.torrents_persisted, 19);
         assert_eq!(crawler.wal_checkpoint_errors, 25);
     }

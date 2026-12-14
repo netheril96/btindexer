@@ -27,6 +27,10 @@ pub struct CrawlerMetrics {
     pub get_peers_ok: AtomicU64,
     /// Total single-hop `get_peers` responses yielding zero peers.
     pub get_peers_empty: AtomicU64,
+    /// Total extra fan-out `get_peers` RPC queries dispatched when initial peers are insufficient.
+    pub get_peers_fanout_queries: AtomicU64,
+    /// Total dialable peer addresses discovered by `get_peers` fan-out queries.
+    pub get_peers_fanout_peers_found: AtomicU64,
     /// Total metadata fetches succeeding with verified metainfo.
     pub metadata_fetched: AtomicU64,
     /// Total metadata fetches failing due to invalid metainfo, no usable peers, or peer errors.
@@ -73,6 +77,8 @@ impl CrawlerMetrics {
             triage_errors: self.triage_errors.load(Ordering::Relaxed),
             get_peers_ok: self.get_peers_ok.load(Ordering::Relaxed),
             get_peers_empty: self.get_peers_empty.load(Ordering::Relaxed),
+            get_peers_fanout_queries: self.get_peers_fanout_queries.load(Ordering::Relaxed),
+            get_peers_fanout_peers_found: self.get_peers_fanout_peers_found.load(Ordering::Relaxed),
             metadata_fetched: self.metadata_fetched.load(Ordering::Relaxed),
             metadata_failed: self.metadata_failed.load(Ordering::Relaxed),
             metadata_rate_limited: self.metadata_rate_limited.load(Ordering::Relaxed),
@@ -145,6 +151,18 @@ impl CrawlerMetrics {
     /// Increments `get_peers_empty` by 1.
     pub fn inc_get_peers_empty(&self) {
         self.get_peers_empty.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Increments `get_peers_fanout_queries` by 1.
+    pub fn inc_get_peers_fanout_queries(&self) {
+        self.get_peers_fanout_queries
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Adds `count` to `get_peers_fanout_peers_found`.
+    pub fn add_get_peers_fanout_peers_found(&self, count: u64) {
+        self.get_peers_fanout_peers_found
+            .fetch_add(count, Ordering::Relaxed);
     }
 
     /// Increments `metadata_fetched` by 1.
@@ -245,6 +263,10 @@ pub struct CrawlerMetricsSnapshot {
     pub get_peers_ok: u64,
     /// Total single-hop `get_peers` responses yielding zero peers.
     pub get_peers_empty: u64,
+    /// Total extra fan-out `get_peers` RPC queries dispatched when initial peers are insufficient.
+    pub get_peers_fanout_queries: u64,
+    /// Total dialable peer addresses discovered by `get_peers` fan-out queries.
+    pub get_peers_fanout_peers_found: u64,
     /// Total metadata fetches succeeding with verified metainfo.
     pub metadata_fetched: u64,
     /// Total metadata fetches failing due to invalid metainfo, no usable peers, or peer errors.
@@ -296,6 +318,8 @@ mod tests {
         m.inc_triage_errors();
         m.inc_get_peers_ok();
         m.inc_get_peers_empty();
+        m.inc_get_peers_fanout_queries();
+        m.add_get_peers_fanout_peers_found(27);
         m.inc_metadata_fetched();
         m.inc_metadata_failed();
         m.inc_metadata_rate_limited();
@@ -331,6 +355,7 @@ mod tests {
         m.banned_batch_errors.fetch_add(21, Ordering::Relaxed); // 1 + 21 = 22
         m.stats_flush_errors.fetch_add(23, Ordering::Relaxed); // 1 + 23 = 24
         m.wal_checkpoint_errors.fetch_add(24, Ordering::Relaxed); // 1 + 24 = 25
+        m.get_peers_fanout_queries.fetch_add(25, Ordering::Relaxed); // 1 + 25 = 26
 
         assert_eq!(
             m.snapshot(),
@@ -346,6 +371,8 @@ mod tests {
                 triage_errors: 9,
                 get_peers_ok: 10,
                 get_peers_empty: 11,
+                get_peers_fanout_queries: 26,
+                get_peers_fanout_peers_found: 27,
                 metadata_fetched: 12,
                 metadata_failed: 13,
                 metadata_rate_limited: 14,

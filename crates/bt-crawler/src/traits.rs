@@ -72,6 +72,15 @@ pub trait CrawlerDht: Send + Sync + 'static {
     /// Selects up to `limit` stale routing-table contacts for liveness checks.
     fn stale_nodes(&self, limit: usize) -> impl Future<Output = Vec<RoutedNode>> + Send;
 
+    /// Returns up to `limit` globally XOR-closest routing-table contacts to `target`.
+    fn closest_nodes(
+        &self,
+        _target: NodeId,
+        _limit: usize,
+    ) -> impl Future<Output = Vec<RoutedNode>> + Send {
+        std::future::ready(Vec::new())
+    }
+
     /// Records a BEP 51 `sample_infohashes` outcome for `id` on `vnode`.
     fn record_bep51_outcome(
         &self,
@@ -194,6 +203,10 @@ impl CrawlerDht for LiveCrawlerDht {
 
     async fn stale_nodes(&self, limit: usize) -> Vec<RoutedNode> {
         self.service.stale_nodes(limit).await
+    }
+
+    async fn closest_nodes(&self, target: NodeId, limit: usize) -> Vec<RoutedNode> {
+        self.service.closest_nodes(target, limit).await
     }
 
     async fn record_bep51_outcome(&self, vnode: VirtualNodeId, id: NodeId, outcome: Bep51Outcome) {

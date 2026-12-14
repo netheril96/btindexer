@@ -1,6 +1,9 @@
 //! Bounded-channel async DHT crawling pipeline and 4-phase graceful shutdown.
 
+use std::collections::HashSet;
 use std::future::Future;
+use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -9,6 +12,7 @@ use std::time::Duration;
 use bt_config::{BackoffPolicy, FilterConfigResolved, ResolvedConfig};
 use bt_dht::{
     Bep51Outcome, CanonicalAddr, IpFamily, PassiveEvent, RoutedNode, RpcError, VirtualNodeId,
+    canonicalize_socket_addr,
 };
 use bt_metainfo::FetchOutcome;
 use bt_protocol::id::{DhtHash, NodeId};
@@ -38,6 +42,8 @@ const PING_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(10);
 const EMPTY_CANDIDATE_BACKOFF: Duration = Duration::from_millis(100);
 const TRANSIENT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 const SHUTDOWN_OUTER_GRACE: Duration = Duration::from_millis(250);
+const GET_PEERS_FANOUT_EXTRA_NODES: usize = 3;
+const GET_PEERS_MIN_PEERS_BEFORE_FANOUT: usize = 3;
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -292,11 +298,12 @@ where
 
     let get_peers_sem = Arc::new(Semaphore::new(cfg.crawler.get_peers_concurrency.get()));
     let metadata_sem = Arc::new(Semaphore::new(cfg.crawler.metadata_fetch_concurrency.get()));
+    let selector = Arc::new(VnodeSelector::new(vnodes));
 
     let mut phase2_tasks = spawn_dht_tasks(
         &ctx,
         cfg,
-        vnodes,
+        Arc::clone(&selector),
         target_tx,
         target_rx,
         discovered_tx.clone(),
@@ -323,11 +330,15 @@ where
         )),
         tokio::spawn(get_peers_task(
             ctx.clone(),
+            selector,
+            cfg.metainfo.max_peers_per_torrent,
             get_peers_sem,
-            get_peers_rx,
-            discovered_tx,
-            metadata_tx,
-            failed_tx.clone(),
+            GetPeersChannels {
+                rx: get_peers_rx,
+                discovered_tx,
+                metadata_tx,
+                failed_tx: failed_tx.clone(),
+            },
             shutdown_rx.clone(),
         )),
         tokio::spawn(metadata_fetch_task(
@@ -366,7 +377,7 @@ where
 fn spawn_dht_tasks<D, F, S, C>(
     ctx: &PipelineCtx<D, F, S, C>,
     cfg: &ResolvedConfig,
-    vnodes: &[VirtualNodeId],
+    selector: Arc<VnodeSelector>,
     target_tx: watch::Sender<NodeId>,
     target_rx: watch::Receiver<NodeId>,
     discovered_tx: mpsc::Sender<CanonicalAddr>,
@@ -380,7 +391,6 @@ where
     S: CrawlerStore,
     C: Clock,
 {
-    let selector = Arc::new(VnodeSelector::new(vnodes));
     let find_node_conc = cfg.crawler.find_node_concurrency.get();
     let sample_conc = cfg.crawler.sample_concurrency.get();
 
@@ -1431,13 +1441,358 @@ fn materialize_triage_dispatches(
     (dispatches, completed)
 }
 
-async fn get_peers_task<D, F, S, C>(
-    ctx: PipelineCtx<D, F, S, C>,
-    sem: Arc<Semaphore>,
-    mut get_peers_rx: mpsc::Receiver<GetPeersJob>,
+struct GetPeersChannels {
+    rx: mpsc::Receiver<GetPeersJob>,
     discovered_tx: mpsc::Sender<CanonicalAddr>,
     metadata_tx: mpsc::Sender<MetadataJob>,
     failed_tx: mpsc::Sender<InFlightTicket>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyAttemptOutcome {
+    TransientOnly,
+    FailedRpc,
+    RespondedEmpty,
+}
+
+impl EmptyAttemptOutcome {
+    const fn merge(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::RespondedEmpty, _) | (_, Self::RespondedEmpty) => Self::RespondedEmpty,
+            (Self::FailedRpc, _) | (_, Self::FailedRpc) => Self::FailedRpc,
+            (Self::TransientOnly, Self::TransientOnly) => Self::TransientOnly,
+        }
+    }
+}
+
+fn merge_dialable_peers(
+    raw_peers: &[SocketAddr],
+    selector: &VnodeSelector,
+    max_peers: usize,
+    seen: &mut HashSet<SocketAddr>,
+    out: &mut Vec<SocketAddr>,
+) -> usize {
+    if out.len() >= max_peers {
+        return 0;
+    }
+    let mut added = 0usize;
+    for &raw in raw_peers {
+        let Ok(canonical) = bt_metainfo::canonicalize_and_validate_peer_addr(raw) else {
+            continue;
+        };
+        let family = match canonical {
+            SocketAddr::V4(_) => IpFamily::V4,
+            SocketAddr::V6(_) => IpFamily::V6,
+        };
+        if selector.vnodes_for(family).is_empty() {
+            continue;
+        }
+        if seen.insert(canonical) {
+            out.push(canonical);
+            added += 1;
+            if out.len() >= max_peers {
+                break;
+            }
+        }
+    }
+    added
+}
+
+fn select_fanout_candidates(
+    hash: DhtHash,
+    source_addr: CanonicalAddr,
+    initial_reply: Option<&KrpcResponse>,
+    routing_closest: &[RoutedNode],
+    selector: &VnodeSelector,
+    limit: usize,
+) -> Vec<(VirtualNodeId, CanonicalAddr)> {
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    let target = NodeId::new(*hash.as_bytes());
+    let mut pool: Vec<(u8, NodeId, VirtualNodeId, CanonicalAddr)> = Vec::new();
+
+    if let Some(reply) = initial_reply {
+        for node in &reply.nodes {
+            let addr = CanonicalAddr::from_v4(node.addr());
+            if addr != source_addr
+                && addr.is_routable_peer()
+                && let Some(vnode) = selector.select_round_robin(addr.family())
+            {
+                pool.push((0, node.id(), vnode, addr));
+            }
+        }
+        for node in &reply.nodes6 {
+            let addr = canonicalize_socket_addr(SocketAddr::V6(node.addr()));
+            if addr != source_addr
+                && addr.is_routable_peer()
+                && let Some(vnode) = selector.select_round_robin(addr.family())
+            {
+                pool.push((0, node.id(), vnode, addr));
+            }
+        }
+    }
+
+    for rn in routing_closest {
+        let addr = rn.node.addr;
+        if addr != source_addr
+            && addr.is_routable_peer()
+            && !selector.vnodes_for(addr.family()).is_empty()
+        {
+            pool.push((1, rn.node.id, rn.owner, addr));
+        }
+    }
+
+    pool.sort_unstable_by_key(|&(priority, id, _, addr)| {
+        (target.xor_distance(&id), priority, addr)
+    });
+
+    let mut seen = HashSet::with_capacity(limit.min(pool.len()));
+    let mut out = Vec::with_capacity(limit.min(pool.len()));
+    for (_, _, vnode, addr) in pool {
+        if seen.insert(addr) {
+            out.push((vnode, addr));
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+struct GetPeersWorkerCtx<D> {
+    dht: Arc<D>,
+    metrics: Arc<CrawlerMetrics>,
+    selector: Arc<VnodeSelector>,
+    max_peers: usize,
+    disc_tx: mpsc::Sender<CanonicalAddr>,
+}
+
+impl<D> Clone for GetPeersWorkerCtx<D> {
+    fn clone(&self) -> Self {
+        Self {
+            dht: Arc::clone(&self.dht),
+            metrics: Arc::clone(&self.metrics),
+            selector: Arc::clone(&self.selector),
+            max_peers: self.max_peers,
+            disc_tx: self.disc_tx.clone(),
+        }
+    }
+}
+
+struct PeerAccumulator {
+    seen: HashSet<SocketAddr>,
+    peers: Vec<SocketAddr>,
+    max_peers: usize,
+}
+
+impl PeerAccumulator {
+    fn new(max_peers: usize) -> Self {
+        Self {
+            seen: HashSet::with_capacity(max_peers),
+            peers: Vec::with_capacity(max_peers),
+            max_peers,
+        }
+    }
+}
+
+async fn handle_get_peers_rpc_outcome<D: CrawlerDht>(
+    worker: &GetPeersWorkerCtx<D>,
+    vnode: VirtualNodeId,
+    addr: CanonicalAddr,
+    res: Result<KrpcResponse, RpcError>,
+    acc: &mut PeerAccumulator,
+) -> (EmptyAttemptOutcome, Option<KrpcResponse>, usize, bool) {
+    match res {
+        Ok(reply) => {
+            push_discovered_nodes(&reply, &worker.disc_tx, &worker.metrics);
+            let added = merge_dialable_peers(
+                &reply.values,
+                &worker.selector,
+                acc.max_peers,
+                &mut acc.seen,
+                &mut acc.peers,
+            );
+            (
+                EmptyAttemptOutcome::RespondedEmpty,
+                Some(reply),
+                added,
+                false,
+            )
+        }
+        Err(RpcError::Timeout | RpcError::SendFailed(_)) => {
+            worker.dht.record_failure_by_addr(vnode, addr).await;
+            (EmptyAttemptOutcome::FailedRpc, None, 0, false)
+        }
+        Err(RpcError::Remote(_)) => (EmptyAttemptOutcome::FailedRpc, None, 0, false),
+        Err(RpcError::Shutdown) => (EmptyAttemptOutcome::TransientOnly, None, 0, true),
+        Err(
+            RpcError::RateLimited
+            | RpcError::TooManyInFlight
+            | RpcError::AddressFamilyMismatch { .. }
+            | RpcError::InvalidVirtualNode(_),
+        ) => (EmptyAttemptOutcome::TransientOnly, None, 0, false),
+    }
+}
+
+async fn run_get_peers_fanout<D: CrawlerDht>(
+    worker: &GetPeersWorkerCtx<D>,
+    child_shutdown: &mut watch::Receiver<bool>,
+    hash: DhtHash,
+    source_addr: CanonicalAddr,
+    initial_reply: Option<&KrpcResponse>,
+    outcome: &mut EmptyAttemptOutcome,
+    acc: &mut PeerAccumulator,
+) -> bool {
+    let target_id = NodeId::new(*hash.as_bytes());
+    let routing_closest = tokio::select! {
+        biased;
+        () = wait_shutdown(child_shutdown) => return true,
+        nodes = worker.dht.closest_nodes(target_id, GET_PEERS_FANOUT_EXTRA_NODES + 1) => nodes,
+    };
+
+    if *child_shutdown.borrow() {
+        return true;
+    }
+
+    let candidates = select_fanout_candidates(
+        hash,
+        source_addr,
+        initial_reply,
+        &routing_closest,
+        &worker.selector,
+        GET_PEERS_FANOUT_EXTRA_NODES,
+    );
+    if candidates.is_empty() {
+        return false;
+    }
+
+    let mut fanout_set = JoinSet::new();
+    for (vnode, addr) in candidates {
+        worker.metrics.inc_get_peers_fanout_queries();
+        let dht_ref = Arc::clone(&worker.dht);
+        fanout_set.spawn(async move {
+            let res = dht_ref.query_get_peers_on(vnode, addr, hash).await;
+            (vnode, addr, res)
+        });
+    }
+
+    let mut cancelled_by_shutdown = false;
+    loop {
+        if *child_shutdown.borrow() {
+            cancelled_by_shutdown = true;
+            break;
+        }
+        tokio::select! {
+            biased;
+            () = wait_shutdown(child_shutdown) => {
+                cancelled_by_shutdown = true;
+                break;
+            }
+            joined = fanout_set.join_next() => {
+                let Some(res_join) = joined else {
+                    break;
+                };
+                let Ok((vnode, addr, rpc_res)) = res_join else {
+                    continue;
+                };
+                let (next_outcome, _reply, added, hit_shutdown) =
+                    handle_get_peers_rpc_outcome(worker, vnode, addr, rpc_res, acc).await;
+                *outcome = outcome.merge(next_outcome);
+                if added > 0 {
+                    worker.metrics.add_get_peers_fanout_peers_found(
+                        u64::try_from(added).unwrap_or(u64::MAX),
+                    );
+                }
+                if hit_shutdown {
+                    cancelled_by_shutdown = true;
+                    break;
+                }
+                if acc.peers.len() >= worker.max_peers {
+                    break;
+                }
+            }
+        }
+    }
+    drop(fanout_set);
+    cancelled_by_shutdown
+}
+
+async fn process_get_peers_job<D: CrawlerDht>(
+    worker: GetPeersWorkerCtx<D>,
+    meta_tx: mpsc::Sender<MetadataJob>,
+    fail_tx: mpsc::Sender<InFlightTicket>,
+    mut child_shutdown: watch::Receiver<bool>,
+    job: GetPeersJob,
+) {
+    let hash = job.ticket.hash();
+    let mut acc = PeerAccumulator::new(worker.max_peers);
+
+    let init_res = worker
+        .dht
+        .query_get_peers_on(job.source_vnode, job.source_node_addr, hash)
+        .await;
+    let (mut outcome, initial_reply, _added, initial_shutdown) = handle_get_peers_rpc_outcome(
+        &worker,
+        job.source_vnode,
+        job.source_node_addr,
+        init_res,
+        &mut acc,
+    )
+    .await;
+
+    let min_peers_target = worker.max_peers.min(GET_PEERS_MIN_PEERS_BEFORE_FANOUT);
+    let mut cancelled_by_shutdown = initial_shutdown || *child_shutdown.borrow();
+
+    if acc.peers.len() < min_peers_target && !cancelled_by_shutdown {
+        cancelled_by_shutdown = run_get_peers_fanout(
+            &worker,
+            &mut child_shutdown,
+            hash,
+            job.source_node_addr,
+            initial_reply.as_ref(),
+            &mut outcome,
+            &mut acc,
+        )
+        .await;
+    }
+
+    if !acc.peers.is_empty() {
+        worker.metrics.inc_get_peers_ok();
+        let _ = send_with_shutdown(
+            &meta_tx,
+            MetadataJob {
+                ticket: job.ticket,
+                peers: acc.peers,
+            },
+            &mut child_shutdown,
+        )
+        .await;
+    } else if cancelled_by_shutdown {
+        drop(job.ticket);
+    } else {
+        match outcome {
+            EmptyAttemptOutcome::RespondedEmpty => {
+                worker.metrics.inc_get_peers_empty();
+                let _ = fail_tx.send(job.ticket).await;
+            }
+            EmptyAttemptOutcome::FailedRpc => {
+                let _ = fail_tx.send(job.ticket).await;
+            }
+            EmptyAttemptOutcome::TransientOnly => {
+                drop(job.ticket);
+            }
+        }
+    }
+}
+
+async fn get_peers_task<D, F, S, C>(
+    ctx: PipelineCtx<D, F, S, C>,
+    selector: Arc<VnodeSelector>,
+    max_peers_per_torrent: NonZeroUsize,
+    sem: Arc<Semaphore>,
+    mut channels: GetPeersChannels,
     mut shutdown: watch::Receiver<bool>,
 ) -> usize
 where
@@ -1447,67 +1802,32 @@ where
     C: Clock,
 {
     let mut join_set = JoinSet::new();
+    let worker_base = GetPeersWorkerCtx {
+        dht: Arc::clone(&ctx.dht),
+        metrics: Arc::clone(&ctx.metrics),
+        selector,
+        max_peers: max_peers_per_torrent.get(),
+        disc_tx: channels.discovered_tx,
+    };
 
     loop {
         reap_join_set(&mut join_set);
         let Some(permit) = acquire_permit_or_shutdown(&sem, &mut shutdown).await else {
             break;
         };
-        let Some(job) = recv_or_shutdown(&mut get_peers_rx, &mut shutdown).await else {
+        let Some(job) = recv_or_shutdown(&mut channels.rx, &mut shutdown).await else {
             drop(permit);
             break;
         };
 
-        let dht = Arc::clone(&ctx.dht);
-        let metrics = Arc::clone(&ctx.metrics);
-        let disc_tx = discovered_tx.clone();
-        let meta_tx = metadata_tx.clone();
-        let fail_tx = failed_tx.clone();
-        let mut child_shutdown = shutdown.clone();
+        let worker = worker_base.clone();
+        let meta_tx = channels.metadata_tx.clone();
+        let fail_tx = channels.failed_tx.clone();
+        let child_shutdown = shutdown.clone();
 
         join_set.spawn(async move {
             let _permit = permit;
-            let hash = job.ticket.hash();
-            match dht
-                .query_get_peers_on(job.source_vnode, job.source_node_addr, hash)
-                .await
-            {
-                Ok(res) => {
-                    push_discovered_nodes(&res, &disc_tx, &metrics);
-                    if res.values.is_empty() {
-                        metrics.inc_get_peers_empty();
-                        let _ = fail_tx.send(job.ticket).await;
-                    } else {
-                        metrics.inc_get_peers_ok();
-                        let _ = send_with_shutdown(
-                            &meta_tx,
-                            MetadataJob {
-                                ticket: job.ticket,
-                                peers: res.values,
-                            },
-                            &mut child_shutdown,
-                        )
-                        .await;
-                    }
-                }
-                Err(RpcError::Timeout | RpcError::SendFailed(_)) => {
-                    dht.record_failure_by_addr(job.source_vnode, job.source_node_addr)
-                        .await;
-                    let _ = fail_tx.send(job.ticket).await;
-                }
-                Err(RpcError::Remote(_)) => {
-                    let _ = fail_tx.send(job.ticket).await;
-                }
-                Err(
-                    RpcError::RateLimited
-                    | RpcError::TooManyInFlight
-                    | RpcError::Shutdown
-                    | RpcError::AddressFamilyMismatch { .. }
-                    | RpcError::InvalidVirtualNode(_),
-                ) => {
-                    drop(job.ticket);
-                }
-            }
+            process_get_peers_job(worker, meta_tx, fail_tx, child_shutdown, job).await;
         });
     }
 
@@ -1947,6 +2267,10 @@ mod tests {
         bootstrap_outcome: BootstrapOutcome,
         ping_delays: HashMap<CanonicalAddr, Duration>,
         ping_started_tx: HashMap<CanonicalAddr, tokio::sync::oneshot::Sender<()>>,
+        closest_nodes: Vec<RoutedNode>,
+        get_peers_delays: HashMap<(VirtualNodeId, CanonicalAddr, DhtHash), Duration>,
+        get_peers_started_tx:
+            HashMap<(VirtualNodeId, CanonicalAddr, DhtHash), tokio::sync::oneshot::Sender<()>>,
     }
 
     #[derive(Default)]
@@ -2015,19 +2339,30 @@ mod tests {
             )
         }
 
-        fn query_get_peers_on(
+        async fn query_get_peers_on(
             &self,
             vnode: VirtualNodeId,
             target: CanonicalAddr,
             info_hash: DhtHash,
-        ) -> impl Future<Output = Result<KrpcResponse, RpcError>> {
-            let mut g = self.state.lock().unwrap();
-            g.get_peers_called.push((vnode, target, info_hash));
-            std::future::ready(
-                g.get_peers_responses
+        ) -> Result<KrpcResponse, RpcError> {
+            let (resp, delay, started_tx) = {
+                let mut g = self.state.lock().unwrap();
+                g.get_peers_called.push((vnode, target, info_hash));
+                let r = g
+                    .get_peers_responses
                     .remove(&(vnode, target, info_hash))
-                    .unwrap_or_else(|| Ok(empty_krpc_response(NodeId::new([3; 20])))),
-            )
+                    .unwrap_or_else(|| Ok(empty_krpc_response(NodeId::new([3; 20]))));
+                let d = g.get_peers_delays.get(&(vnode, target, info_hash)).copied();
+                let tx = g.get_peers_started_tx.remove(&(vnode, target, info_hash));
+                (r, d, tx)
+            };
+            if let Some(tx) = started_tx {
+                let _ = tx.send(());
+            }
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            resp
         }
 
         fn query_sample_infohashes_on(
@@ -2078,6 +2413,19 @@ mod tests {
                 out.push(n);
             }
             std::future::ready(out)
+        }
+
+        fn closest_nodes(
+            &self,
+            target: NodeId,
+            limit: usize,
+        ) -> impl Future<Output = Vec<RoutedNode>> {
+            let mut nodes = self.state.lock().unwrap().closest_nodes.clone();
+            nodes.sort_unstable_by_key(|rn| {
+                (target.xor_distance(&rn.node.id), rn.node.addr, rn.owner)
+            });
+            nodes.truncate(limit);
+            std::future::ready(nodes)
         }
 
         fn record_bep51_outcome(
@@ -3315,5 +3663,440 @@ mod tests {
         started_rx.await.unwrap();
         let report = handle.shutdown().await;
         assert!(report.aborted_tasks >= 1);
+    }
+
+    #[test]
+    fn merge_dialable_peers_canonicalizes_dedups_filters_and_caps() {
+        let v4_only = VnodeSelector::new(&[v4_vnode(0)]);
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+
+        let p1: SocketAddr = "198.51.100.1:6881".parse().unwrap();
+        let p1_mapped: SocketAddr = "[::ffff:198.51.100.1]:6881".parse().unwrap();
+        let p_v6: SocketAddr = "[2001:db8::1]:6881".parse().unwrap();
+        let p_zero_port: SocketAddr = "198.51.100.2:0".parse().unwrap();
+        let p_mcast: SocketAddr = "224.0.0.1:6881".parse().unwrap();
+        let p2: SocketAddr = "198.51.100.2:6881".parse().unwrap();
+        let p3: SocketAddr = "198.51.100.3:6881".parse().unwrap();
+
+        let added = merge_dialable_peers(
+            &[p_zero_port, p_mcast, p_v6, p1, p1_mapped, p2, p3],
+            &v4_only,
+            2,
+            &mut seen,
+            &mut out,
+        );
+        assert_eq!(added, 2);
+        assert_eq!(out, vec![p1, p2]);
+        assert_eq!(
+            merge_dialable_peers(&[p3], &v4_only, 2, &mut seen, &mut out),
+            0
+        );
+
+        // Dual-stack permits IPv6 and zeroes flowinfo.
+        let dual = VnodeSelector::new(&[v4_vnode(0), v6_vnode(0)]);
+        let mut seen_dual = HashSet::new();
+        let mut out_dual = Vec::new();
+        let v6_flow = SocketAddr::V6(SocketAddrV6::new(
+            "2001:db8::9".parse().unwrap(),
+            51413,
+            0x1234,
+            0,
+        ));
+        let added_dual = merge_dialable_peers(&[v6_flow], &dual, 4, &mut seen_dual, &mut out_dual);
+        assert_eq!(added_dual, 1);
+        assert_eq!(
+            out_dual,
+            vec!["[2001:db8::9]:51413".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn select_fanout_candidates_sorts_merged_xor_prefers_referral_ties_filters_and_caps() {
+        let hash = DhtHash::new([0x00; 20]);
+        let v4_0 = v4_vnode(0);
+        let v6_0 = v6_vnode(0);
+        let selector = VnodeSelector::new(&[v4_0, v6_0]);
+        let source_addr = v4_addr(1, 6881);
+
+        let unroutable = CompactNodeV4::new(
+            NodeId::new([0x00; 20]),
+            SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 1), 6881),
+        )
+        .unwrap();
+        let src_dup = CompactNodeV4::new(
+            NodeId::new([0x00; 20]),
+            SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 6881),
+        )
+        .unwrap();
+        let ref_far = CompactNodeV4::new(
+            NodeId::new([0x80; 20]),
+            SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 20), 6881),
+        )
+        .unwrap();
+        let ref_tie_v6 = CompactNodeV6::new(
+            NodeId::new([0x20; 20]),
+            SocketAddrV6::new("2001:db8::2".parse().unwrap(), 6881, 0, 0),
+        )
+        .unwrap();
+        let mut reply = empty_krpc_response(NodeId::new([0xaa; 20]));
+        reply.nodes = vec![unroutable, src_dup, ref_far];
+        reply.nodes6 = vec![ref_tie_v6];
+
+        let close_routing = make_routed_node(v4_0, 0x10, v4_addr(10, 6881));
+        let tie_routing_dup = make_routed_node(v6_0, 0x20, v6_addr(2, 6881));
+        let mid_routing = make_routed_node(v4_0, 0x30, v4_addr(30, 6881));
+        let routing_closest = vec![
+            make_routed_node(v4_0, 0x00, source_addr),
+            close_routing,
+            tie_routing_dup,
+            mid_routing,
+        ];
+
+        // Merged XOR distances: 0x10 (routing) < 0x20 (tie: referral wins) < 0x30 (routing) < 0x80 (truncated at 3).
+        let selected = select_fanout_candidates(
+            hash,
+            source_addr,
+            Some(&reply),
+            &routing_closest,
+            &selector,
+            3,
+        );
+        assert_eq!(
+            selected,
+            vec![
+                (v4_0, v4_addr(10, 6881)),
+                (v6_0, v6_addr(2, 6881)),
+                (v4_0, v4_addr(30, 6881)),
+            ]
+        );
+        assert_eq!(
+            select_fanout_candidates(
+                hash,
+                source_addr,
+                Some(&reply),
+                &routing_closest,
+                &selector,
+                0
+            ),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn empty_attempt_outcome_merge_is_monotonic() {
+        use EmptyAttemptOutcome::{FailedRpc, RespondedEmpty, TransientOnly};
+        assert_eq!(TransientOnly.merge(TransientOnly), TransientOnly);
+        assert_eq!(TransientOnly.merge(FailedRpc), FailedRpc);
+        assert_eq!(FailedRpc.merge(TransientOnly), FailedRpc);
+        assert_eq!(FailedRpc.merge(RespondedEmpty), RespondedEmpty);
+        assert_eq!(RespondedEmpty.merge(FailedRpc), RespondedEmpty);
+        assert_eq!(TransientOnly.merge(RespondedEmpty), RespondedEmpty);
+    }
+
+    fn setup_fanout_sample(
+        dht: &FakeCrawlerDht,
+        owner: VirtualNodeId,
+        src_addr: CanonicalAddr,
+        hash: DhtHash,
+        resp: Result<KrpcResponse, RpcError>,
+    ) {
+        let mut g = dht.state.lock().unwrap();
+        g.sample_candidates
+            .push_back(make_routed_node(owner, 1, src_addr));
+        let mut s_resp = empty_krpc_response(NodeId::new([1; 20]));
+        s_resp.samples = Some(vec![hash]);
+        g.sample_responses.insert((owner, src_addr), Ok(s_resp));
+        g.get_peers_responses.insert((owner, src_addr, hash), resp);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_peers_fast_path_skips_fanout_while_unusable_peers_trigger_fanout() {
+        let mut cfg = test_config();
+        cfg.dht.ip_families = IpFamilies::V4Only(Ipv4DhtEndpoint::default());
+        let owner = v4_vnode(0);
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![owner]));
+        let fetcher = Arc::new(FakeCrawlerFetcher::default());
+        let store = Arc::new(FakeCrawlerStore::default());
+
+        let h_fast = InfoHashV1::new([0xA1; 20]).to_dht_hash();
+        let src_fast = v4_addr(10, 6881);
+        let mut fast_resp = empty_krpc_response(NodeId::new([10; 20]));
+        fast_resp.values = vec![
+            "198.51.100.1:6881".parse().unwrap(),
+            "198.51.100.2:6881".parse().unwrap(),
+            "198.51.100.3:6881".parse().unwrap(),
+        ];
+        setup_fanout_sample(&dht, owner, src_fast, h_fast, Ok(fast_resp));
+
+        let h_unusable = InfoHashV1::new([0xA2; 20]).to_dht_hash();
+        let src_unusable = v4_addr(11, 6881);
+        let peer_fanout: SocketAddr = "198.51.100.9:6881".parse().unwrap();
+        let fanout_node = v4_addr(20, 6881);
+        let mut unusable_resp = empty_krpc_response(NodeId::new([11; 20]));
+        // 1 valid V4 + 2 non-dialable/disabled V6 -> must NOT suppress fan-out!
+        unusable_resp.values = vec![
+            "198.51.100.4:6881".parse().unwrap(),
+            "198.51.100.5:0".parse().unwrap(),
+            "[2001:db8::1]:6881".parse().unwrap(),
+        ];
+        unusable_resp.nodes = vec![
+            CompactNodeV4::new(
+                NodeId::new([0x20; 20]),
+                SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 20), 6881),
+            )
+            .unwrap(),
+        ];
+        setup_fanout_sample(&dht, owner, src_unusable, h_unusable, Ok(unusable_resp));
+        let mut fanout_resp = empty_krpc_response(NodeId::new([0x20; 20]));
+        fanout_resp.values = vec![peer_fanout];
+        dht.state
+            .lock()
+            .unwrap()
+            .get_peers_responses
+            .insert((owner, fanout_node, h_unusable), Ok(fanout_resp));
+
+        let (_ptx, prx) = mpsc::channel(8);
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            Arc::clone(&dht),
+            prx,
+            Arc::clone(&fetcher),
+            Arc::clone(&store),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        pump_until(|| fetcher.state.lock().unwrap().calls.len() == 2).await;
+        let report = handle.shutdown().await;
+
+        assert_eq!(report.metrics.get_peers_ok, 2);
+        assert_eq!(report.metrics.get_peers_fanout_queries, 1);
+        assert_eq!(report.metrics.get_peers_fanout_peers_found, 1);
+        let calls = fetcher.state.lock().unwrap().calls.clone();
+        let (_, unusable_peers) = calls.iter().find(|(h, _)| *h == h_unusable).unwrap();
+        assert_eq!(
+            unusable_peers,
+            &vec!["198.51.100.4:6881".parse().unwrap(), peer_fanout]
+        );
+    }
+
+    fn insert_get_peers_values(
+        dht: &FakeCrawlerDht,
+        owner: VirtualNodeId,
+        node: CanonicalAddr,
+        hash: DhtHash,
+        peers: Vec<SocketAddr>,
+    ) {
+        let mut resp = empty_krpc_response(NodeId::new([0x40; 20]));
+        resp.values = peers;
+        dht.state
+            .lock()
+            .unwrap()
+            .get_peers_responses
+            .insert((owner, node, hash), Ok(resp));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_peers_fanout_recovers_empty_compact_timeout_and_caps_augmented_peers() {
+        let mut cfg = test_config();
+        cfg.metainfo.max_peers_per_torrent = nz(4);
+        let owner = v4_vnode(0);
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![owner]));
+        let fetcher = Arc::new(FakeCrawlerFetcher::default());
+        let store = Arc::new(FakeCrawlerStore::default());
+
+        let h_empty_rec = InfoHashV1::new([0xB1; 20]).to_dht_hash();
+        let ref_1 = v4_addr(30, 6881);
+        let mut init_empty = empty_krpc_response(NodeId::new([10; 20]));
+        init_empty.nodes = vec![
+            CompactNodeV4::new(
+                NodeId::new([0xB1; 20]),
+                SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 30), 6881),
+            )
+            .unwrap(),
+        ];
+        setup_fanout_sample(&dht, owner, v4_addr(10, 6881), h_empty_rec, Ok(init_empty));
+        insert_get_peers_values(
+            &dht,
+            owner,
+            ref_1,
+            h_empty_rec,
+            vec!["198.51.100.10:6881".parse().unwrap()],
+        );
+
+        let h_timeout_rec = InfoHashV1::new([0xB2; 20]).to_dht_hash();
+        let src_2 = v4_addr(11, 6881);
+        setup_fanout_sample(&dht, owner, src_2, h_timeout_rec, Err(RpcError::Timeout));
+
+        let h_aug = InfoHashV1::new([0xB3; 20]).to_dht_hash();
+        let mut aug_init = empty_krpc_response(NodeId::new([12; 20]));
+        aug_init.values = vec!["198.51.100.20:6881".parse().unwrap()];
+        setup_fanout_sample(&dht, owner, v4_addr(12, 6881), h_aug, Ok(aug_init));
+
+        let (c_a, c_b, c_c) = (v4_addr(40, 6881), v4_addr(41, 6881), v4_addr(42, 6881));
+        dht.state.lock().unwrap().closest_nodes = vec![
+            make_routed_node(owner, 0xB2, c_a),
+            make_routed_node(owner, 0xB3, c_b),
+            make_routed_node(owner, 0xB4, c_c),
+        ];
+        insert_get_peers_values(
+            &dht,
+            owner,
+            c_a,
+            h_timeout_rec,
+            vec!["198.51.100.30:6881".parse().unwrap()],
+        );
+        insert_get_peers_values(
+            &dht,
+            owner,
+            c_b,
+            h_aug,
+            [21, 22, 23, 24]
+                .into_iter()
+                .map(|o| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, o), 6881)))
+                .collect(),
+        );
+
+        {
+            let mut fg = fetcher.state.lock().unwrap();
+            let ok_peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 6881));
+            for (seed, h) in [(0xB1_u8, h_empty_rec), (0xB2, h_timeout_rec), (0xB3, h_aug)] {
+                let ih = InfoHashV1::new([seed; 20]);
+                fg.behaviors.insert(
+                    h,
+                    success_behavior(ih, &format!("f_{seed}"), 1024, false, ok_peer),
+                );
+            }
+        }
+
+        let (_ptx, prx) = mpsc::channel(8);
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            Arc::clone(&dht),
+            prx,
+            Arc::clone(&fetcher),
+            Arc::clone(&store),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        pump_until(|| {
+            fetcher.state.lock().unwrap().calls.len() == 3 && store.snapshot_in_flight().is_empty()
+        })
+        .await;
+        let report = handle.shutdown().await;
+
+        assert_eq!(report.metrics.get_peers_ok, 3);
+        assert_eq!(report.metrics.get_peers_empty, 0);
+        assert_eq!(store.state.lock().unwrap().failed, Vec::new());
+        assert_eq!(
+            dht.state.lock().unwrap().failures_by_addr,
+            vec![(owner, src_2)]
+        );
+        let calls = fetcher.state.lock().unwrap().calls.clone();
+        let (_, aug_peers) = calls.iter().find(|(h, _)| *h == h_aug).unwrap();
+        assert_eq!(
+            aug_peers.len(),
+            4,
+            "must cap merged peers at max_peers_per_torrent"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_peers_transient_errors_during_fanout_drop_ticket_without_cooldown() {
+        let cfg = test_config();
+        let owner = v4_vnode(0);
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![owner]));
+        let store = Arc::new(FakeCrawlerStore::default());
+
+        let h_transient = InfoHashV1::new([0xB4; 20]).to_dht_hash();
+        let src = v4_addr(13, 6881);
+        let c_a = v4_addr(40, 6881);
+        setup_fanout_sample(&dht, owner, src, h_transient, Err(RpcError::RateLimited));
+        {
+            let mut g = dht.state.lock().unwrap();
+            g.closest_nodes = vec![make_routed_node(owner, 0xB4, c_a)];
+            g.get_peers_responses
+                .insert((owner, c_a, h_transient), Err(RpcError::RateLimited));
+        }
+
+        let (_ptx, prx) = mpsc::channel(8);
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            Arc::clone(&dht),
+            prx,
+            Arc::new(FakeCrawlerFetcher::default()),
+            Arc::clone(&store),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        pump_until(|| {
+            dht.state.lock().unwrap().get_peers_called.len() == 2
+                && store.snapshot_in_flight().is_empty()
+        })
+        .await;
+        let report = handle.shutdown().await;
+
+        assert_eq!(report.metrics.get_peers_fanout_queries, 1);
+        assert_eq!(report.metrics.get_peers_empty, 0);
+        assert_eq!(store.state.lock().unwrap().failed, Vec::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_peers_mid_fanout_shutdown_drops_ticket_without_cooldown() {
+        let cfg = test_config();
+        let owner = v4_vnode(0);
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![owner]));
+        let store = Arc::new(FakeCrawlerStore::default());
+
+        let hash = InfoHashV1::new([0xC1; 20]).to_dht_hash();
+        let src = v4_addr(10, 6881);
+        let fanout_node = v4_addr(20, 6881);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+
+        setup_fanout_sample(
+            &dht,
+            owner,
+            src,
+            hash,
+            Ok(empty_krpc_response(NodeId::new([10; 20]))),
+        );
+        {
+            let mut g = dht.state.lock().unwrap();
+            g.closest_nodes = vec![make_routed_node(owner, 0xC1, fanout_node)];
+            g.get_peers_delays
+                .insert((owner, fanout_node, hash), Duration::from_secs(600));
+            g.get_peers_started_tx
+                .insert((owner, fanout_node, hash), started_tx);
+        }
+
+        let (_ptx, prx) = mpsc::channel(8);
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            Arc::clone(&dht),
+            prx,
+            Arc::new(FakeCrawlerFetcher::default()),
+            Arc::clone(&store),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        started_rx.await.unwrap();
+        let report = handle.shutdown().await;
+
+        assert_eq!(report.metrics.get_peers_fanout_queries, 1);
+        assert_eq!(report.metrics.get_peers_empty, 0);
+        let sg = store.state.lock().unwrap();
+        assert!(
+            sg.failed.is_empty(),
+            "shutdown must not record failure cooldown"
+        );
+        assert!(sg.in_flight.is_empty());
     }
 }
