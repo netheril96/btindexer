@@ -16,7 +16,7 @@ Inside `storage.data_dir` (default `./data`):
 
 ## Monitoring & Metric-to-Knob Tuning
 
-When `btindexer serve` is running, poll **`GET /v1/stats`** over HTTP or UDS rather than invoking `btindexer stats` in a shell loop. `GET /v1/stats` and `GET /healthz` execute in `O(1)` without table scans, avoid spawning processes, and expose live `dht` (`routing_nodes_v4`/`routing_nodes_v6`), `metainfo` (`v4_*`/`v6_*`, `connect_errors`, `handshake_errors`, `missing_metadata`, `protocol_errors`), and `crawler` (`get_peers_fanout_queries`, `get_peers_fanout_peers_found`) diagnostics plus in-memory `store` counters (`dirty_stats_entries`, `triage_cache_len`, `in_flight_count`).
+When `btindexer serve` is running, `btindexer stats`, `btindexer search`, and `btindexer lookup` connect to the daemon over its Unix domain socket by default (and for shell loops/scripts, polling **`GET /v1/stats`** directly via HTTP/UDS avoids spawning processes). `GET /v1/stats` and `GET /healthz` execute in `O(1)` without table scans and expose live `dht` (`routing_nodes_v4`/`routing_nodes_v6`), `metainfo` (`v4_*`/`v6_*`, `connect_errors`, `handshake_errors`, `missing_metadata`, `protocol_errors`), and `crawler` (`get_peers_fanout_queries`, `get_peers_fanout_peers_found`) diagnostics plus in-memory `store` counters (`dirty_stats_entries`, `triage_cache_len`, `in_flight_count`).
 
 ### Metric-to-Knob Tuning Guide
 
@@ -84,21 +84,23 @@ journalctl --user -u btindexer -f
 [deploy/btindexer.container](../deploy/btindexer.container) uses `Network=host` so IPv4 and IPv6 DHT/uTP sockets listen natively on port `33337` with zero userspace NAT overhead and intact peer source IPs (required for BEP 42). To prevent exposing an HTTP server on host/router interfaces, [deploy/btindexer.textproto](../deploy/btindexer.textproto) omits `api.listen_addr` and enables only the Unix domain socket at `/run/btindexer/api.sock` (`0o600`), bind-mounted to `"$XDG_RUNTIME_DIR/btindexer/api.sock"`:
 
 ```sh
-# Query stats over the host-side Unix domain socket
-# (`--unix-socket` dials api.sock directly and never connects to TCP port 80;
-# `localhost` only populates the HTTP Host header)
-curl -fsS --unix-socket "$XDG_RUNTIME_DIR/btindexer/api.sock" http://localhost/v1/stats
+# Zero-flag UDS-first CLI inside the running container (auto-discovers
+# /etc/btindexer/btindexer.textproto -> /run/btindexer/api.sock)
+podman exec btindexer btindexer stats
+podman exec btindexer btindexer search 'ubuntu' --limit 3
+podman exec btindexer btindexer lookup 0123456789abcdef0123456789abcdef01234567
 
 # Inspect auto-tuned effective config inside the running container
-podman exec btindexer btindexer --config /etc/btindexer/btindexer.textproto config dump
+podman exec btindexer btindexer config dump
 
-# Search via the UDS HTTP API or host-side read-only CLI (state files in
-# ~/.local/state/btindexer keep your host UID/GID thanks to UserNS=keep-id)
+# Direct disk access without UDS (`--offline`), or query the host-mounted UDS directly
+podman exec btindexer btindexer search --offline 'ubuntu' --limit 3
+curl -fsS --unix-socket "$XDG_RUNTIME_DIR/btindexer/api.sock" http://localhost/v1/stats
 curl -fsS --unix-socket "$XDG_RUNTIME_DIR/btindexer/api.sock" \
   'http://localhost/v1/search?q=ubuntu+24.04'
 ```
 
-- Because [deploy/btindexer.textproto](../deploy/btindexer.textproto) uses the container path `storage.data_dir: "/var/lib/btindexer"`, host-side `btindexer search --config ...` should pass a host config with `storage.data_dir` pointing to `~/.local/state/btindexer`.
+- Because [deploy/btindexer.textproto](../deploy/btindexer.textproto) uses the container path `storage.data_dir: "/var/lib/btindexer"`, host-side `btindexer` commands without `--socket` or `--offline` resolve `/run/btindexer/api.sock` from `~/.config/btindexer/btindexer.textproto` unless overridden; pass `--socket "$XDG_RUNTIME_DIR/btindexer/api.sock"` for host-side online queries against the container, or pass a host config pointing `storage.data_dir` to `~/.local/state/btindexer` for host-side `--offline` reads (state files in `~/.local/state/btindexer` keep your host UID/GID thanks to `UserNS=keep-id`).
 
 ### Cgroup Limits & SELinux Labels
 

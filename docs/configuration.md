@@ -1,6 +1,18 @@
 # Configuration Reference
 
-`btindexer` reads an optional `.textproto` configuration file via `--config <PATH>`. When `--config` is omitted, it uses hardware auto-tuned defaults.
+`btindexer` reads an optional `.textproto` configuration file, resolving paths automatically when `--config` is omitted before falling back to hardware auto-tuned defaults.
+
+## Configuration Discovery
+
+When `--config` is omitted, `btindexer` checks the following sources in strict precedence order:
+
+1. `--config <PATH>`: explicit CLI flag (fails fast with exit `2` on any missing/unreadable/invalid file).
+2. `BTINDEXER_CONFIG`: environment variable override when set and non-empty (fails fast with exit `2` if missing/invalid; ignored if empty `""`).
+3. User config directory: `$XDG_CONFIG_HOME/btindexer/btindexer.textproto` when `XDG_CONFIG_HOME` is set, non-empty, and absolute; otherwise `$HOME/.config/btindexer/btindexer.textproto` when `HOME` is set, non-empty, and absolute.
+4. System config: `/etc/btindexer/btindexer.textproto` (also mounted inside the container/Quadlet setup so `podman exec btindexer btindexer ...` discovers configuration automatically with zero flags).
+5. Built-in hardware auto-tuned defaults when no candidate exists (`NotFound`).
+
+If a discovered candidate (#3 or #4) exists—including a dangling symlink—or fails to read, parse, or validate (e.g., permission denied, directory path, UTF-8 BOM, unknown field, or invalid constraint), `btindexer` fails fast with exit `2` rather than silently skipping to lower-priority candidates or defaults.
 
 ## Loading & Auto-Tuning
 

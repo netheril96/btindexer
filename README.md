@@ -20,7 +20,7 @@
 | [`bt-metainfo`](crates/bt-metainfo) | BEP 9 / BEP 10 metadata assembly and hedged TCP/uTP peer fetching with per-IP rate limiting. |
 | [`bt-crawler`](crates/bt-crawler) | Async bounded-channel crawling pipeline (`find_node`, BEP 51 `sample_infohashes`, triage batching, `get_peers`, fetch, persist). |
 | [`bt-search`](crates/bt-search) | Boolean substring query parser, Kleene 3-valued name pre-evaluator, and streaming linear-scan engine. |
-| [`btindexer`](crates/btindexer) | Main daemon and offline CLI binary, JSON/NDJSON/text DTOs, and TCP/UDS `axum` HTTP API server. |
+| [`btindexer`](crates/btindexer) | Main daemon and UDS/offline CLI binary, JSON/NDJSON/text DTOs, and TCP/UDS `axum` HTTP API server. |
 | [`btindexer-import-bitmagnet`](crates/btindexer-import-bitmagnet) | Isolated PostgreSQL-to-`btindexer` importer binary keeping `btindexer` free of PostgreSQL dependencies. |
 | [`btindexer-e2e`](crates/btindexer-e2e) | Isolated Podman fake-public peer network end-to-end test suite and container definitions. |
 
@@ -35,14 +35,22 @@ cargo build --release -p btindexer
 # Inspect hardware auto-tuned defaults as canonical .textproto
 ./target/release/btindexer config dump
 
-# Start the DHT crawler and HTTP API (defaults: ./data and 127.0.0.1:8080)
+# Start the DHT crawler and HTTP/UDS API (defaults: ./data and 127.0.0.1:8080, or discovered config)
 ./target/release/btindexer serve
 
-# Stream boolean substring search results (safe concurrently with `serve`)
+# Query the running daemon over its Unix domain socket (default online mode)
+./target/release/btindexer stats
 ./target/release/btindexer search 'ubuntu 24.04 NOT beta'
-
-# Look up a single torrent by 40-hex v1 or 64-hex v2 info-hash (offline while `serve` is stopped)
 ./target/release/btindexer lookup 0123456789abcdef0123456789abcdef01234567
+
+# Or read SQLite / derived/ directly from disk with `--offline`
+./target/release/btindexer search --offline 'ubuntu 24.04 NOT beta'
+./target/release/btindexer lookup --offline 0123456789abcdef0123456789abcdef01234567
+
+# Zero-flag queries against a running container (auto-discovers /etc/btindexer/btindexer.textproto)
+podman exec btindexer btindexer stats
+podman exec btindexer btindexer search 'ubuntu' --limit 3
+podman exec btindexer btindexer lookup 0123456789abcdef0123456789abcdef01234567
 ```
 
 ## Testing
@@ -62,7 +70,7 @@ BTINDEXER_TEST_PG_DSN="postgres://postgres:postgres@localhost:5432/bitmagnet" \
 ## Documentation
 
 - [Search Query Syntax](docs/search.md) — matching semantics, boolean operators, quoting/escapes, limits, and examples.
-- [Configuration Reference](docs/configuration.md) — strict `.textproto` loading, auto-tuning, annotated example, and validation rules.
-- [HTTP API & CLI Reference](docs/api-and-cli.md) — REST/NDJSON endpoints, DTOs, UDS usage, CLI subcommands, concurrency, and exit codes.
+- [Configuration Reference](docs/configuration.md) — default config path discovery (`--config` / `BTINDEXER_CONFIG` / XDG / `/etc`), strict `.textproto` loading, auto-tuning, annotated example, and validation rules.
+- [HTTP API & CLI Reference](docs/api-and-cli.md) — REST/NDJSON endpoints, DTOs, UDS-first CLI (`--socket` / `--offline`), `serve --search-only`, and exit codes.
 - [Operations & Migration Guide](docs/operations.md) — storage layout, recovery, monitoring/tuning, [Podman & Quadlet deployment](docs/operations.md#running-with-podman--quadlet) ([Containerfile](Containerfile), [deploy/btindexer.container](deploy/btindexer.container)), and `bitmagnet` migration.
 - [Protobuf Schemas](proto/) — canonical `.proto` definitions for config, metadata files, and persisted DHT nodes.

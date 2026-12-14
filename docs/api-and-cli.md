@@ -46,7 +46,8 @@ Point lookup by case-insensitive 40-hex v1 or 64-hex v2 info-hash.
 - `200 OK`: `TorrentDto` JSON (with `files` populated and `stats` populated when available).
 - `400 Bad Request` (`code: "invalid_infohash"`): `{hash}` is not 40 or 64 valid hex characters.
 - `404 Not Found` (`code: "not_found"`): torrent not present in index.
-- `501 Not Implemented` (`code: "lookup_unavailable"`): `btindexer` is running in `serve --search-only` mode.
+- `503 Service Unavailable` (`code: "service_unavailable"`): lookup cancelled due to server shutdown or client disconnect.
+- `501 Not Implemented` (`code: "lookup_unavailable"`): point lookup is unavailable on the configured `LookupService`.
 - `500 Internal Server Error` (`code: "internal_error"`): sanitized storage failure.
 
 `TorrentDto` fields: `id`, `v1_hash` (`string | null`), `v2_hash` (`string | null`), `magnet`, `name`, `total_size`, `file_count`, `source` (`string | null`), `private`, `files_truncated`, `files_unknown`, `discovered_at`, plus optional `files` (`[{ "path": string, "size": u64 }]`) and optional `stats` (`{ "last_seen_at": u64, "discovery_peers": u32, "passive_hits_total": u64, "recent_activity_milli": u32 }`).
@@ -58,7 +59,7 @@ Streams matching `TorrentDto` records as `Content-Type: application/x-ndjson` (o
 - `q` (required): boolean substring query.
 - `include_files` (optional, default `false`): include stored `files` array on each emitted `TorrentDto`.
 - `limit` (optional, `>= 1`): stop after emitting `limit` matches (`0` fails with `400`).
-- Note: `stats` is populated in full `daemon` mode and omitted in `search_only` mode.
+- `stats` is populated with decayed swarm statistics in both `daemon` and `search_only` modes (when present in `derived/`).
 - Pre-stream errors:
   - `400 Bad Request` (`code: "invalid_query_params"`): missing/malformed query parameters (e.g. `limit=0`).
   - `400 Bad Request` (`code: "invalid_query"`): `q` failed `ParsedQuery::parse`.
@@ -87,15 +88,24 @@ curl -fsS --unix-socket ./data/api.sock \
 
 ## CLI Subcommands (`btindexer`)
 
-All subcommands accept the global `--config <PATH>` flag before or after the subcommand name.
+All subcommands accept the global `--config <PATH>` flag before or after the subcommand name. When `--config` is omitted, `btindexer` resolves configuration via `BTINDEXER_CONFIG`, `$XDG_CONFIG_HOME` / `$HOME`, `/etc/btindexer/btindexer.textproto`, or built-in defaults (see [Configuration Reference](configuration.md#configuration-discovery)).
+
+`search`, `lookup`, and `stats` default to **online mode** over the running daemon's Unix domain socket (never silently falling back to disk if the socket is unreachable; pass `--offline` for direct disk access):
+
+1. `--socket <PATH>` (explicit CLI override; conflicts with `--offline`; non-empty and NUL-free)
+2. `api.listen_unix` from the resolved configuration
+3. `$XDG_RUNTIME_DIR/btindexer/api.sock` (when `XDG_RUNTIME_DIR` is non-empty and absolute)
+4. Otherwise exits `2` with a usage hint.
+
+Invalid `search` queries and invalid `lookup` hashes always fail fast with exit `2` before resolving or connecting to a socket or opening storage files.
 
 | Command | Mode / Locking | Description |
 | --- | --- | --- |
 | `btindexer serve` | Holds `<derived_dir>.lock` | Runs DHT crawler, `TorrentStore`, and HTTP/UDS API. |
-| `btindexer serve --search-only` | Read-only SQLite WAL (safe alongside `serve`) | Serves `/v1/search`, `/v1/stats`, `/healthz` from `metadata.db` without opening `derived/` or binding DHT/uTP sockets; `/v1/torrents/{hash}` returns `501`. Fails with exit `2` if `api.disable_api` is `true`. |
-| `btindexer search <QUERY>` | Read-only SQLite WAL (safe alongside `serve`) | Streams matches (`--include-files`, `--limit <N>`, `--format text\|ndjson`). |
-| `btindexer lookup <HASH>` | Offline; acquires `<derived_dir>.lock` | Looks up 40-hex v1 or 64-hex v2 hash (`--format text\|json`). Fails with exit `1` if `serve` holds `<derived_dir>.lock` (query `GET /v1/torrents/{hash}` instead). |
-| `btindexer stats` | Read-only SQLite + lock check | Prints store stats (`--format text\|json`) with `derived_locked: true` if `<derived_dir>.lock` is held. |
+| `btindexer serve --search-only` | Read-only SQLite WAL + holds `<derived_dir>.lock` | Serves `O(1)` `/v1/torrents/{hash}`, `/v1/search` (with live `stats`), `/v1/stats`, and `/healthz` from existing `metadata.db` and `derived/` without binding DHT/uTP sockets or running `sync_tail()`. Aborts fast (exit `1`) if `metadata.db` or `derived/` is missing or if `<derived_dir>.lock` is held by another `btindexer` instance; fails with exit `2` if `api.disable_api` is `true`. |
+| `btindexer search <QUERY>` | Online UDS (default) or `--offline` SQLite WAL | Streams matches (`--include-files`, `--limit <N>`, `--format text\|ndjson`, `--socket <PATH>`, `--offline`). |
+| `btindexer lookup <HASH>` | Online UDS (default) or `--offline` (`<derived_dir>.lock`) | Looks up 40-hex v1 or 64-hex v2 hash (`--format text\|json`, `--socket <PATH>`, `--offline`). In `--offline` mode, fails with exit `1` if `serve` holds `<derived_dir>.lock`. |
+| `btindexer stats` | Online UDS (default) or `--offline` SQLite + lock check | Prints server, DHT/metainfo/crawler (online daemon), and store stats (`--format text\|json`, `--socket <PATH>`, `--offline`). |
 | `btindexer rebuild-derived` | Offline; acquires `<derived_dir>.lock` | Rebuilds Fjall `derived/` from permanent `metadata.db`. Stop `serve` before running. |
 | `btindexer config dump` | Pure config resolution | Prints effective hardware-tuned configuration as `.textproto`. |
 
@@ -104,8 +114,8 @@ All subcommands accept the global `--config <PATH>` flag before or after the sub
 ### `btindexer`
 
 - **`0`**: Success, downstream stdout `BrokenPipe` (e.g., `btindexer search ... | head -n 1`), or clean `SIGINT`/`SIGTERM` shutdown of `serve`.
-- **`1`**: Runtime/I/O/storage/search/DHT/API/shutdown-durability errors, lock contention on `lookup`/`rebuild-derived`, or `lookup` torrent not found.
-- **`2`**: Invalid CLI flags or usage (`clap` errors or `AppError::Usage` such as `serve --search-only` with `api.disable_api: true`), config load/validation errors, invalid `search` query syntax, or invalid `lookup` hash length/hex.
+- **`1`**: Runtime/I/O/storage/search/DHT/API/UDS-client/shutdown-durability errors, unreachable UDS in online mode, lock contention or missing `derived/` on `serve --search-only` / `lookup --offline` / `rebuild-derived`, or `lookup` torrent not found.
+- **`2`**: Invalid or conflicting CLI flags (`clap` errors, `--offline --socket`, empty/NUL `--socket`, missing UDS config in online mode, or `serve --search-only` with `api.disable_api: true`), config discovery/load/validation errors, invalid `search` query syntax, or invalid `lookup` hash length/hex.
 
 ### `btindexer-import-bitmagnet`
 
