@@ -1,0 +1,29 @@
+# Starter configuration for Podman / Quadlet deployment (Network=host).
+# Cache sizes and SQLite/Fjall defaults are omitted intentionally so btindexer
+# auto-tunes them from cgroup memory/CPU limits and detected storage media.
+# Run `podman exec btindexer btindexer --config /etc/btindexer/btindexer.textproto config dump`
+# to inspect the effective resolved values.
+
+storage {
+  data_dir: "/var/lib/btindexer"
+  # Optional split storage:
+  # derived_dir: "/var/lib/btindexer-derived"
+}
+
+dht {
+  listen_ipv4: "0.0.0.0:33337"
+  listen_ipv6: "[::]:33337"
+  # Warm-start node cache defaults to /var/lib/btindexer/dht_nodes.pb.
+}
+
+api {
+  # UDS-only API (listen_addr omitted) so Network=host exposes no HTTP TCP port
+  # on host/router network interfaces.
+  listen_unix: "/run/btindexer/api.sock"
+  unix_socket_mode: 384            # 0o600
+}
+
+logging {
+  level: INFO
+  json_format: false
+}

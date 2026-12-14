@@ -64,5 +64,5 @@ BTINDEXER_TEST_PG_DSN="postgres://postgres:postgres@localhost:5432/bitmagnet" \
 - [Search Query Syntax](docs/search.md) — matching semantics, boolean operators, quoting/escapes, limits, and examples.
 - [Configuration Reference](docs/configuration.md) — strict `.textproto` loading, auto-tuning, annotated example, and validation rules.
 - [HTTP API & CLI Reference](docs/api-and-cli.md) — REST/NDJSON endpoints, DTOs, UDS usage, CLI subcommands, concurrency, and exit codes.
-- [Operations & Migration Guide](docs/operations.md) — storage layout, recovery, monitoring/tuning, and `bitmagnet` migration.
+- [Operations & Migration Guide](docs/operations.md) — storage layout, recovery, monitoring/tuning, [Podman & Quadlet deployment](docs/operations.md#running-with-podman--quadlet) ([Containerfile](Containerfile), [deploy/btindexer.container](deploy/btindexer.container)), and `bitmagnet` migration.
 - [Protobuf Schemas](proto/) — canonical `.proto` definitions for config, metadata files, and persisted DHT nodes.

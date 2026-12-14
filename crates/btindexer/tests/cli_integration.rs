@@ -684,3 +684,60 @@ fn static_containerfile_and_containerignore_are_valid() {
         );
     }
 }
+
+#[test]
+fn static_deploy_quadlet_and_config_are_valid() {
+    use bt_config::{ApiConfigResolved, ApiListeners, IpFamilies};
+
+    let root = workspace_root();
+
+    let container_unit = read_utf8_bom_free_lf(
+        &root.join("deploy/btindexer.container"),
+        "deploy/btindexer.container",
+    );
+    let unit_lines: Vec<&str> = container_unit.lines().collect();
+    for required_line in [
+        "Network=host",
+        "UserNS=keep-id:uid=10001,gid=10001",
+        "ReadOnly=true",
+        "NoNewPrivileges=true",
+        "DropCapability=all",
+        "StopSignal=SIGTERM",
+        "StopTimeout=30",
+        "TimeoutStopSec=45",
+        "HealthInterval=7m",
+        "Volume=%h/.local/state/btindexer:/var/lib/btindexer:Z",
+        "Volume=%h/.config/btindexer:/etc/btindexer:ro,Z",
+        "Volume=%t/btindexer:/run/btindexer:Z",
+    ] {
+        assert!(
+            unit_lines.contains(&required_line),
+            "deploy/btindexer.container missing exact line: {required_line}"
+        );
+    }
+
+    let starter_cfg = read_utf8_bom_free_lf(
+        &root.join("deploy/btindexer.textproto"),
+        "deploy/btindexer.textproto",
+    );
+    let outcome = bt_config::load_from_str(&starter_cfg)
+        .expect("deploy/btindexer.textproto must parse and validate cleanly");
+    assert_eq!(
+        outcome.config.storage.data_dir,
+        Path::new("/var/lib/btindexer")
+    );
+    assert_eq!(
+        outcome.config.dht.ip_families,
+        IpFamilies::DualStack {
+            v4: bt_config::Ipv4DhtEndpoint::from_addr("0.0.0.0:33337".parse().unwrap()).unwrap(),
+            v6: bt_config::Ipv6DhtEndpoint::from_addr("[::]:33337".parse().unwrap()).unwrap(),
+        }
+    );
+    assert!(matches!(
+        outcome.config.api,
+        ApiConfigResolved::Enabled {
+            listeners: ApiListeners::UnixOnly(ref unix),
+            ..
+        } if unix.path.as_str() == "/run/btindexer/api.sock" && unix.mode.get() == 0o600
+    ));
+}

@@ -1,0 +1,72 @@
+[Unit]
+Description=btindexer BitTorrent DHT metadata indexer
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+ContainerName=btindexer
+Image=localhost/btindexer:latest
+Exec=serve --config /etc/btindexer/btindexer.textproto
+
+# Native dual-stack IPv4/IPv6 DHT + uTP with zero userspace NAT overhead and
+# preserved peer source IPs (for BEP 42). Pair with UDS-only API in
+# btindexer.textproto so no HTTP TCP port is exposed on host interfaces.
+Network=host
+
+# Map the host user UID/GID directly to the container's `btindexer` (10001:10001)
+# so bind-mounted state, config, and the UDS socket keep clean host ownership.
+UserNS=keep-id:uid=10001,gid=10001
+
+# Hardening
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=all
+
+# Graceful shutdown: give btindexer time to flush Fjall/SQLite and write dht_nodes.pb.
+# Keep StopTimeout strictly lower than [Service] TimeoutStopSec.
+StopSignal=SIGTERM
+StopTimeout=30
+
+# Persistent storage, read-only config directory (directory mount survives atomic
+# editor renames), and runtime directory for the Unix domain socket.
+# `:Z` sets private SELinux labels on SELinux-enforcing hosts (ignored as a no-op
+# when SELinux is disabled, e.g. default Debian). Use `:z` instead if another
+# container also mounts the same directory on an SELinux host.
+Volume=%h/.local/state/btindexer:/var/lib/btindexer:Z
+Volume=%h/.config/btindexer:/etc/btindexer:ro,Z
+Volume=%t/btindexer:/run/btindexer:Z
+
+# Optional split storage (e.g. HDD metadata.db + SSD derived/):
+# Volume=/mnt/ssd/btindexer-derived:/var/lib/btindexer-derived:Z
+
+# Optional container memory/CPU limits visible to btindexer's cgroup-aware
+# auto-tuner inside the default private cgroup namespace (requires rootless
+# cgroup v2 `memory` and `cpu` controller delegation on `user@.service`):
+# PodmanArgs=--memory=4g --cpus=4
+
+# Healthcheck over the Unix domain socket (`curl` is installed in runtime-base).
+# With `--unix-socket`, curl connects strictly to `/run/btindexer/api.sock` and
+# never dials TCP port 80; `localhost` only populates the HTTP `Host` header.
+HealthCmd=curl -fsS --unix-socket /run/btindexer/api.sock http://localhost/healthz
+HealthInterval=7m
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=15s
+
+[Service]
+ExecStartPre=/usr/bin/mkdir -p %h/.local/state/btindexer %h/.config/btindexer %t/btindexer
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=45
+
+# Note on systemd [Service] memory limits vs. PodmanArgs=--memory:
+# Quadlet uses CgroupsMode=split with a private cgroup namespace by default, so
+# limits set only here on btindexer.service are enforced by the kernel but sit
+# above the container's /sys/fs/cgroup root. To let btindexer auto-tune against
+# the limit, either set PodmanArgs=--memory=... above (recommended) or combine
+# MemoryHigh=/MemoryMax= here with PodmanArgs=--cgroupns=host.
+# MemoryHigh=3G
+# MemoryMax=4G
+
+[Install]
+WantedBy=default.target

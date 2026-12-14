@@ -34,6 +34,75 @@ When `btindexer serve` is running, poll **`GET /v1/stats`** over HTTP or UDS rat
 - **SSD:** `storage.sqlite.page_size: 16384`, `persist_batch_size: 500` (`15s`), `storage.fjall.compaction_workers: 2..=4`, and `write_buffer_mb` up to `128` sustain higher concurrent throughput.
 - **Split storage:** Place `storage.metadata_db_path` on a high-capacity HDD and `storage.derived_dir` on an SSD; `btindexer` probes each path independently.
 
+## Running with Podman & Quadlet
+
+The repository ships a dual-target [Containerfile](../Containerfile), minimal build context [.containerignore](../.containerignore), rootless Quadlet unit [deploy/btindexer.container](../deploy/btindexer.container), and hardened starter config [deploy/btindexer.textproto](../deploy/btindexer.textproto).
+
+### Building the Image
+
+Choose between a reproducible in-container source build (`runtime`, default) and fast host-binary packaging (`host-runtime`):
+
+```sh
+# 1. Multi-stage source build (Debian Trixie + Rust 1.100, default target)
+podman build -t localhost/btindexer:latest .
+
+# 2. Fast host-compiled binary packaging (skips the Rust builder stage)
+cargo build --release -p btindexer --bin btindexer
+podman build --target host-runtime -t localhost/btindexer:latest .
+```
+
+- **`host-runtime` ABI requirement:** The `runtime-base` stage uses `docker.io/library/debian:trixie-slim` (glibc `2.41`). Building with `--target host-runtime` requires a host binary dynamically linked against a compatible glibc (`<= 2.41`) and matching target architecture; `RUN /usr/local/bin/btindexer --version` verifies compatibility at image build time.
+
+### Installing the Rootless Quadlet Service
+
+1. Install the starter config and Quadlet unit:
+
+```sh
+mkdir -p ~/.config/btindexer ~/.config/containers/systemd
+cp deploy/btindexer.textproto ~/.config/btindexer/btindexer.textproto
+cp deploy/btindexer.container ~/.config/containers/systemd/btindexer.container
+```
+
+2. Validate, reload systemd, and start the user service:
+
+```sh
+# Optional: dry-run Quadlet generation before reloading
+QUADLET_UNIT_DIRS="$HOME/.config/containers/systemd" /usr/libexec/podman/quadlet --user --dryrun
+
+systemctl --user daemon-reload
+systemctl --user start btindexer.service
+journalctl --user -u btindexer -f
+```
+
+- Quadlet's systemd generator automatically applies `[Install] WantedBy=default.target` during `systemctl --user daemon-reload` (do not run `systemctl --user enable`—systemd rejects `enable` on generated units). On Podman 5.4+, Quadlet also automatically wires `podman-user-wait-network-online.service` in `--user` mode alongside `After=network-online.target`. For headless servers where the service should keep running after logout, enable user lingering (`loginctl enable-linger "$USER"`).
+
+### `Network=host` & UDS-Only API
+
+[deploy/btindexer.container](../deploy/btindexer.container) uses `Network=host` so IPv4 and IPv6 DHT/uTP sockets listen natively on port `33337` with zero userspace NAT overhead and intact peer source IPs (required for BEP 42). To prevent exposing an HTTP server on host/router interfaces, [deploy/btindexer.textproto](../deploy/btindexer.textproto) omits `api.listen_addr` and enables only the Unix domain socket at `/run/btindexer/api.sock` (`0o600`), bind-mounted to `"$XDG_RUNTIME_DIR/btindexer/api.sock"`:
+
+```sh
+# Query stats over the host-side Unix domain socket
+# (`--unix-socket` dials api.sock directly and never connects to TCP port 80;
+# `localhost` only populates the HTTP Host header)
+curl -fsS --unix-socket "$XDG_RUNTIME_DIR/btindexer/api.sock" http://localhost/v1/stats
+
+# Inspect auto-tuned effective config inside the running container
+podman exec btindexer btindexer --config /etc/btindexer/btindexer.textproto config dump
+
+# Search via the UDS HTTP API or host-side read-only CLI (state files in
+# ~/.local/state/btindexer keep your host UID/GID thanks to UserNS=keep-id)
+curl -fsS --unix-socket "$XDG_RUNTIME_DIR/btindexer/api.sock" \
+  'http://localhost/v1/search?q=ubuntu+24.04'
+```
+
+- Because [deploy/btindexer.textproto](../deploy/btindexer.textproto) uses the container path `storage.data_dir: "/var/lib/btindexer"`, host-side `btindexer search --config ...` should pass a host config with `storage.data_dir` pointing to `~/.local/state/btindexer`.
+
+### Cgroup Limits & SELinux Labels
+
+- **Cgroup auto-tuning visibility:** Quadlet runs rootless containers with `CgroupsMode=split` and a private cgroup namespace by default. Setting `# PodmanArgs=--memory=4g --cpus=4` in `btindexer.container` places limits directly on the container's `/sys/fs/cgroup` root so `SysHostProbe` clamps `AutoDefaults` accurately. (If you prefer systemd `[Service]` `MemoryHigh=`/`MemoryMax=` instead, add `PodmanArgs=--cgroupns=host` so the ancestor walk can see the service slice limits.)
+- **Rootless cgroup v2 delegation:** Rootless Podman needs `memory` and `cpu` controllers delegated to `user@.service` (e.g., `Delegate=cpu cpuset io memory pids` in a drop-in under `/etc/systemd/system/user@.service.d/delegate.conf`).
+- **SELinux volume labels (`:Z`):** The `Volume=` directives use `:Z` / `:ro,Z`, which are ignored as a no-op on hosts with SELinux disabled (such as default Debian). On SELinux-enforcing hosts, `:Z` sets a private label; switch to `:z` if another container also mounts `/run/btindexer` or the state directory.
+
 ## Migrating from `bitmagnet` (`btindexer-import-bitmagnet`)
 
 `btindexer-import-bitmagnet` is a separate binary so `btindexer` itself remains free of PostgreSQL dependencies. Build it with:
