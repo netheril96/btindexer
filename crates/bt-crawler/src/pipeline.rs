@@ -43,7 +43,7 @@ const EMPTY_CANDIDATE_BACKOFF: Duration = Duration::from_millis(100);
 const TRANSIENT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 const SHUTDOWN_OUTER_GRACE: Duration = Duration::from_millis(250);
 const GET_PEERS_FANOUT_EXTRA_NODES: usize = 3;
-const GET_PEERS_MIN_PEERS_BEFORE_FANOUT: usize = 3;
+const GET_PEERS_MIN_PEERS_BEFORE_FANOUT: usize = 1;
 const DISCOVERED_PROBED_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(32_768).unwrap();
 const DISCOVERED_PROBED_TTL: Duration = Duration::from_mins(5);
 
@@ -3946,22 +3946,34 @@ mod tests {
 
         let h_fast = InfoHashV1::new([0xA1; 20]).to_dht_hash();
         let src_fast = v4_addr(10, 6881);
+        let fast_fanout_node = v4_addr(21, 6881);
         let mut fast_resp = empty_krpc_response(NodeId::new([10; 20]));
-        fast_resp.values = vec![
-            "198.51.100.1:6881".parse().unwrap(),
-            "198.51.100.2:6881".parse().unwrap(),
-            "198.51.100.3:6881".parse().unwrap(),
+        // Even 1 usable peer takes the fast path without triggering Kademlia fan-out,
+        // even when a routable referral node with extra peers is present in `fast_resp.nodes`.
+        fast_resp.values = vec!["198.51.100.1:6881".parse().unwrap()];
+        fast_resp.nodes = vec![
+            CompactNodeV4::new(
+                NodeId::new([0x21; 20]),
+                SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 21), 6881),
+            )
+            .unwrap(),
         ];
         setup_fanout_sample(&dht, owner, src_fast, h_fast, Ok(fast_resp));
+        let mut fast_fanout_resp = empty_krpc_response(NodeId::new([0x21; 20]));
+        fast_fanout_resp.values = vec!["198.51.100.99:6881".parse().unwrap()];
+        dht.state
+            .lock()
+            .unwrap()
+            .get_peers_responses
+            .insert((owner, fast_fanout_node, h_fast), Ok(fast_fanout_resp));
 
         let h_unusable = InfoHashV1::new([0xA2; 20]).to_dht_hash();
         let src_unusable = v4_addr(11, 6881);
         let peer_fanout: SocketAddr = "198.51.100.9:6881".parse().unwrap();
         let fanout_node = v4_addr(20, 6881);
         let mut unusable_resp = empty_krpc_response(NodeId::new([11; 20]));
-        // 1 valid V4 + 2 non-dialable/disabled V6 -> must NOT suppress fan-out!
+        // 0 usable peers (only port-0 and disabled-family V6) -> triggers fan-out!
         unusable_resp.values = vec![
-            "198.51.100.4:6881".parse().unwrap(),
             "198.51.100.5:0".parse().unwrap(),
             "[2001:db8::1]:6881".parse().unwrap(),
         ];
@@ -4000,11 +4012,10 @@ mod tests {
         assert_eq!(report.metrics.get_peers_fanout_queries, 1);
         assert_eq!(report.metrics.get_peers_fanout_peers_found, 1);
         let calls = fetcher.state.lock().unwrap().calls.clone();
+        let (_, fast_peers) = calls.iter().find(|(h, _)| *h == h_fast).unwrap();
+        assert_eq!(fast_peers, &vec!["198.51.100.1:6881".parse().unwrap()]);
         let (_, unusable_peers) = calls.iter().find(|(h, _)| *h == h_unusable).unwrap();
-        assert_eq!(
-            unusable_peers,
-            &vec!["198.51.100.4:6881".parse().unwrap(), peer_fanout]
-        );
+        assert_eq!(unusable_peers, &vec![peer_fanout]);
     }
 
     fn insert_get_peers_values(
@@ -4056,8 +4067,7 @@ mod tests {
         setup_fanout_sample(&dht, owner, src_2, h_timeout_rec, Err(RpcError::Timeout));
 
         let h_aug = InfoHashV1::new([0xB3; 20]).to_dht_hash();
-        let mut aug_init = empty_krpc_response(NodeId::new([12; 20]));
-        aug_init.values = vec!["198.51.100.20:6881".parse().unwrap()];
+        let aug_init = empty_krpc_response(NodeId::new([12; 20]));
         setup_fanout_sample(&dht, owner, v4_addr(12, 6881), h_aug, Ok(aug_init));
 
         let (c_a, c_b, c_c) = (v4_addr(40, 6881), v4_addr(41, 6881), v4_addr(42, 6881));
@@ -4078,7 +4088,7 @@ mod tests {
             owner,
             c_b,
             h_aug,
-            [21, 22, 23, 24]
+            [20, 21, 22, 23, 24]
                 .into_iter()
                 .map(|o| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, o), 6881)))
                 .collect(),
