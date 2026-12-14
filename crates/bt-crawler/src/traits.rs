@@ -24,6 +24,11 @@ pub trait CrawlerDht: Send + Sync + 'static {
     /// Returns all active virtual node IDs managed by this DHT instance.
     fn vnodes(&self) -> Vec<VirtualNodeId>;
 
+    /// Returns warm-start seed addresses loaded from persisted DHT contacts.
+    fn initial_seed_nodes(&self) -> Vec<CanonicalAddr> {
+        Vec::new()
+    }
+
     /// Resolves configured bootstrap endpoints across enabled IP families.
     fn resolve_bootstrap(&self) -> impl Future<Output = Result<BootstrapOutcome, DhtError>> + Send;
 
@@ -99,6 +104,7 @@ pub struct LiveCrawlerDht {
     pub bootstrap_nodes: Vec<BootstrapNode>,
     /// Enabled IP address families.
     pub families: IpFamilies,
+    seed_nodes: Vec<CanonicalAddr>,
 }
 
 impl LiveCrawlerDht {
@@ -113,13 +119,25 @@ impl LiveCrawlerDht {
             service,
             bootstrap_nodes,
             families,
+            seed_nodes: Vec::new(),
         }
+    }
+
+    /// Attaches warm-start seed contacts to ping once on crawler startup.
+    #[must_use]
+    pub fn with_seed_nodes(mut self, seeds: Vec<CanonicalAddr>) -> Self {
+        self.seed_nodes = seeds;
+        self
     }
 }
 
 impl CrawlerDht for LiveCrawlerDht {
     fn vnodes(&self) -> Vec<VirtualNodeId> {
         self.service.vnodes().to_vec()
+    }
+
+    fn initial_seed_nodes(&self) -> Vec<CanonicalAddr> {
+        self.seed_nodes.clone()
     }
 
     async fn resolve_bootstrap(&self) -> Result<BootstrapOutcome, DhtError> {

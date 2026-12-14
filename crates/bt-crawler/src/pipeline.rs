@@ -396,6 +396,12 @@ where
             Arc::new(Semaphore::new(find_node_conc)),
             shutdown_rx.clone(),
         )),
+        tokio::spawn(persisted_seed_task(
+            ctx.clone(),
+            Arc::clone(&selector),
+            Arc::new(Semaphore::new(find_node_conc)),
+            shutdown_rx.clone(),
+        )),
         tokio::spawn(ping_maintenance_task(
             ctx.clone(),
             Arc::new(Semaphore::new(find_node_conc)),
@@ -812,6 +818,67 @@ where
         }
 
         if !sleep_or_shutdown(next_delay, &mut shutdown).await {
+            break;
+        }
+    }
+
+    drain_join_set_until(&mut join_set, ctx.drain_timeout).await
+}
+
+async fn persisted_seed_task<D, F, S, C>(
+    ctx: PipelineCtx<D, F, S, C>,
+    selector: Arc<VnodeSelector>,
+    sem: Arc<Semaphore>,
+    mut shutdown: watch::Receiver<bool>,
+) -> usize
+where
+    D: CrawlerDht,
+    F: CrawlerFetcher,
+    S: CrawlerStore,
+    C: Clock,
+{
+    let seeds = ctx.dht.initial_seed_nodes();
+    if seeds.is_empty() {
+        return 0;
+    }
+
+    let mut join_set = JoinSet::new();
+    let mut pinged = 0usize;
+    for addr in seeds {
+        if *shutdown.borrow() {
+            break;
+        }
+        reap_join_set(&mut join_set);
+
+        let Some(vnode) = selector.select_round_robin(addr.family()) else {
+            continue;
+        };
+        let Some(permit) = acquire_permit_or_shutdown(&sem, &mut shutdown).await else {
+            break;
+        };
+
+        pinged += 1;
+        let dht = Arc::clone(&ctx.dht);
+        join_set.spawn(async move {
+            let _permit = permit;
+            let _ = dht.query_ping_on(vnode, addr).await;
+        });
+    }
+
+    if pinged > 0 {
+        tracing::debug!(seeds = pinged, "dispatched persisted DHT seed pings");
+    }
+
+    while !join_set.is_empty() {
+        let mut shutdown_triggered = false;
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown) => {
+                shutdown_triggered = true;
+            }
+            _ = join_set.join_next() => {}
+        }
+        if shutdown_triggered {
             break;
         }
     }
@@ -1876,6 +1943,10 @@ mod tests {
         failures_by_id: Vec<(VirtualNodeId, NodeId)>,
         failures_by_addr: Vec<(VirtualNodeId, CanonicalAddr)>,
         ping_delay: Option<Duration>,
+        seed_nodes: Vec<CanonicalAddr>,
+        bootstrap_outcome: BootstrapOutcome,
+        ping_delays: HashMap<CanonicalAddr, Duration>,
+        ping_started_tx: HashMap<CanonicalAddr, tokio::sync::oneshot::Sender<()>>,
     }
 
     #[derive(Default)]
@@ -1896,8 +1967,13 @@ mod tests {
             self.state.lock().unwrap().vnodes.clone()
         }
 
+        fn initial_seed_nodes(&self) -> Vec<CanonicalAddr> {
+            self.state.lock().unwrap().seed_nodes.clone()
+        }
+
         fn resolve_bootstrap(&self) -> impl Future<Output = Result<BootstrapOutcome, DhtError>> {
-            std::future::ready(Ok(BootstrapOutcome::default()))
+            let outcome = self.state.lock().unwrap().bootstrap_outcome.clone();
+            std::future::ready(Ok(outcome))
         }
 
         async fn query_ping_on(
@@ -1905,15 +1981,20 @@ mod tests {
             vnode: VirtualNodeId,
             target: CanonicalAddr,
         ) -> Result<KrpcResponse, RpcError> {
-            let (resp, delay) = {
+            let (resp, delay, started_tx) = {
                 let mut g = self.state.lock().unwrap();
                 g.pings_called.push((vnode, target));
                 let r = g
                     .ping_responses
                     .remove(&(vnode, target))
                     .unwrap_or_else(|| Ok(empty_krpc_response(NodeId::new([1; 20]))));
-                (r, g.ping_delay)
+                let d = g.ping_delays.get(&target).copied().or(g.ping_delay);
+                let tx = g.ping_started_tx.remove(&target);
+                (r, d, tx)
             };
+            if let Some(tx) = started_tx {
+                let _ = tx.send(());
+            }
             if let Some(d) = delay {
                 tokio::time::sleep(d).await;
             }
@@ -3105,5 +3186,134 @@ mod tests {
         assert!(sg.flush_calls >= 1);
         assert!(sg.wal_checkpoint_calls >= 1);
         assert_eq!(sg.sync_calls, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persisted_seed_task_pings_once_round_robin_skips_disabled_and_never_starves_bootstrap()
+    {
+        let mut cfg = test_config();
+        cfg.crawler.find_node_concurrency = nz(1);
+
+        let v0 = v4_vnode(0);
+        let v1 = v4_vnode(1);
+        let disabled_v6 = v6_addr(1, 6881);
+        let seed_a = v4_addr(10, 6881);
+        let seed_b = v4_addr(11, 6881);
+        let seed_c = v4_addr(12, 6881);
+        let boot_node = v4_addr(99, 6881);
+
+        let (slow_seed_started_tx, slow_seed_started_rx) = tokio::sync::oneshot::channel();
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![v0, v1]));
+        {
+            let mut g = dht.state.lock().unwrap();
+            g.seed_nodes = vec![disabled_v6, seed_a, seed_b, seed_c];
+            g.bootstrap_outcome = BootstrapOutcome {
+                v4: vec![boot_node],
+                ..BootstrapOutcome::default()
+            };
+            // Slow first seed occupies persisted_seed_task's single permit for 5s;
+            // bootstrap_task has its own semaphore and must still ping boot_node immediately.
+            g.ping_delays.insert(seed_a, Duration::from_secs(5));
+            g.ping_started_tx.insert(seed_a, slow_seed_started_tx);
+        }
+
+        let (_ptx, prx) = mpsc::channel(8);
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            Arc::clone(&dht),
+            prx,
+            Arc::new(FakeCrawlerFetcher::default()),
+            Arc::new(FakeCrawlerStore::default()),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        // Wait until seed_a has acquired persisted_seed_task's permit and is sleeping, AND
+        // verify bootstrap_task still pinged boot_node on both vnodes without waiting 5s.
+        slow_seed_started_rx.await.unwrap();
+        pump_until(|| {
+            let g = dht.state.lock().unwrap();
+            g.pings_called.contains(&(v0, boot_node)) && g.pings_called.contains(&(v1, boot_node))
+        })
+        .await;
+        // seed_b must NOT have started yet because persisted_seed_task's concurrency=1 permit is held by seed_a.
+        assert!(
+            !dht.state
+                .lock()
+                .unwrap()
+                .pings_called
+                .iter()
+                .any(|&(_, a)| a == seed_b)
+        );
+
+        // Advance past seed_a's 5s delay so seed_b and seed_c complete.
+        tokio::time::advance(Duration::from_secs(6)).await;
+        pump_until(|| {
+            let g = dht.state.lock().unwrap();
+            g.pings_called.iter().any(|&(_, a)| a == seed_c)
+        })
+        .await;
+
+        // Advance past BOOTSTRAP_INTERVAL (10m) so bootstrap_task runs a second wave;
+        // persisted seeds must NOT be re-pinged.
+        tokio::time::advance(BOOTSTRAP_INTERVAL + Duration::from_secs(1)).await;
+        pump_until(|| handle.metrics().bootstrap_runs >= 2).await;
+
+        let _report = handle.shutdown().await;
+
+        let pings = dht.state.lock().unwrap().pings_called.clone();
+        // Disabled IPv6 family was skipped without acquiring a permit or calling ping.
+        assert!(!pings.iter().any(|&(_, a)| a == disabled_v6));
+        // Persisted IPv4 seeds were pinged exactly once each, round-robin across v0 and v1.
+        let seed_pings: Vec<(VirtualNodeId, CanonicalAddr)> = pings
+            .iter()
+            .copied()
+            .filter(|&(_, a)| a == seed_a || a == seed_b || a == seed_c)
+            .collect();
+        assert_eq!(seed_pings, vec![(v0, seed_a), (v1, seed_b), (v0, seed_c)]);
+        // Bootstrap node was pinged at least twice per vnode across the two waves.
+        assert!(
+            pings
+                .iter()
+                .filter(|&&(vn, a)| vn == v0 && a == boot_node)
+                .count()
+                >= 2
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persisted_seed_task_drains_cleanly_with_bounded_shutdown_on_stalled_seeds() {
+        let mut cfg = test_config();
+        cfg.crawler.find_node_concurrency = nz(1);
+
+        let v0 = v4_vnode(0);
+        let seed_stall = v4_addr(10, 6881);
+        let seed_queued = v4_addr(11, 6881);
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![v0]));
+        {
+            let mut g = dht.state.lock().unwrap();
+            g.seed_nodes = vec![seed_stall, seed_queued];
+            g.ping_delays.insert(seed_stall, Duration::from_secs(600));
+            g.ping_started_tx.insert(seed_stall, started_tx);
+        }
+
+        let (_ptx, prx) = mpsc::channel(8);
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            Arc::clone(&dht),
+            prx,
+            Arc::new(FakeCrawlerFetcher::default()),
+            Arc::new(FakeCrawlerStore::default()),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        started_rx.await.unwrap();
+        let report = handle.shutdown().await;
+        assert!(report.aborted_tasks >= 1);
     }
 }

@@ -1,20 +1,24 @@
 //! CLI command dispatch, read/live API service adapters, signal handling, and daemon lifecycle.
 
+use std::future::Future;
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bt_config::{
-    ApiConfigResolved, DEFAULT_MAX_CONCURRENT_SEARCHES, DEFAULT_SCAN_CHUNK_SIZE, LoadOutcome,
-    ResolvedConfig, StorageConfigResolved,
+    ApiConfigResolved, DEFAULT_MAX_CONCURRENT_SEARCHES, DEFAULT_SCAN_CHUNK_SIZE, DhtConfigResolved,
+    LoadOutcome, NodePersistenceConfig, ResolvedConfig, StorageConfigResolved,
 };
 use bt_crawler::{
     Crawler, CrawlerMetrics, CrawlerShutdownReport, LiveCrawlerDht, LiveCrawlerFetcher,
     LiveCrawlerStore, SystemClock,
 };
-use bt_dht::{DhtMetrics, DhtService};
+use bt_dht::{
+    CanonicalAddr, DhtMetrics, DhtService, LoadedNodesOutcome, load_persisted_nodes,
+    save_persisted_nodes,
+};
 use bt_metainfo::{LiveMetadataFetcher, MetainfoMetrics};
 use bt_search::{
     LinearScanEngine, LiveStatsLookup, NoStatsLookup, ParsedQuery, SearchEngine, SearchRequest,
@@ -533,10 +537,49 @@ async fn run_serve(cfg: ResolvedConfig, search_only: bool) -> Result<(), AppErro
     run_serve_daemon(cfg, bound_listeners, signals).await
 }
 
+const DHT_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn drive_shutdown_signal<F, Fut>(mut signals: ShutdownSignal, run: F) -> Result<(), AppError>
+where
+    F: FnOnce(tokio::sync::oneshot::Receiver<&'static str>) -> Fut,
+    Fut: Future<Output = Result<(), AppError>>,
+{
+    let (sig_tx, sig_rx) = tokio::sync::oneshot::channel();
+    let sig_task = tokio::spawn(async move {
+        let sig = signals.wait_next().await;
+        let _ = sig_tx.send(sig);
+        loop {
+            let sig = signals.wait_next().await;
+            tracing::warn!(
+                signal = sig,
+                "received shutdown signal during drain; letting bounded durability drain finish"
+            );
+        }
+    });
+    let res = run(sig_rx).await;
+    sig_task.abort();
+    res
+}
+
 async fn run_serve_search_only(
     cfg: ResolvedConfig,
     bound: BoundApiListeners,
-    mut signals: ShutdownSignal,
+    signals: ShutdownSignal,
+) -> Result<(), AppError> {
+    drive_shutdown_signal(signals, |sig_rx| {
+        run_serve_search_only_with_shutdown(
+            cfg,
+            bound,
+            async move { sig_rx.await.unwrap_or("SIGINT") },
+        )
+    })
+    .await
+}
+
+async fn run_serve_search_only_with_shutdown<F: Future<Output = &'static str>>(
+    cfg: ResolvedConfig,
+    bound: BoundApiListeners,
+    shutdown_signal: F,
 ) -> Result<(), AppError> {
     let ApiConfigResolved::Enabled {
         scan_chunk_size,
@@ -578,19 +621,171 @@ async fn run_serve_search_only(
     let api_handle = ApiServer::serve(bound, state, shutdown_tx);
     tracing::info!("btindexer serve (--search-only) ready");
 
-    let sig = signals.wait_next().await;
+    let sig = shutdown_signal.await;
     tracing::info!(signal = sig, "shutdown signal received; draining HTTP API");
 
-    let second_sig_task = spawn_second_signal_logger(signals);
     api_handle.shutdown().await;
-    second_sig_task.abort();
     Ok(())
+}
+
+async fn load_persisted_dht_seeds(dht_cfg: &DhtConfigResolved) -> Vec<CanonicalAddr> {
+    let NodePersistenceConfig::Enabled {
+        path,
+        max_nodes_per_family,
+    } = &dht_cfg.node_persistence
+    else {
+        return Vec::new();
+    };
+
+    let path_owned = path.clone();
+    let families = dht_cfg.ip_families;
+    let cap = *max_nodes_per_family;
+    match tokio::task::spawn_blocking(move || load_persisted_nodes(&path_owned, &families, cap))
+        .await
+    {
+        Ok(Ok(outcome @ LoadedNodesOutcome::Loaded { .. })) => {
+            if let LoadedNodesOutcome::Loaded {
+                ref v4,
+                ref v6,
+                saved_at_unix,
+                discarded_unroutable_or_filtered,
+            } = outcome
+            {
+                tracing::info!(
+                    path = %path.display(),
+                    loaded_v4 = v4.len(),
+                    loaded_v6 = v6.len(),
+                    saved_at_unix,
+                    discarded_unroutable_or_filtered,
+                    "loaded persisted DHT routing contacts for warm-start seeding"
+                );
+            }
+            outcome.into_interleaved_seeds()
+        }
+        Ok(Ok(LoadedNodesOutcome::Missing)) => {
+            tracing::debug!(
+                path = %path.display(),
+                "no persisted DHT nodes file found; starting cold"
+            );
+            Vec::new()
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to load persisted DHT nodes; continuing cold start"
+            );
+            Vec::new()
+        }
+        Err(join_err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %join_err,
+                "persisted DHT nodes load task failed; continuing cold start"
+            );
+            Vec::new()
+        }
+    }
+}
+
+async fn persist_dht_nodes_on_shutdown(dht: &DhtService, dht_cfg: &DhtConfigResolved) {
+    let NodePersistenceConfig::Enabled {
+        path,
+        max_nodes_per_family,
+    } = &dht_cfg.node_persistence
+    else {
+        return;
+    };
+
+    let Ok(snapshot) = tokio::time::timeout(
+        DHT_SNAPSHOT_TIMEOUT,
+        dht.snapshot_routing_nodes(*max_nodes_per_family, current_unix_secs()),
+    )
+    .await
+    else {
+        tracing::warn!(
+            path = %path.display(),
+            timeout_secs = DHT_SNAPSHOT_TIMEOUT.as_secs(),
+            "timed out snapshotting DHT routing tables on shutdown; skipping persistence"
+        );
+        return;
+    };
+
+    let path_owned = path.clone();
+    match tokio::task::spawn_blocking(move || save_persisted_nodes(&path_owned, &snapshot)).await {
+        Ok(Ok(report)) => {
+            tracing::info!(
+                path = %path.display(),
+                written = report.written,
+                skipped_empty = report.skipped_empty,
+                "persisted DHT routing contacts on shutdown"
+            );
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to persist DHT routing contacts on shutdown"
+            );
+        }
+        Err(join_err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %join_err,
+                "DHT node persistence save task failed on shutdown"
+            );
+        }
+    }
 }
 
 async fn run_serve_daemon(
     cfg: ResolvedConfig,
     bound_listeners: Option<BoundApiListeners>,
-    mut signals: ShutdownSignal,
+    signals: ShutdownSignal,
+) -> Result<(), AppError> {
+    drive_shutdown_signal(signals, |sig_rx| {
+        run_serve_daemon_with_shutdown(cfg, bound_listeners, async move {
+            sig_rx.await.unwrap_or("SIGINT")
+        })
+    })
+    .await
+}
+
+fn start_daemon_api(
+    bound_listeners: Option<BoundApiListeners>,
+    daemon_search: Option<Arc<LinearScanEngine<SqliteSourceFactory, LiveStatsLookup>>>,
+    store: &Arc<TorrentStore>,
+    dht_metrics: Arc<DhtMetrics>,
+    metainfo_metrics: Arc<MetainfoMetrics>,
+    crawler_metrics: Arc<CrawlerMetrics>,
+) -> Option<ApiServerHandle> {
+    let (Some(bound), Some(search)) = (bound_listeners, daemon_search) else {
+        return None;
+    };
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let state = ApiState {
+        search,
+        lookup: Arc::new(LiveLookupService {
+            store: Arc::clone(store),
+        }),
+        stats: Arc::new(LiveStatsService {
+            store: Arc::clone(store),
+            dht_metrics,
+            metainfo_metrics,
+            crawler_metrics,
+        }),
+        health: Arc::new(LiveHealthService {
+            store: Arc::clone(store),
+        }),
+        shutdown_rx,
+    };
+    Some(ApiServer::serve(bound, state, shutdown_tx))
+}
+
+async fn run_serve_daemon_with_shutdown<F: Future<Output = &'static str>>(
+    cfg: ResolvedConfig,
+    bound_listeners: Option<BoundApiListeners>,
+    shutdown_signal: F,
 ) -> Result<(), AppError> {
     let storage_cfg = cfg.storage.clone();
     let (store, open_report) =
@@ -624,6 +819,9 @@ async fn run_serve_daemon(
         _ => None,
     };
 
+    // Load persisted DHT contacts (fail-open) BEFORE binding DhtService.
+    let initial_seeds = load_persisted_dht_seeds(&cfg.dht).await;
+
     let (dht, passive_rx) = DhtService::bind(&cfg.dht, cfg.crawler.channel_capacity)?;
     let dht = Arc::new(dht);
     let dht_metrics = dht.metrics_handle();
@@ -637,11 +835,14 @@ async fn run_serve_daemon(
     };
     let metainfo_metrics = fetcher.metrics_handle();
 
-    let crawler_dht = Arc::new(LiveCrawlerDht::new(
-        Arc::clone(&dht),
-        cfg.dht.bootstrap_nodes.clone(),
-        cfg.dht.ip_families,
-    ));
+    let crawler_dht = Arc::new(
+        LiveCrawlerDht::new(
+            Arc::clone(&dht),
+            cfg.dht.bootstrap_nodes.clone(),
+            cfg.dht.ip_families,
+        )
+        .with_seed_nodes(initial_seeds),
+    );
     let crawler = match Crawler::start(
         &cfg,
         crawler_dht,
@@ -658,38 +859,21 @@ async fn run_serve_daemon(
     };
     let crawler_metrics = crawler.metrics_handle();
 
-    let api_handle: Option<ApiServerHandle> = match (bound_listeners, daemon_search) {
-        (Some(bound), Some(search)) => {
-            let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            let state = ApiState {
-                search,
-                lookup: Arc::new(LiveLookupService {
-                    store: Arc::clone(&store),
-                }),
-                stats: Arc::new(LiveStatsService {
-                    store: Arc::clone(&store),
-                    dht_metrics,
-                    metainfo_metrics,
-                    crawler_metrics,
-                }),
-                health: Arc::new(LiveHealthService {
-                    store: Arc::clone(&store),
-                }),
-                shutdown_rx,
-            };
-            Some(ApiServer::serve(bound, state, shutdown_tx))
-        }
-        _ => None,
-    };
+    let api_handle = start_daemon_api(
+        bound_listeners,
+        daemon_search,
+        &store,
+        dht_metrics,
+        metainfo_metrics,
+        crawler_metrics,
+    );
 
     tracing::info!("btindexer daemon ready");
-    let sig = signals.wait_next().await;
+    let sig = shutdown_signal.await;
     tracing::info!(
         signal = sig,
         "shutdown signal received; starting ordered graceful shutdown"
     );
-
-    let second_sig_task = spawn_second_signal_logger(signals);
 
     // 1. Stop HTTP API & cancel in-progress /v1/search streams first (releases SQLite WAL readers).
     if let Some(handle) = api_handle {
@@ -699,23 +883,13 @@ async fn run_serve_daemon(
     // 2. Bounded 4-phase crawler shutdown + final durability flush/checkpoint/sync.
     let report = crawler.shutdown().await;
 
-    // 3. Idempotent DHT shutdown.
+    // 3. Snapshot live DHT routing tables and persist atomically before stopping DHT actors.
+    persist_dht_nodes_on_shutdown(&dht, &cfg.dht).await;
+
+    // 4. Idempotent DHT shutdown (always runs unconditionally).
     dht.shutdown().await;
 
-    second_sig_task.abort();
     evaluate_shutdown_report(&report)
-}
-
-fn spawn_second_signal_logger(mut signals: ShutdownSignal) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            let sig = signals.wait_next().await;
-            tracing::warn!(
-                signal = sig,
-                "received shutdown signal during drain; letting bounded durability drain finish"
-            );
-        }
-    })
 }
 
 #[cfg(test)]
@@ -976,5 +1150,307 @@ mod tests {
             reparsed.config.to_textproto().expect("re-serialize"),
             dumped.trim_end_matches('\n')
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct LogCaptureWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for LogCaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCaptureWriter {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn alloc_free_v4_port() -> u16 {
+        std::net::UdpSocket::bind("127.0.0.1:0")
+            .expect("bind ephemeral")
+            .local_addr()
+            .expect("local addr")
+            .port()
+    }
+
+    fn daemon_cfg_text(
+        data_dir: &Path,
+        dht_port: u16,
+        bootstrap_addr: std::net::SocketAddr,
+        disable_persistence: bool,
+    ) -> String {
+        format!(
+            "storage {{\n  data_dir: \"{}\"\n}}\ndht {{\n  disable_ipv6: true\n  listen_ipv4: \"127.0.0.1:{}\"\n  disable_default_bootstrap_nodes: true\n  bootstrap_nodes: [\"{}\"]\n  disable_node_persistence: {}\n}}\napi {{\n  disable_api: true\n}}\n",
+            data_dir.display(),
+            dht_port,
+            bootstrap_addr,
+            disable_persistence
+        )
+    }
+
+    #[tokio::test]
+    async fn daemon_warm_start_seeds_from_persisted_nodes_and_saves_on_shutdown() {
+        use bt_protocol::dht_nodes_proto::{
+            PersistedBep51Support, PersistedNodeEntry, PersistedNodeSnapshot,
+            decode_persisted_nodes,
+        };
+        use bt_protocol::id::NodeId;
+        use bt_protocol::krpc::{
+            KrpcBodyIn, KrpcBodyOut, KrpcMessageOut, KrpcQueryIn, KrpcQueryOut, KrpcResponse,
+            decode_krpc, encode_krpc,
+        };
+
+        let dir = TempDir::new().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let persisted_path = data_dir.join("dht_nodes.pb");
+
+        // Keep silent bootstrap socket bound so bootstrap_nodes never replies.
+        let silent_boot = std::net::UdpSocket::bind("127.0.0.1:0").expect("silent boot");
+        let boot_addr = silent_boot.local_addr().expect("boot addr");
+
+        // Fake loopback DHT peer that replies to ping and signals once queried from RoutingTable.
+        let fake_peer = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("fake peer");
+        let fake_peer_addr = fake_peer.local_addr().expect("peer addr");
+        let peer_id = NodeId::new([0x42; 20]);
+
+        save_persisted_nodes(
+            &persisted_path,
+            &PersistedNodeSnapshot {
+                saved_at_unix: 1_700_000_000,
+                nodes: vec![PersistedNodeEntry {
+                    id: None,
+                    addr: fake_peer_addr,
+                    bep42_verified: false,
+                    bep51_support: PersistedBep51Support::Unknown,
+                    last_responded_unix: 1_700_000_000,
+                }],
+            },
+        )
+        .expect("seed initial dht_nodes.pb");
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let peer_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let mut entered_tx = Some(entered_tx);
+            while let Ok((len, from)) = fake_peer.recv_from(&mut buf).await {
+                let Ok(msg) = decode_krpc(&buf[..len]) else {
+                    continue;
+                };
+                if let KrpcBodyIn::Query(q) = msg.body {
+                    let is_followup = matches!(
+                        q,
+                        KrpcQueryIn::Known(
+                            KrpcQueryOut::FindNode { .. } | KrpcQueryOut::SampleInfohashes { .. }
+                        )
+                    );
+                    let reply = KrpcMessageOut {
+                        tx_id: msg.tx_id,
+                        external_ip: None,
+                        body: KrpcBodyOut::Response(KrpcResponse {
+                            id: peer_id,
+                            token: None,
+                            nodes: Vec::new(),
+                            nodes6: Vec::new(),
+                            values: Vec::new(),
+                            samples: None,
+                            interval: None,
+                            num: None,
+                        }),
+                    };
+                    let _ = fake_peer.send_to(&encode_krpc(&reply), from).await;
+                    if is_followup && let Some(tx) = entered_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+        });
+
+        let dht_port = alloc_free_v4_port();
+        let cfg = load_from_str(&daemon_cfg_text(&data_dir, dht_port, boot_addr, false))
+            .expect("config")
+            .config;
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let daemon = tokio::spawn(run_serve_daemon_with_shutdown(cfg, None, async move {
+            let _ = shutdown_rx.await;
+            "SIGTERM"
+        }));
+
+        // Deterministic proof: fake_peer responded to persisted-seed ping, entered RoutingTable,
+        // and was subsequently queried by find_node_task / sample_infohashes_task.
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("peer should enter routing table from persisted seed ping")
+            .expect("entered_tx");
+
+        let _ = shutdown_tx.send(());
+        daemon.await.expect("join").expect("clean shutdown");
+        peer_task.abort();
+        drop(silent_boot);
+
+        // Graceful shutdown persisted the live RoutingTable contact (with verified NodeId) to disk.
+        let saved_bytes = std::fs::read(&persisted_path).expect("read saved dht_nodes.pb");
+        let saved = decode_persisted_nodes(&saved_bytes).expect("decode saved dht_nodes.pb");
+        assert_eq!(saved.nodes.len(), 1);
+        assert_eq!(saved.nodes[0].addr, fake_peer_addr);
+        assert_eq!(saved.nodes[0].id, Some(peer_id));
+    }
+
+    #[tokio::test]
+    async fn daemon_corrupt_persisted_nodes_fails_open_with_warn_and_shuts_down_cleanly() {
+        let dir = TempDir::new().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).expect("mkdir");
+        let persisted_path = data_dir.join("dht_nodes.pb");
+        std::fs::write(&persisted_path, b"\x08\x80").expect("write corrupt pb");
+
+        let silent_boot = std::net::UdpSocket::bind("127.0.0.1:0").expect("silent boot");
+        let boot_addr = silent_boot.local_addr().expect("boot addr");
+        let cfg = load_from_str(&daemon_cfg_text(
+            &data_dir,
+            alloc_free_v4_port(),
+            boot_addr,
+            false,
+        ))
+        .expect("config")
+        .config;
+
+        let capture = LogCaptureWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        run_serve_daemon_with_shutdown(cfg, None, async { "SIGTERM" })
+            .await
+            .expect("corrupt dht_nodes.pb must fail open");
+        drop(silent_boot);
+
+        let logs = String::from_utf8_lossy(&capture.0.lock().unwrap()).into_owned();
+        assert!(logs.contains("WARN"), "expected WARN log, got:\n{logs}");
+        assert!(
+            logs.contains("failed to load persisted DHT nodes"),
+            "expected load warning in logs, got:\n{logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_empty_shutdown_preserves_existing_non_empty_persisted_nodes() {
+        use bt_protocol::dht_nodes_proto::{
+            PersistedBep51Support, PersistedNodeEntry, PersistedNodeSnapshot,
+        };
+
+        let dir = TempDir::new().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let persisted_path = data_dir.join("dht_nodes.pb");
+
+        save_persisted_nodes(
+            &persisted_path,
+            &PersistedNodeSnapshot {
+                saved_at_unix: 1_700_000_000,
+                nodes: vec![PersistedNodeEntry {
+                    id: None,
+                    addr: "198.51.100.42:6881".parse().unwrap(),
+                    bep42_verified: false,
+                    bep51_support: PersistedBep51Support::Unknown,
+                    last_responded_unix: 1_700_000_000,
+                }],
+            },
+        )
+        .expect("write existing cache");
+        let before = std::fs::read(&persisted_path).expect("read before");
+
+        let silent_boot = std::net::UdpSocket::bind("127.0.0.1:0").expect("silent boot");
+        let boot_addr = silent_boot.local_addr().expect("boot addr");
+        let cfg = load_from_str(&daemon_cfg_text(
+            &data_dir,
+            alloc_free_v4_port(),
+            boot_addr,
+            false,
+        ))
+        .expect("config")
+        .config;
+
+        run_serve_daemon_with_shutdown(cfg, None, async { "SIGTERM" })
+            .await
+            .expect("clean shutdown");
+        drop(silent_boot);
+
+        assert_eq!(std::fs::read(&persisted_path).expect("read after"), before);
+    }
+
+    #[tokio::test]
+    async fn daemon_disable_node_persistence_neither_reads_nor_writes() {
+        let dir = TempDir::new().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let persisted_path = data_dir.join("dht_nodes.pb");
+        let silent_boot = std::net::UdpSocket::bind("127.0.0.1:0").expect("silent boot");
+        let boot_addr = silent_boot.local_addr().expect("boot addr");
+
+        // 1. No file exists before -> not created on shutdown
+        let cfg = load_from_str(&daemon_cfg_text(
+            &data_dir,
+            alloc_free_v4_port(),
+            boot_addr,
+            true,
+        ))
+        .expect("config")
+        .config;
+        run_serve_daemon_with_shutdown(cfg.clone(), None, async { "SIGTERM" })
+            .await
+            .expect("clean shutdown");
+        assert!(!persisted_path.exists());
+
+        // 2. Existing sentinel file is neither loaded nor overwritten
+        let sentinel = b"disabled-persistence-sentinel";
+        std::fs::write(&persisted_path, sentinel).expect("write sentinel");
+        run_serve_daemon_with_shutdown(cfg, None, async { "SIGTERM" })
+            .await
+            .expect("clean shutdown");
+        assert_eq!(std::fs::read(&persisted_path).expect("read"), sentinel);
+        drop(silent_boot);
+    }
+
+    #[tokio::test]
+    async fn serve_search_only_leaves_persisted_nodes_untouched() {
+        let dir = TempDir::new().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let cfg_path = dir.path().join("btindexer.textproto");
+        let content = format!(
+            "storage {{\n  data_dir: \"{}\"\n}}\napi {{\n  listen_addr: \"127.0.0.1:0\"\n}}\n",
+            data_dir.display(),
+        );
+        std::fs::write(&cfg_path, content).expect("write config");
+        let _ = populate_single_torrent(&cfg_path);
+
+        let persisted_path = data_dir.join("dht_nodes.pb");
+        let sentinel = b"search-only-untouched-sentinel";
+        std::fs::write(&persisted_path, sentinel).expect("write sentinel");
+
+        let cfg = bt_config::load_from_file(&cfg_path)
+            .expect("load config")
+            .config;
+        let ApiConfigResolved::Enabled { listeners, .. } = &cfg.api else {
+            panic!("expected enabled API");
+        };
+        let bound = ApiServer::bind(listeners).await.expect("bind API");
+
+        run_serve_search_only_with_shutdown(cfg, bound, async { "SIGTERM" })
+            .await
+            .expect("clean search-only shutdown");
+        assert_eq!(std::fs::read(&persisted_path).expect("read"), sentinel);
     }
 }
