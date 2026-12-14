@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bt_config::{
     ApiConfigResolved, DEFAULT_MAX_CONCURRENT_SEARCHES, DEFAULT_SCAN_CHUNK_SIZE, DhtConfigResolved,
-    LoadOutcome, NodePersistenceConfig, ResolvedConfig, StorageConfigResolved,
+    HostResources, LoadOutcome, NodePersistenceConfig, ResolvedConfig, StorageConfigResolved,
 };
 use bt_crawler::{
     Crawler, CrawlerMetrics, CrawlerShutdownReport, LiveCrawlerDht, LiveCrawlerFetcher,
@@ -309,6 +309,7 @@ pub async fn run_cli<W: Write>(cli: Cli, out: &mut W) -> Result<(), AppError> {
     }
 
     let cfg = outcome.config;
+    let host = outcome.host;
     match cli.command {
         Command::Config {
             command: ConfigCommand::Dump,
@@ -322,7 +323,7 @@ pub async fn run_cli<W: Write>(cli: Cli, out: &mut W) -> Result<(), AppError> {
         Command::Lookup { hash, format } => run_lookup(&cfg, &hash, format, out).await,
         Command::Stats { format } => run_stats(&cfg, format, out).await,
         Command::RebuildDerived => run_rebuild_derived(&cfg, out).await,
-        Command::Serve { search_only } => run_serve(cfg, search_only).await,
+        Command::Serve { search_only } => run_serve(cfg, &host, search_only).await,
     }
 }
 
@@ -511,7 +512,11 @@ async fn run_rebuild_derived<W: Write>(cfg: &ResolvedConfig, out: &mut W) -> Res
     write_and_flush(out, summary.as_bytes())
 }
 
-async fn run_serve(cfg: ResolvedConfig, search_only: bool) -> Result<(), AppError> {
+async fn run_serve(
+    cfg: ResolvedConfig,
+    host: &HostResources,
+    search_only: bool,
+) -> Result<(), AppError> {
     if search_only && matches!(cfg.api, ApiConfigResolved::Disabled) {
         return Err(AppError::Usage(
             "--search-only requires HTTP API to be enabled (api.disable_api is true)".to_owned(),
@@ -526,6 +531,14 @@ async fn run_serve(cfg: ResolvedConfig, search_only: bool) -> Result<(), AppErro
         ApiConfigResolved::Enabled { listeners, .. } => Some(ApiServer::bind(listeners).await?),
         ApiConfigResolved::Disabled => None,
     };
+
+    tracing::info!(
+        effective_ram_mb = host.total_ram_bytes / (1024 * 1024),
+        effective_cpus = host.cpu_count.get(),
+        metadata_storage = ?host.metadata_storage,
+        derived_storage = ?host.derived_storage,
+        "resolved effective host hardware resources"
+    );
 
     if search_only {
         let bound = bound_listeners.ok_or_else(|| {
@@ -1452,5 +1465,77 @@ mod tests {
             .await
             .expect("clean search-only shutdown");
         assert_eq!(std::fs::read(&persisted_path).expect("read"), sentinel);
+    }
+
+    #[tokio::test]
+    async fn serve_logs_effective_host_resources_while_config_dump_stays_silent_on_info() {
+        let dir = TempDir::new().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let cfg_path = dir.path().join("btindexer.textproto");
+        let content = format!(
+            "storage {{\n  data_dir: \"{}\"\n}}\napi {{\n  listen_addr: \"127.0.0.1:0\"\n}}\n",
+            data_dir.display(),
+        );
+        std::fs::write(&cfg_path, content).expect("write config");
+
+        let capture = LogCaptureWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        // 1. config dump must not emit INFO resource logs
+        let mut out = Vec::new();
+        run_cli(
+            Cli {
+                config: Some(cfg_path.clone()),
+                command: Command::Config {
+                    command: ConfigCommand::Dump,
+                },
+            },
+            &mut out,
+        )
+        .await
+        .expect("config dump");
+        let dump_logs = {
+            let mut buf = capture.0.lock().unwrap();
+            let s = String::from_utf8_lossy(&buf).into_owned();
+            buf.clear();
+            s
+        };
+        assert!(
+            !dump_logs.contains("INFO"),
+            "config dump must stay silent on INFO, got:\n{dump_logs}"
+        );
+        assert!(
+            !dump_logs.contains("effective_ram_mb"),
+            "config dump must not log resource summary, got:\n{dump_logs}"
+        );
+
+        // 2. run_serve logs effective_ram_mb, effective_cpus, metadata_storage, derived_storage
+        let outcome = bt_config::load_from_file(&cfg_path).expect("load config");
+        let err = run_serve(outcome.config, &outcome.host, true)
+            .await
+            .expect_err("missing metadata.db should fail fast after logging resources");
+        assert_eq!(err.exit_code_u8(), 1);
+
+        let serve_logs = String::from_utf8_lossy(&capture.0.lock().unwrap()).into_owned();
+        assert!(
+            serve_logs.contains("INFO"),
+            "expected INFO log from run_serve, got:\n{serve_logs}"
+        );
+        for field in [
+            "effective_ram_mb=",
+            "effective_cpus=",
+            "metadata_storage=",
+            "derived_storage=",
+        ] {
+            assert!(
+                serve_logs.contains(field),
+                "expected {field} in serve logs, got:\n{serve_logs}"
+            );
+        }
     }
 }

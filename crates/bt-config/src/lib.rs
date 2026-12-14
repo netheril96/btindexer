@@ -12,8 +12,9 @@ pub mod resolved;
 pub use error::ConfigError;
 pub use hardware::{
     AutoDefaults, DEFAULT_CPU_COUNT, DEFAULT_RAM_BYTES, HostProbe, HostResources, ProbeWarning,
-    StorageKind, StorageRole, SysHostProbe, linux_dev_major_minor, parse_proc_meminfo,
-    parse_rotational,
+    StorageKind, StorageRole, SysHostProbe, linux_dev_major_minor, parse_cgroup_v1_cpu_quota,
+    parse_cgroup_v1_memory_limit, parse_cgroup_v2_cpu_max, parse_cgroup_v2_memory_limit,
+    parse_proc_meminfo, parse_rotational,
 };
 pub use loader::{
     LoadOutcome, MAX_CONFIG_BYTES, load_from_file, load_from_file_with_probe, load_from_str,
