@@ -24,6 +24,8 @@ futures-util = "0.3"
 http = "1"
 http-body-util = "0.1"
 httparse = "1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 librqbit-dualstack-sockets = "0.7"
 librqbit-utp = "0.7"
 prost = "0.14"

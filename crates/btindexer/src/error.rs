@@ -89,6 +89,10 @@ pub enum AppError {
     #[error(transparent)]
     Api(#[from] ApiError),
 
+    /// Unix domain socket HTTP client error (maps to exit `1`).
+    #[error("{0}")]
+    UdsClient(String),
+
     /// One or more durability operations failed during graceful daemon shutdown (maps to exit `1`).
     #[error("shutdown durability failed: {0}")]
     ShutdownDurability(String),
@@ -114,6 +118,7 @@ impl AppError {
             | Self::Transport(_)
             | Self::Crawler(_)
             | Self::Api(_)
+            | Self::UdsClient(_)
             | Self::ShutdownDurability(_) => 1,
         }
     }
@@ -265,6 +270,9 @@ mod tests {
             format!("{:?}", io_err.exit_code()),
             format!("{:?}", ExitCode::FAILURE)
         );
+
+        let uds_err = AppError::UdsClient("connection refused".to_owned());
+        assert_eq!(uds_err.exit_code_u8(), 1);
 
         assert!(matches!(
             LookupError::from(StoreError::Cancelled),

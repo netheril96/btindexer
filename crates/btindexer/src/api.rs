@@ -1,5 +1,6 @@
 //! Streaming `axum` 0.8 HTTP API router, extractors, security headers, and service traits.
 
+use std::borrow::Cow;
 use std::convert::Infallible;
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -116,7 +117,7 @@ fn api_error_response(
         status,
         Json(ApiErrorDto {
             error: error.into(),
-            code,
+            code: Cow::Borrowed(code),
         }),
     )
         .into_response()

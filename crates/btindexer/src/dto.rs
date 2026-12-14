@@ -1,5 +1,6 @@
 //! Self-contained JSON-serializable DTOs and pure human-readable text formatters.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use bt_crawler::CrawlerMetricsSnapshot;
@@ -9,10 +10,10 @@ use bt_protocol::infohash::InfoHash;
 use bt_protocol::metainfo::TorrentFile;
 use bt_search::SearchHit;
 use bt_store::{StoreStats, SwarmStats, TorrentFlags, TorrentId, TorrentWithStats};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Individual file entry inside a torrent payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileDto {
     /// Relative path inside the torrent (components joined by `/`).
     pub path: String,
@@ -21,7 +22,7 @@ pub struct FileDto {
 }
 
 /// Swarm discovery and passive DHT activity metrics for a torrent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwarmStatsDto {
     /// Unix timestamp (seconds) of the most recent observation.
     pub last_seen_at: u64,
@@ -34,7 +35,7 @@ pub struct SwarmStatsDto {
 }
 
 /// JSON/NDJSON representation of an indexed torrent record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TorrentDto {
     /// Permanent SQLite row identifier.
     pub id: u64,
@@ -69,16 +70,16 @@ pub struct TorrentDto {
 }
 
 /// Structured JSON error payload returned by all HTTP error handlers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiErrorDto {
     /// Sanitized human-readable error message.
     pub error: String,
     /// Stable machine-readable error code.
-    pub code: &'static str,
+    pub code: Cow<'static, str>,
 }
 
 /// Operating mode of the `btindexer` HTTP server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServerMode {
     /// Full crawler + storage + HTTP API daemon.
@@ -88,7 +89,7 @@ pub enum ServerMode {
 }
 
 /// Permanent SQLite and derived Fjall storage metrics.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreStatsDto {
     /// Highest persisted torrent ID (`0` when empty).
     pub max_id: u64,
@@ -111,7 +112,7 @@ pub struct StoreStatsDto {
 }
 
 /// Point-in-time snapshot of DHT transport and KRPC metrics (mirrors `bt_dht::DhtMetricsSnapshot`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DhtStatsDto {
     /// Total UDP packets successfully transmitted.
     pub packets_sent: u64,
@@ -136,7 +137,7 @@ pub struct DhtStatsDto {
 }
 
 /// Point-in-time snapshot of metadata fetcher metrics (mirrors `bt_metainfo::MetainfoMetricsSnapshot`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MetainfoStatsDto {
     /// Total TCP dial attempts initiated.
     pub tcp_attempts: u64,
@@ -175,7 +176,7 @@ pub struct MetainfoStatsDto {
 }
 
 /// Point-in-time snapshot of crawler pipeline metrics (mirrors `bt_crawler::CrawlerMetricsSnapshot`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CrawlerStatsDto {
     /// Total bootstrap resolution runs initiated.
     pub bootstrap_runs: u64,
@@ -234,7 +235,7 @@ pub struct CrawlerStatsDto {
 }
 
 /// Combined store, DHT, metainfo, and crawler statistics response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatsDto {
     /// Active server or inspection mode.
     pub mode: ServerMode,
@@ -818,7 +819,7 @@ mod tests {
     fn api_error_and_health_dtos_serialize_expected_fields() {
         let err = ApiErrorDto {
             error: "invalid hash".to_owned(),
-            code: "invalid_infohash",
+            code: Cow::Borrowed("invalid_infohash"),
         };
         let err_val = serde_json::to_value(&err).expect("serialize error");
         assert_eq!(
@@ -832,6 +833,80 @@ mod tests {
         let health = HealthDto { status: "ok" };
         let health_val = serde_json::to_value(&health).expect("serialize health");
         assert_eq!(health_val, serde_json::json!({ "status": "ok" }));
+    }
+
+    #[test]
+    fn dto_serde_round_trips_preserve_optional_and_populated_fields() {
+        for (include_files, include_stats) in [(false, false), (true, true)] {
+            let dto = sample_hybrid_torrent(include_files, include_stats);
+            let json = serde_json::to_string(&dto).expect("serialize torrent");
+            let decoded: TorrentDto = serde_json::from_str(&json).expect("deserialize torrent");
+            assert_eq!(decoded, dto);
+        }
+
+        let search_only_stats = StatsDto {
+            mode: ServerMode::SearchOnly,
+            store: StoreStatsDto {
+                max_id: 10,
+                torrent_count: 9,
+                db_size_bytes: 4096,
+                last_indexed_id: None,
+                derived_locked: true,
+                dirty_stats_entries: None,
+                dropped_stats_updates: None,
+                triage_cache_len: None,
+                in_flight_count: None,
+            },
+            dht: None,
+            metainfo: None,
+            crawler: None,
+        };
+        let so_json = serde_json::to_string(&search_only_stats).expect("serialize search-only");
+        assert_eq!(
+            serde_json::from_str::<StatsDto>(&so_json).expect("deserialize search-only"),
+            search_only_stats
+        );
+
+        let daemon_stats = StatsDto {
+            mode: ServerMode::Daemon,
+            store: StoreStatsDto {
+                max_id: 100,
+                torrent_count: 95,
+                db_size_bytes: 65_536,
+                last_indexed_id: Some(100),
+                derived_locked: false,
+                dirty_stats_entries: Some(3),
+                dropped_stats_updates: Some(1),
+                triage_cache_len: Some(50),
+                in_flight_count: Some(4),
+            },
+            dht: Some(DhtStatsDto {
+                packets_sent: 10,
+                ..DhtStatsDto::default()
+            }),
+            metainfo: Some(MetainfoStatsDto {
+                tcp_success: 7,
+                ..MetainfoStatsDto::default()
+            }),
+            crawler: Some(CrawlerStatsDto {
+                torrents_persisted: 95,
+                ..CrawlerStatsDto::default()
+            }),
+        };
+        let d_json = serde_json::to_string(&daemon_stats).expect("serialize daemon");
+        assert_eq!(
+            serde_json::from_str::<StatsDto>(&d_json).expect("deserialize daemon"),
+            daemon_stats
+        );
+
+        let api_err = ApiErrorDto {
+            error: "not found".to_owned(),
+            code: Cow::Borrowed("not_found"),
+        };
+        let err_json = serde_json::to_string(&api_err).expect("serialize api error");
+        let decoded_err: ApiErrorDto =
+            serde_json::from_str(&err_json).expect("deserialize api error");
+        assert_eq!(decoded_err, api_err);
     }
 
     #[test]
