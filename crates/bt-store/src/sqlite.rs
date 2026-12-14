@@ -1,5 +1,6 @@
 //! Permanent append-only SQLite WAL metadata store and non-blocking read-only WAL reader.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::num::NonZeroUsize;
@@ -7,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bt_config::{SqliteConfigResolved, SqliteSynchronous};
+use bt_protocol::id::DhtHash;
 use bt_protocol::infohash::{InfoHash, InfoHashV1, InfoHashV2};
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::error::StoreError;
@@ -310,6 +313,59 @@ impl SqliteMetadataStore {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Sequentially scans `id, v1_hash, v2_hash` from `torrents` and returns the set of active
+    /// [`DhtHash`] keys needed for duplicate suppression.
+    ///
+    /// When `min_v1_exclusive` is `Some(bound)`, v1-only rows with `v1_hash <= bound` are skipped
+    /// (allowing zero-RAM resumes when prior rows precede the cursor), while all `v1_hash >
+    /// bound`, all `v2_hash`, and both `DhtHash` entries of every hybrid row are retained.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if any row has invalid `v1_hash`/`v2_hash` length,
+    /// non-blob hash columns, or both hashes `NULL`; [`StoreError::IntegerRange`] if `id` is
+    /// invalid; or [`StoreError::Sqlite`] on query failure.
+    pub fn scan_dht_hashes_after(
+        &self,
+        min_v1_exclusive: Option<InfoHashV1>,
+    ) -> Result<HashSet<DhtHash>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT id, v1_hash, v2_hash FROM torrents")?;
+        let mut rows = stmt.query([])?;
+        let mut hashes = HashSet::new();
+
+        while let Some(row) = rows.next()? {
+            let id = TorrentId::try_from_i64(row.get(0)?)?;
+            let v1_raw = value_ref_optional_blob(id, "v1_hash", row.get_ref(1)?)?;
+            let v2_raw = value_ref_optional_blob(id, "v2_hash", row.get_ref(2)?)?;
+            match parse_optional_v1_v2(id, v1_raw, v2_raw)? {
+                (Some(v1), None) => {
+                    if let Some(bound) = min_v1_exclusive
+                        && v1.as_bytes() <= bound.as_bytes()
+                    {
+                        continue;
+                    }
+                    hashes.insert(v1.to_dht_hash());
+                }
+                (None, Some(v2)) => {
+                    hashes.insert(v2.truncated_dht_hash());
+                }
+                (Some(v1), Some(v2)) => {
+                    hashes.insert(v1.to_dht_hash());
+                    hashes.insert(v2.truncated_dht_hash());
+                }
+                (None, None) => {
+                    return Err(StoreError::CorruptRow(format!(
+                        "row {id} has neither v1_hash nor v2_hash"
+                    )));
+                }
+            }
+        }
+
+        Ok(hashes)
+    }
 }
 
 /// Independent, non-blocking read-only SQLite WAL reader (`SQLITE_OPEN_READ_ONLY`).
@@ -464,6 +520,59 @@ impl SqliteMetadataReader {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Sequentially scans `id, v1_hash, v2_hash` from `torrents` and returns the set of active
+    /// [`DhtHash`] keys needed for duplicate suppression.
+    ///
+    /// When `min_v1_exclusive` is `Some(bound)`, v1-only rows with `v1_hash <= bound` are skipped
+    /// (allowing zero-RAM resumes when prior rows precede the cursor), while all `v1_hash >
+    /// bound`, all `v2_hash`, and both `DhtHash` entries of every hybrid row are retained.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::CorruptRow`] if any row has invalid `v1_hash`/`v2_hash` length,
+    /// non-blob hash columns, or both hashes `NULL`; [`StoreError::IntegerRange`] if `id` is
+    /// invalid; or [`StoreError::Sqlite`] on query failure.
+    pub fn scan_dht_hashes_after(
+        &self,
+        min_v1_exclusive: Option<InfoHashV1>,
+    ) -> Result<HashSet<DhtHash>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT id, v1_hash, v2_hash FROM torrents")?;
+        let mut rows = stmt.query([])?;
+        let mut hashes = HashSet::new();
+
+        while let Some(row) = rows.next()? {
+            let id = TorrentId::try_from_i64(row.get(0)?)?;
+            let v1_raw = value_ref_optional_blob(id, "v1_hash", row.get_ref(1)?)?;
+            let v2_raw = value_ref_optional_blob(id, "v2_hash", row.get_ref(2)?)?;
+            match parse_optional_v1_v2(id, v1_raw, v2_raw)? {
+                (Some(v1), None) => {
+                    if let Some(bound) = min_v1_exclusive
+                        && v1.as_bytes() <= bound.as_bytes()
+                    {
+                        continue;
+                    }
+                    hashes.insert(v1.to_dht_hash());
+                }
+                (None, Some(v2)) => {
+                    hashes.insert(v2.truncated_dht_hash());
+                }
+                (Some(v1), Some(v2)) => {
+                    hashes.insert(v1.to_dht_hash());
+                    hashes.insert(v2.truncated_dht_hash());
+                }
+                (None, None) => {
+                    return Err(StoreError::CorruptRow(format!(
+                        "row {id} has neither v1_hash nor v2_hash"
+                    )));
+                }
+            }
+        }
+
+        Ok(hashes)
+    }
 }
 
 struct RawRowColumns {
@@ -535,12 +644,26 @@ fn validate_raw_columns(cols: RawRowColumns) -> Result<RawScannedRow, StoreError
     })
 }
 
-fn validate_row_info_hash(
+fn value_ref_optional_blob<'a>(
     id: TorrentId,
-    flags: TorrentFlags,
+    col: &str,
+    val: ValueRef<'a>,
+) -> Result<Option<&'a [u8]>, StoreError> {
+    match val {
+        ValueRef::Null => Ok(None),
+        ValueRef::Blob(bytes) => Ok(Some(bytes)),
+        other => Err(StoreError::CorruptRow(format!(
+            "row {id} has non-blob {col} type: {:?}",
+            other.data_type()
+        ))),
+    }
+}
+
+fn parse_optional_v1_v2(
+    id: TorrentId,
     v1_raw: Option<&[u8]>,
     v2_raw: Option<&[u8]>,
-) -> Result<InfoHash, StoreError> {
+) -> Result<(Option<InfoHashV1>, Option<InfoHashV2>), StoreError> {
     let v1_opt = match v1_raw {
         Some(bytes) => Some(InfoHashV1::try_from(bytes).map_err(|_| {
             StoreError::CorruptRow(format!(
@@ -559,6 +682,16 @@ fn validate_row_info_hash(
         })?),
         None => None,
     };
+    Ok((v1_opt, v2_opt))
+}
+
+fn validate_row_info_hash(
+    id: TorrentId,
+    flags: TorrentFlags,
+    v1_raw: Option<&[u8]>,
+    v2_raw: Option<&[u8]>,
+) -> Result<InfoHash, StoreError> {
+    let (v1_opt, v2_opt) = parse_optional_v1_v2(id, v1_raw, v2_raw)?;
 
     match (v1_opt, v2_opt) {
         (Some(v1), Some(v2)) => {
@@ -1211,5 +1344,172 @@ mod tests {
         let cp = store.wal_checkpoint_passive().expect("checkpoint");
         assert_eq!(cp.busy, 0);
         assert!(cp.checkpointed_frames <= cp.log_frames);
+    }
+
+    #[test]
+    fn scan_dht_hashes_after_filters_v1_only_and_retains_v2_hybrid() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("metadata.db");
+        let cfg = test_sqlite_cfg(SqlitePageSize::B4096);
+        let mut store = SqliteMetadataStore::open(&db_path, &cfg).expect("open db");
+
+        // Empty table returns zero-capacity empty set.
+        let empty = store.scan_dht_hashes_after(None).expect("empty scan");
+        assert!(empty.is_empty());
+        assert_eq!(empty.capacity(), 0);
+
+        let v1_low = InfoHashV1::new([0x10; 20]);
+        let v1_bound = InfoHashV1::new([0x50; 20]);
+        let v1_high = InfoHashV1::new([0x90; 20]);
+        let v2_only = InfoHashV2::new([0x22; 32]);
+        let hyb_v1_low = InfoHashV1::new([0x20; 20]); // <= bound, but hybrid -> keep BOTH!
+        let hyb_v2 = InfoHashV2::new([0x77; 32]);
+
+        let recs = [
+            NewTorrentRecord::new(
+                InfoHash::V1(v1_low),
+                "v1-low".to_owned(),
+                100,
+                StoredFilesLayout::SingleFile,
+                false,
+                None,
+                1_700_000_001,
+                1,
+            )
+            .unwrap(),
+            NewTorrentRecord::new(
+                InfoHash::V1(v1_bound),
+                "v1-bound".to_owned(),
+                100,
+                StoredFilesLayout::SingleFile,
+                false,
+                None,
+                1_700_000_002,
+                1,
+            )
+            .unwrap(),
+            NewTorrentRecord::new(
+                InfoHash::V1(v1_high),
+                "v1-high".to_owned(),
+                100,
+                StoredFilesLayout::SingleFile,
+                false,
+                None,
+                1_700_000_003,
+                1,
+            )
+            .unwrap(),
+            NewTorrentRecord::new(
+                InfoHash::V2(v2_only),
+                "v2-only".to_owned(),
+                100,
+                StoredFilesLayout::SingleFile,
+                false,
+                None,
+                1_700_000_004,
+                1,
+            )
+            .unwrap(),
+            NewTorrentRecord::new(
+                InfoHash::Hybrid {
+                    v1: hyb_v1_low,
+                    v2: hyb_v2,
+                },
+                "hybrid-low".to_owned(),
+                100,
+                StoredFilesLayout::SingleFile,
+                false,
+                None,
+                1_700_000_005,
+                1,
+            )
+            .unwrap(),
+        ];
+        let prepared: Vec<PreparedAppend<'_>> = recs
+            .iter()
+            .map(|r| PreparedAppend::new(r, None).unwrap())
+            .collect();
+        store.append_batch(&prepared).expect("append batch");
+
+        // None retains all 6 DhtHash entries.
+        let all = store.scan_dht_hashes_after(None).expect("scan all");
+        assert_eq!(all.len(), 6);
+
+        // Some(v1_bound) skips v1_low and v1_bound, retains v1_high, v2_only, and BOTH hybrid hashes.
+        let filtered = store
+            .scan_dht_hashes_after(Some(v1_bound))
+            .expect("scan after bound");
+        assert_eq!(filtered.len(), 4);
+        assert!(!filtered.contains(&v1_low.to_dht_hash()));
+        assert!(!filtered.contains(&v1_bound.to_dht_hash()));
+        assert!(filtered.contains(&v1_high.to_dht_hash()));
+        assert!(filtered.contains(&v2_only.truncated_dht_hash()));
+        assert!(filtered.contains(&hyb_v1_low.to_dht_hash()));
+        assert!(filtered.contains(&hyb_v2.truncated_dht_hash()));
+
+        // Clean cursor past all v1-only rows on a v1-only DB allocates 0 RAM.
+        let db_v1_path = dir.path().join("v1_only.db");
+        let mut v1_store = SqliteMetadataStore::open(&db_v1_path, &cfg).expect("open v1 db");
+        let p_v1 = [PreparedAppend::new(&recs[0], None).unwrap()];
+        v1_store.append_batch(&p_v1).expect("append v1");
+        let zero_ram = v1_store
+            .scan_dht_hashes_after(Some(v1_bound))
+            .expect("scan past v1");
+        assert!(zero_ram.is_empty());
+        assert_eq!(zero_ram.capacity(), 0);
+    }
+
+    #[test]
+    fn scan_dht_hashes_after_rejects_corrupt_rows() {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = test_sqlite_cfg(SqlitePageSize::B4096);
+        let corrupt_db = dir.path().join("corrupt.db");
+        let raw_conn = Connection::open(&corrupt_db).expect("open corrupt");
+        raw_conn
+            .execute_batch(
+                "PRAGMA user_version = 1;
+                 CREATE TABLE torrents (
+                     id INTEGER PRIMARY KEY,
+                     v1_hash BLOB,
+                     v2_hash BLOB,
+                     name TEXT NOT NULL,
+                     total_size INTEGER NOT NULL,
+                     file_count INTEGER NOT NULL,
+                     source TEXT,
+                     flags INTEGER NOT NULL,
+                     discovered_at INTEGER NOT NULL,
+                     files_zstd BLOB
+                 );
+                 INSERT INTO torrents VALUES (1, X'AABB', NULL, 'bad_v1', 0, 1, NULL, 1, 0, NULL);",
+            )
+            .expect("create corrupt v1");
+        drop(raw_conn);
+        let cs = SqliteMetadataStore::open(&corrupt_db, &cfg).expect("open corrupt store");
+        assert!(matches!(
+            cs.scan_dht_hashes_after(None),
+            Err(StoreError::CorruptRow(_))
+        ));
+
+        cs.conn
+            .execute(
+                "UPDATE torrents SET v1_hash = NULL, v2_hash = X'AABB' WHERE id = 1",
+                [],
+            )
+            .expect("corrupt v2");
+        assert!(matches!(
+            cs.scan_dht_hashes_after(None),
+            Err(StoreError::CorruptRow(_))
+        ));
+
+        cs.conn
+            .execute(
+                "UPDATE torrents SET v1_hash = NULL, v2_hash = NULL WHERE id = 1",
+                [],
+            )
+            .expect("corrupt both null");
+        assert!(matches!(
+            cs.scan_dht_hashes_after(None),
+            Err(StoreError::CorruptRow(_))
+        ));
     }
 }

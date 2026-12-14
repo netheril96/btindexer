@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Crash-safe SQLite permanent metadata store, Fjall derived LSM, and S3-FIFO triage cache.
 
+pub mod bulk;
 pub mod derived;
 pub mod error;
 pub mod sqlite;
@@ -9,6 +10,7 @@ pub mod store;
 pub mod triage_cache;
 pub mod types;
 
+pub use bulk::{BulkFinalizeReport, BulkOpenReport, DeferredBulkStore};
 pub use derived::{
     CommittedTorrentIndex, DERIVED_SCHEMA_VERSION, DerivedStore, KEYSPACE_DHT_HASH_TO_ID,
     KEYSPACE_META, KEYSPACE_SWARM_STATS, KEYSPACE_TRIAGE_STATE, META_KEY_LAST_INDEXED_ID,
@@ -23,7 +25,7 @@ pub use stats_buffer::{MAX_DIRTY_STATS_ENTRIES, SwarmStatsBackend, SwarmStatsBuf
 pub use store::{
     OpenReport, PersistBatchOutcome, RebuildStats, StoreLock, StoreStats, TorrentStore,
     TorrentWithStats, TriageDecision, inspect_derived_watermark, lookup_offline_v1,
-    lookup_offline_v2, rebuild_derived,
+    lookup_offline_v2, rebuild_derived, validate_spool_parent_dir,
 };
 pub use triage_cache::{
     ClaimOutcome, MIN_TRIAGE_CACHE_ENTRIES, TRIAGE_CACHE_BYTES_PER_ENTRY, Tier1Lookup, TriageCache,

@@ -199,7 +199,7 @@ impl TorrentStore {
         }
 
         let (replayed_rows, derived_last_indexed_id) = if initial_derived_last < sqlite_max_id {
-            replay_sqlite_tail::<()>(&sqlite, &derived, &triage_cache, None)?
+            replay_sqlite_range::<()>(&sqlite, &derived, Some(&triage_cache), sqlite_max_id, None)?
         } else {
             (0, initial_derived_last)
         };
@@ -729,7 +729,14 @@ impl TorrentStore {
             let fault = Some(&self.fail_next_derived_commit);
             #[cfg(not(test))]
             let fault: Option<&()> = None;
-            replay_sqlite_tail(&sqlite_guard, &self.derived, &self.triage_cache, fault)?;
+            let sqlite_max = sqlite_guard.max_id()?;
+            replay_sqlite_range(
+                &sqlite_guard,
+                &self.derived,
+                Some(&self.triage_cache),
+                sqlite_max,
+                fault,
+            )?;
             persist_state.needs_tail_sync = false;
         }
         Ok(())
@@ -890,10 +897,11 @@ fn build_committed_entries(
     (entries, inserted)
 }
 
-fn replay_sqlite_tail<T>(
+pub(crate) fn replay_sqlite_range<T>(
     sqlite: &SqliteMetadataStore,
     derived: &DerivedStore,
-    triage_cache: &TriageCache,
+    triage_cache: Option<&TriageCache>,
+    up_to_id: u64,
     #[allow(unused_variables)] injected_fault: Option<&T>,
 ) -> Result<(u64, u64), StoreError>
 where
@@ -907,7 +915,8 @@ where
             sqlite_max_id: sqlite_max,
         });
     }
-    if start_last == sqlite_max {
+    let target_max = up_to_id.min(sqlite_max);
+    if start_last >= target_max {
         return Ok((0, start_last));
     }
 
@@ -930,33 +939,39 @@ where
 
     loop {
         let chunk = reader.scan_chunk(after_id, TAIL_SYNC_CHUNK_SIZE)?;
-        if chunk.is_empty() {
-            break;
-        }
         let entries: Vec<CommittedTorrentIndex> = chunk
             .iter()
+            .take_while(|row| row.id.get() <= target_max)
             .map(|row| CommittedTorrentIndex {
                 id: row.id,
                 info_hash: row.info_hash,
                 initial_stats: None,
             })
             .collect();
-        let chunk_last = chunk.last().expect("non-empty chunk").id;
+        let Some(last_entry) = entries.last() else {
+            break;
+        };
+        let chunk_last = last_entry.id;
         derived.index_committed_torrents(&entries, chunk_last)?;
-        for entry in &entries {
-            for hash in entry.info_hash.dht_hashes() {
-                triage_cache.promote_known(hash, entry.id);
+        if let Some(cache) = triage_cache {
+            for entry in &entries {
+                for hash in entry.info_hash.dht_hashes() {
+                    cache.promote_known(hash, entry.id);
+                }
             }
         }
         replayed_rows += u64::try_from(entries.len()).unwrap_or(0);
         current_last = chunk_last.get();
         after_id = Some(chunk_last);
+        if current_last >= target_max || entries.len() < chunk.len() {
+            break;
+        }
     }
 
     Ok((replayed_rows, current_last))
 }
 
-trait TailSyncFault {
+pub(crate) trait TailSyncFault {
     fn take_fault(&self) -> bool;
 }
 
@@ -1074,6 +1089,123 @@ fn lock_path_for_derived_dir(derived_dir: &Path) -> Result<PathBuf, StoreError> 
     let mut lock_name = OsString::from(name);
     lock_name.push(".lock");
     Ok(norm.with_file_name(lock_name))
+}
+
+/// Validates that a temporary spill/spool parent directory does not collide with or reside
+/// inside `metadata_db_path` (including `-wal`/`-shm`/`-journal` sidecars), `derived_dir` (or
+/// any descendant of `derived_dir`), or `<derived_dir>.lock`, while allowing sibling subdirectories
+/// under `data_dir` (such as `<data_dir>/.btindexer-import-tmp`).
+///
+/// # Errors
+///
+/// Returns [`StoreError::InvalidPath`] if `spool_parent_dir` (or `metadata_db_path` /
+/// `derived_dir`) is empty, points to a regular file or dangling symlink, resolves to the
+/// filesystem root, or overlaps protected storage paths; returns [`StoreError::Io`] on unexpected
+/// filesystem errors.
+pub fn validate_spool_parent_dir(
+    spool_parent_dir: &Path,
+    metadata_db_path: &Path,
+    derived_dir: &Path,
+) -> Result<(), StoreError> {
+    if spool_parent_dir.as_os_str().is_empty() {
+        return Err(StoreError::InvalidPath(spool_parent_dir.to_path_buf()));
+    }
+    if metadata_db_path.as_os_str().is_empty() || metadata_db_path.file_name().is_none() {
+        return Err(StoreError::InvalidPath(metadata_db_path.to_path_buf()));
+    }
+    if derived_dir.as_os_str().is_empty() {
+        return Err(StoreError::InvalidPath(derived_dir.to_path_buf()));
+    }
+
+    match fs::symlink_metadata(spool_parent_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                match fs::metadata(spool_parent_dir) {
+                    Ok(target_meta) if target_meta.is_dir() => {}
+                    Ok(_) => return Err(StoreError::InvalidPath(spool_parent_dir.to_path_buf())),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        return Err(StoreError::InvalidPath(spool_parent_dir.to_path_buf()));
+                    }
+                    Err(err) => return Err(StoreError::Io(err)),
+                }
+            } else if !meta.is_dir() {
+                return Err(StoreError::InvalidPath(spool_parent_dir.to_path_buf()));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == io::ErrorKind::NotADirectory => {
+            return Err(StoreError::InvalidPath(spool_parent_dir.to_path_buf()));
+        }
+        Err(err) => return Err(StoreError::Io(err)),
+    }
+
+    let abs_spool = anchor_and_normalize(spool_parent_dir)?;
+    if is_filesystem_root(&abs_spool) {
+        return Err(StoreError::InvalidPath(spool_parent_dir.to_path_buf()));
+    }
+    let abs_meta = anchor_and_normalize(metadata_db_path)?;
+    let abs_derived = anchor_and_normalize(derived_dir)?;
+    let lex_lock = lock_path_for_derived_dir(&abs_derived)?;
+
+    let mut protected_lex = build_protected_targets(&abs_meta);
+    protected_lex.push(abs_derived.clone());
+    protected_lex.push(lex_lock.clone());
+    for target in &protected_lex {
+        if is_same_or_descendant(&abs_spool, target) {
+            return Err(StoreError::InvalidPath(spool_parent_dir.to_path_buf()));
+        }
+    }
+
+    let canon_spool = canonicalize_spool_ancestor(&abs_spool, spool_parent_dir)?;
+    if is_filesystem_root(&canon_spool) {
+        return Err(StoreError::InvalidPath(spool_parent_dir.to_path_buf()));
+    }
+    let canon_meta = canonicalize_with_existing_ancestor(&abs_meta)
+        .map_err(|_| StoreError::InvalidPath(metadata_db_path.to_path_buf()))?;
+    let canon_derived = canonicalize_with_existing_ancestor(&abs_derived)
+        .map_err(|_| StoreError::InvalidPath(derived_dir.to_path_buf()))?;
+    let canon_lock = canonicalize_with_existing_ancestor(&lex_lock)
+        .map_err(|_| StoreError::InvalidPath(derived_dir.to_path_buf()))?;
+
+    let mut protected_canon = build_protected_targets(&canon_meta);
+    protected_canon.push(canon_derived);
+    protected_canon.push(canon_lock);
+    for target in &protected_canon {
+        if is_same_or_descendant(&canon_spool, target) {
+            return Err(StoreError::InvalidPath(spool_parent_dir.to_path_buf()));
+        }
+    }
+
+    Ok(())
+}
+
+fn canonicalize_spool_ancestor(abs_norm: &Path, orig: &Path) -> Result<PathBuf, StoreError> {
+    let mut suffix: Vec<OsString> = Vec::new();
+    let mut cursor = abs_norm.to_path_buf();
+    loop {
+        if let Ok(canon) = fs::canonicalize(&cursor) {
+            if !fs::metadata(&canon)?.is_dir() {
+                return Err(StoreError::InvalidPath(orig.to_path_buf()));
+            }
+            let mut joined = canon;
+            for part in suffix.into_iter().rev() {
+                joined.push(part);
+            }
+            return Ok(joined);
+        }
+        if let Ok(meta) = fs::symlink_metadata(&cursor)
+            && meta.file_type().is_symlink()
+        {
+            return Err(StoreError::InvalidPath(orig.to_path_buf()));
+        }
+        let Some(name) = cursor.file_name() else {
+            return Ok(abs_norm.to_path_buf());
+        };
+        suffix.push(name.to_os_string());
+        if !cursor.pop() {
+            return Ok(abs_norm.to_path_buf());
+        }
+    }
 }
 
 fn validate_rebuild_paths(metadata_db_path: &Path, derived_dir: &Path) -> Result<(), StoreError> {
@@ -2555,5 +2687,137 @@ mod tests {
         );
         assert!(cov.reopen > 0, "reopen must occur");
         assert!(cov.rebuild_derived > 0, "rebuild_derived must occur");
+    }
+
+    #[test]
+    fn replay_sqlite_range_respects_upper_bound() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = test_storage_cfg(tmp.path());
+        let mut sqlite = SqliteMetadataStore::open(&cfg.metadata_db_path, &cfg.sqlite).unwrap();
+        let derived = DerivedStore::open(&cfg.derived_dir, &cfg.fjall).unwrap();
+
+        let recs: Vec<NewTorrentRecord> = (1_u8..=5)
+            .map(|i| make_record(InfoHash::V1(v1_hash(i)), &format!("t-{i}"), 1_000))
+            .collect();
+        let blobs: Vec<Option<Vec<u8>>> = recs
+            .iter()
+            .map(|r| r.files_to_compress().map(compress_files).transpose())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let prep: Vec<PreparedAppend<'_>> = recs
+            .iter()
+            .zip(blobs.iter())
+            .map(|(r, b)| PreparedAppend::new(r, b.as_deref()).unwrap())
+            .collect();
+        let ids = sqlite.append_batch(&prep).unwrap();
+        assert_eq!(ids.len(), 5);
+
+        // Replay only up to id = 3 while sqlite_max_id = 5.
+        let (replayed, last) = replay_sqlite_range::<()>(&sqlite, &derived, None, 3, None).unwrap();
+        assert_eq!(replayed, 3);
+        assert_eq!(last, 3);
+        assert_eq!(derived.last_indexed_id().unwrap(), 3);
+        assert!(
+            derived
+                .get_id_by_dht_hash(v1_hash(3).to_dht_hash())
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            derived
+                .get_id_by_dht_hash(v1_hash(4).to_dht_hash())
+                .unwrap()
+                .is_none()
+        );
+
+        // Now replay remaining 4..=5.
+        let (replayed_rest, last_rest) =
+            replay_sqlite_range::<()>(&sqlite, &derived, None, 5, None).unwrap();
+        assert_eq!(replayed_rest, 2);
+        assert_eq!(last_rest, 5);
+        assert_eq!(derived.last_indexed_id().unwrap(), 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_spool_parent_dir_rejects_unsafe_paths_and_allows_siblings() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("data with spaces");
+        fs::create_dir_all(&data_dir).unwrap();
+        let meta = data_dir.join("metadata.db");
+        let derived = data_dir.join("derived");
+        fs::write(&meta, b"sqlite").unwrap();
+        fs::write(data_dir.join("metadata.db-wal"), b"wal").unwrap();
+        fs::create_dir_all(derived.join("nested")).unwrap();
+
+        // Rejected: empty, root, regular file, dangling symlink, metadata & sidecars, derived & descendant & symlinks, lock.
+        assert!(matches!(
+            validate_spool_parent_dir(Path::new(""), &meta, &derived),
+            Err(StoreError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            validate_spool_parent_dir(Path::new("/"), &meta, &derived),
+            Err(StoreError::InvalidPath(_))
+        ));
+        let reg_file = data_dir.join("regular.txt");
+        fs::write(&reg_file, b"hi").unwrap();
+        assert!(matches!(
+            validate_spool_parent_dir(&reg_file, &meta, &derived),
+            Err(StoreError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            validate_spool_parent_dir(&reg_file.join("child"), &meta, &derived),
+            Err(StoreError::InvalidPath(_))
+        ));
+        let dangling = data_dir.join("dangling_link");
+        symlink(data_dir.join("missing_target"), &dangling).unwrap();
+        assert!(matches!(
+            validate_spool_parent_dir(&dangling, &meta, &derived),
+            Err(StoreError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            validate_spool_parent_dir(&dangling.join("child"), &meta, &derived),
+            Err(StoreError::InvalidPath(_))
+        ));
+
+        for bad in [
+            meta.clone(),
+            data_dir.join("metadata.db-wal"),
+            data_dir.join("metadata.db-shm"),
+            data_dir.join("metadata.db-journal"),
+            derived.clone(),
+            derived.join("nested"),
+            derived.join("future_child"),
+            data_dir.join("derived.lock"),
+        ] {
+            assert!(
+                matches!(
+                    validate_spool_parent_dir(&bad, &meta, &derived),
+                    Err(StoreError::InvalidPath(_))
+                ),
+                "expected InvalidPath for {}",
+                bad.display()
+            );
+        }
+
+        let sym_to_derived = data_dir.join("sym_derived");
+        symlink(&derived, &sym_to_derived).unwrap();
+        assert!(matches!(
+            validate_spool_parent_dir(&sym_to_derived, &meta, &derived),
+            Err(StoreError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            validate_spool_parent_dir(&sym_to_derived.join("nested"), &meta, &derived),
+            Err(StoreError::InvalidPath(_))
+        ));
+
+        // Allowed: sibling subdir under data_dir, data_dir itself, external temp dir with spaces.
+        validate_spool_parent_dir(&data_dir.join(".btindexer-import-tmp"), &meta, &derived)
+            .expect("sibling subdir allowed");
+        validate_spool_parent_dir(&data_dir, &meta, &derived).expect("data_dir allowed");
+        validate_spool_parent_dir(&tmp.path().join("external tmp"), &meta, &derived)
+            .expect("external dir allowed");
     }
 }
