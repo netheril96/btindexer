@@ -961,7 +961,7 @@ impl<T: UdpTransport> DhtNode<T> {
         let (len, raw_sender) = match recv_res {
             Ok(pair) => pair,
             Err(err) => {
-                self.log_udp_error("recv_from", &err, now);
+                self.log_udp_error("recv_from", None, &err, now);
                 return;
             }
         };
@@ -970,7 +970,7 @@ impl<T: UdpTransport> DhtNode<T> {
             .packets_received
             .fetch_add(1, Ordering::Relaxed);
         let sender = canonicalize_socket_addr(raw_sender);
-        if sender.family() != self.vnode.family {
+        if sender.family() != self.vnode.family || !sender.is_routable_peer() {
             self.metrics
                 .malformed_dropped
                 .fetch_add(1, Ordering::Relaxed);
@@ -1118,22 +1118,19 @@ impl<T: UdpTransport> DhtNode<T> {
         body: KrpcBodyOut,
         now: Instant,
     ) {
+        let target_addr = sender.to_socket_addr();
         let reply = KrpcMessageOut {
             tx_id,
-            external_ip: Some(sender.to_socket_addr()),
+            external_ip: Some(target_addr),
             body,
         };
         let encoded = encode_krpc(&reply);
-        match self
-            .transport
-            .send_to(&encoded, sender.to_socket_addr())
-            .await
-        {
+        match self.transport.send_to(&encoded, target_addr).await {
             Ok(_) => {
                 self.metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
             }
             Err(err) => {
-                self.log_udp_error("send_to(reply)", &err, now);
+                self.log_udp_error("send_to(reply)", Some(target_addr), &err, now);
             }
         }
     }
@@ -1464,16 +1461,13 @@ impl<T: UdpTransport> DhtNode<T> {
             },
         );
 
-        match self
-            .transport
-            .send_to(&encoded, target.to_socket_addr())
-            .await
-        {
+        let target_addr = target.to_socket_addr();
+        match self.transport.send_to(&encoded, target_addr).await {
             Ok(_) => {
                 self.metrics.packets_sent.fetch_add(1, Ordering::Relaxed);
             }
             Err(err) => {
-                self.log_udp_error("send_to(query)", &err, now);
+                self.log_udp_error("send_to(query)", Some(target_addr), &err, now);
                 if let Some(entry) = self.pending.remove(&(tx_id, target)) {
                     let _ = entry.tx.send(Err(RpcError::SendFailed(err)));
                 }
@@ -1674,16 +1668,22 @@ impl<T: UdpTransport> DhtNode<T> {
         }
     }
 
-    fn log_udp_error(&mut self, op: &'static str, err: &io::Error, now: Instant) {
+    fn log_udp_error(
+        &mut self,
+        op: &'static str,
+        target: Option<SocketAddr>,
+        err: &io::Error,
+        now: Instant,
+    ) {
         let should_log = self
             .last_io_err_log
             .is_none_or(|prev| now.saturating_duration_since(prev) >= IO_ERR_LOG_COOLDOWN);
         if should_log {
             self.last_io_err_log = Some(now);
             if is_transient_udp_error(err.kind()) {
-                debug!(vnode = %self.vnode, op, %err, "transient UDP I/O error");
+                debug!(vnode = %self.vnode, op, ?target, %err, "transient UDP I/O error");
             } else {
-                warn!(vnode = %self.vnode, op, %err, "unexpected UDP I/O error");
+                warn!(vnode = %self.vnode, op, ?target, %err, "unexpected UDP I/O error");
             }
         }
     }
@@ -3556,13 +3556,27 @@ mod tests {
         assert!(gp_rx.try_recv().is_err());
         assert_eq!(node.handle.metrics().rate_limited_dropped, 1);
 
-        // Non-routable sender (port 0) -> no emit on passive_get_peers_tx.
-        let unroutable = v4(56, 0);
-        let h_unroutable = DhtHash::new([0x33; 20]);
-        inject_get_peers_query(&node.wire, b"g3", peer_id, h_unroutable, unroutable);
-        let (reply_unroutable, _) = node.wire.next_sent().await;
-        assert!(matches!(reply_unroutable.body, KrpcBodyIn::Response(_)));
-        assert!(gp_rx.try_recv().is_err());
+        // Non-routable senders (port 0, 0.0.0.0/8, broadcast) -> dropped up front with
+        // malformed_dropped incremented, 0 UDP replies, and 0 PassiveGetPeers emitted.
+        let unroutable_senders = [
+            v4(56, 0),
+            canonicalize_socket_addr("0.1.2.3:6881".parse().expect("valid")),
+            canonicalize_socket_addr("255.255.255.255:6881".parse().expect("valid")),
+        ];
+        for (idx, unroutable) in unroutable_senders.into_iter().enumerate() {
+            let h_unroutable = DhtHash::new([0x33 + u8::try_from(idx).expect("small"); 20]);
+            inject_get_peers_query(&node.wire, b"g3", peer_id, h_unroutable, unroutable);
+            tokio::task::yield_now().await;
+            assert!(
+                node.wire.try_recv_sent().is_none(),
+                "unroutable sender {unroutable} must not receive a UDP reply"
+            );
+            assert!(gp_rx.try_recv().is_err());
+            assert_eq!(
+                node.handle.metrics().malformed_dropped,
+                u64::try_from(idx + 1).expect("small")
+            );
+        }
         node.shutdown().await;
 
         // Global inbound rate limit drop -> no emit.
@@ -3692,5 +3706,96 @@ mod tests {
         assert!(gp_rx.try_recv().is_err());
 
         node.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inbound_queries_from_unroutable_senders_are_dropped_before_reply_or_rate_limit() {
+        let peer_id = NodeId::new([0xaa; 20]);
+        let info_hash = DhtHash::new([0xbb; 20]);
+
+        // IPv4 virtual node: port 0, 0.0.0.0/8, multicast, broadcast, plus cross-family v6.
+        let vnode_v4 = VirtualNodeId::new(IpFamily::V4, 0);
+        let mut cfg_v4 = test_config(vnode_v4);
+        cfg_v4.inbound_global_limit = rate_limit(1.0, 1);
+        cfg_v4.inbound_per_ip_limit = rate_limit(1.0, 1);
+        let (mut node_v4, mut gp_rx_v4, _) =
+            spawn_test_node_with_get_peers(cfg_v4, v4(1, 6881), 8, 8, SiblingSnapshots::default());
+
+        let unroutable_v4 = [
+            v4(50, 0),
+            canonicalize_socket_addr("0.1.2.3:6881".parse().expect("valid")),
+            canonicalize_socket_addr("224.0.0.1:6881".parse().expect("valid")),
+            canonicalize_socket_addr("255.255.255.255:6881".parse().expect("valid")),
+            canonicalize_socket_addr("[::]:6881".parse().expect("valid")),
+            canonicalize_socket_addr("[ff02::1]:6881".parse().expect("valid")),
+        ];
+        for (idx, sender) in unroutable_v4.iter().enumerate() {
+            let tag = [b'u', u8::try_from(idx).expect("small")];
+            inject_get_peers_query(&node_v4.wire, &tag, peer_id, info_hash, *sender);
+        }
+        tokio::task::yield_now().await;
+
+        assert!(node_v4.wire.try_recv_sent().is_none());
+        assert!(gp_rx_v4.try_recv().is_err());
+        assert!(node_v4.passive_rx.try_recv().is_err());
+        let snap_v4 = node_v4.handle.metrics();
+        assert_eq!(
+            snap_v4.malformed_dropped,
+            u64::try_from(unroutable_v4.len()).expect("small")
+        );
+        assert_eq!(snap_v4.rate_limited_dropped, 0);
+
+        // Verify the single global rate-limit token was NOT consumed by the dropped packets.
+        let valid_v4 = v4(51, 6881);
+        inject_get_peers_query(&node_v4.wire, b"ok", peer_id, info_hash, valid_v4);
+        let (reply_v4, _) = node_v4.wire.next_sent().await;
+        assert!(matches!(reply_v4.body, KrpcBodyIn::Response(_)));
+        assert_eq!(
+            gp_rx_v4.try_recv().expect("valid query emits").sender,
+            valid_v4
+        );
+        assert_eq!(node_v4.handle.metrics().rate_limited_dropped, 0);
+        node_v4.shutdown().await;
+
+        // IPv6 virtual node: port 0, [::]:6881, [ff02::1]:6881 rejected by is_routable_peer().
+        let vnode_v6 = VirtualNodeId::new(IpFamily::V6, 0);
+        let mut cfg_v6 = test_config(vnode_v6);
+        cfg_v6.inbound_global_limit = rate_limit(1.0, 1);
+        cfg_v6.inbound_per_ip_limit = rate_limit(1.0, 1);
+        let (mut node_v6, mut gp_rx_v6, _) =
+            spawn_test_node_with_get_peers(cfg_v6, v6(1, 6881), 8, 8, SiblingSnapshots::default());
+
+        let unroutable_v6 = [
+            v6(50, 0),
+            canonicalize_socket_addr("[::]:6881".parse().expect("valid")),
+            canonicalize_socket_addr("[ff02::1]:6881".parse().expect("valid")),
+        ];
+        for (idx, sender) in unroutable_v6.iter().enumerate() {
+            let tag = [b'v', u8::try_from(idx).expect("small")];
+            inject_get_peers_query(&node_v6.wire, &tag, peer_id, info_hash, *sender);
+        }
+        tokio::task::yield_now().await;
+
+        assert!(node_v6.wire.try_recv_sent().is_none());
+        assert!(gp_rx_v6.try_recv().is_err());
+        assert!(node_v6.passive_rx.try_recv().is_err());
+        let snap_v6 = node_v6.handle.metrics();
+        assert_eq!(
+            snap_v6.malformed_dropped,
+            u64::try_from(unroutable_v6.len()).expect("small")
+        );
+        assert_eq!(snap_v6.rate_limited_dropped, 0);
+
+        // Verify the single global rate-limit token was NOT consumed on the IPv6 node either.
+        let valid_v6 = v6(51, 6881);
+        inject_get_peers_query(&node_v6.wire, b"ok", peer_id, info_hash, valid_v6);
+        let (reply_v6, _) = node_v6.wire.next_sent().await;
+        assert!(matches!(reply_v6.body, KrpcBodyIn::Response(_)));
+        assert_eq!(
+            gp_rx_v6.try_recv().expect("valid query emits").sender,
+            valid_v6
+        );
+        assert_eq!(node_v6.handle.metrics().rate_limited_dropped, 0);
+        node_v6.shutdown().await;
     }
 }

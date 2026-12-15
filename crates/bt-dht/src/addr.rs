@@ -163,14 +163,14 @@ impl CanonicalAddr {
 
     /// Returns `true` if this address is eligible as a routable DHT peer endpoint.
     ///
-    /// Rejects port `0`, unspecified addresses (`0.0.0.0`, `::`), multicast addresses,
-    /// and IPv4 broadcast (`255.255.255.255`).
+    /// Rejects port `0`, the IPv4 `0.0.0.0/8` "this network" range (including `0.0.0.0`),
+    /// IPv6 unspecified (`::`), multicast addresses, and IPv4 broadcast (`255.255.255.255`).
     #[must_use]
     pub const fn is_routable_peer(&self) -> bool {
         match self.0 {
             CanonicalAddrInner::V4(v4) => {
                 v4.port() != 0
-                    && !v4.ip().is_unspecified()
+                    && v4.ip().octets()[0] != 0
                     && !v4.ip().is_multicast()
                     && !v4.ip().is_broadcast()
             }
@@ -351,10 +351,12 @@ mod tests {
     #[test]
     fn is_routable_peer_boundaries() {
         let valid_v4 = canonicalize_socket_addr("198.51.100.1:6881".parse().expect("valid"));
+        let lowest_valid_v4 = canonicalize_socket_addr("1.0.0.1:6881".parse().expect("valid"));
         let loopback_v4 = canonicalize_socket_addr("127.0.0.1:6881".parse().expect("valid"));
         let valid_v6 = canonicalize_socket_addr("[2001:db8::1]:6881".parse().expect("valid"));
         let loopback_v6 = canonicalize_socket_addr("[::1]:6881".parse().expect("valid"));
         assert!(valid_v4.is_routable_peer());
+        assert!(lowest_valid_v4.is_routable_peer());
         assert!(loopback_v4.is_routable_peer());
         assert!(valid_v6.is_routable_peer());
         assert!(loopback_v6.is_routable_peer());
@@ -363,10 +365,13 @@ mod tests {
             // Port 0
             canonicalize_socket_addr("198.51.100.1:0".parse().expect("valid")),
             canonicalize_socket_addr("[2001:db8::1]:0".parse().expect("valid")),
-            // Unspecified
+            // IPv4 0.0.0.0/8 ("this network") and IPv6 unspecified
             canonicalize_socket_addr("0.0.0.0:6881".parse().expect("valid")),
+            canonicalize_socket_addr("0.1.2.3:6881".parse().expect("valid")),
+            canonicalize_socket_addr("0.255.255.255:6881".parse().expect("valid")),
             canonicalize_socket_addr("[::]:6881".parse().expect("valid")),
             canonicalize_socket_addr("[::ffff:0.0.0.0]:6881".parse().expect("valid")),
+            canonicalize_socket_addr("[::ffff:0.1.2.3]:6881".parse().expect("valid")),
             // Multicast
             canonicalize_socket_addr("224.0.0.1:6881".parse().expect("valid")),
             canonicalize_socket_addr("239.255.255.250:6881".parse().expect("valid")),
