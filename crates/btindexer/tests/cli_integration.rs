@@ -1062,12 +1062,7 @@ fn static_containerfile_and_containerignore_are_valid() {
     }
 }
 
-#[test]
-fn static_deploy_quadlet_and_config_are_valid() {
-    use bt_config::{ApiConfigResolved, ApiListeners, IpFamilies};
-
-    let root = workspace_root();
-
+fn validate_btindexer_container(root: &Path) {
     let container_unit = read_utf8_bom_free_lf(
         &root.join("deploy/btindexer.container"),
         "deploy/btindexer.container",
@@ -1083,15 +1078,202 @@ fn static_deploy_quadlet_and_config_are_valid() {
         "StopTimeout=30",
         "TimeoutStopSec=45",
         "HealthInterval=7m",
-        "Volume=%h/.local/state/btindexer:/var/lib/btindexer:Z",
-        "Volume=%h/.config/btindexer:/etc/btindexer:ro,Z",
-        "Volume=%t/btindexer:/run/btindexer:Z",
+        "Volume=%h/.local/state/btindexer:/var/lib/btindexer:z",
+        "Volume=%h/.config/btindexer:/etc/btindexer:ro,z",
+        "Volume=%t/btindexer:/run/btindexer:z",
     ] {
         assert!(
             unit_lines.contains(&required_line),
             "deploy/btindexer.container missing exact line: {required_line}"
         );
     }
+
+    for line in &unit_lines {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        for shared_path in [
+            "%h/.local/state/btindexer",
+            "%h/.config/btindexer",
+            "%t/btindexer",
+        ] {
+            if trimmed.starts_with("Volume=") && trimmed.contains(shared_path) {
+                assert!(
+                    !trimmed.contains(":Z"),
+                    "shared path {shared_path} must use :z, not :Z, in: {trimmed}"
+                );
+            }
+        }
+    }
+}
+
+fn validate_vm_image_version(unit_lines: &[&str]) {
+    let image_line = unit_lines
+        .iter()
+        .copied()
+        .find(|l| l.starts_with("Image="))
+        .expect("deploy/btindexer-vm.container missing Image= line");
+    assert_eq!(
+        image_line,
+        "Image=docker.io/victoriametrics/victoria-metrics:v1.158.0"
+    );
+
+    let tag = image_line
+        .rsplit_once(':')
+        .map(|(_, t)| t)
+        .expect("Image= must carry an explicit semver tag");
+    assert_ne!(tag, "latest", "Image tag must not be :latest");
+    let semver_raw = tag
+        .strip_prefix('v')
+        .unwrap_or_else(|| panic!("Image tag must start with 'v': {tag}"));
+    let mut parts = semver_raw.split('.');
+    let major: u64 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("invalid major version in tag {tag}"));
+    let minor: u64 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("invalid minor version in tag {tag}"));
+    let patch: u64 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("invalid patch version in tag {tag}"));
+    assert!(
+        parts.next().is_none(),
+        "unexpected extra tag segments: {tag}"
+    );
+    let _ = patch;
+    assert!(
+        (major, minor) >= (1, 148),
+        "VictoriaMetrics tag {tag} must be >= v1.148.0 for __unix_socket__ support"
+    );
+}
+
+fn validate_btindexer_vm_container(root: &Path) {
+    let vm_unit = read_utf8_bom_free_lf(
+        &root.join("deploy/btindexer-vm.container"),
+        "deploy/btindexer-vm.container",
+    );
+    let vm_lines: Vec<&str> = vm_unit.lines().collect();
+
+    validate_vm_image_version(&vm_lines);
+
+    for required_line in [
+        "ContainerName=btindexer-vm",
+        "PublishPort=127.0.0.1:38428:8428",
+        "UserNS=keep-id:uid=10001,gid=10001",
+        "User=10001",
+        "Group=10001",
+        "ReadOnly=true",
+        "NoNewPrivileges=true",
+        "DropCapability=all",
+        "StopSignal=SIGTERM",
+        "StopTimeout=30",
+        "TimeoutStopSec=45",
+        "Volume=%h/.local/state/btindexer/metrics:/victoria-metrics-data:z",
+        "Volume=%h/.config/btindexer:/etc/btindexer:ro,z",
+        "Volume=%t/btindexer:/run/btindexer:z",
+        "ExecStartPre=/usr/bin/mkdir -p %h/.local/state/btindexer/metrics %h/.config/btindexer %t/btindexer",
+    ] {
+        assert!(
+            vm_lines.contains(&required_line),
+            "deploy/btindexer-vm.container missing exact line: {required_line}"
+        );
+    }
+
+    let active_lines: Vec<&str> = vm_lines
+        .iter()
+        .copied()
+        .map(str::trim_start)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+
+    assert!(
+        !active_lines.contains(&"Network=host"),
+        "deploy/btindexer-vm.container must not set Network=host"
+    );
+
+    let publish_ports: Vec<&&str> = active_lines
+        .iter()
+        .filter(|l| l.starts_with("PublishPort="))
+        .collect();
+    assert!(!publish_ports.is_empty(), "PublishPort= must be present");
+    for port_line in publish_ports {
+        assert!(
+            port_line.starts_with("PublishPort=127.0.0.1:")
+                || port_line.starts_with("PublishPort=[::1]:"),
+            "every PublishPort= must bind strictly to loopback, found: {port_line}"
+        );
+    }
+
+    assert!(
+        !active_lines
+            .iter()
+            .any(|l| l.starts_with("Volume=") && l.contains(":Z")),
+        "deploy/btindexer-vm.container must not use :Z mounts"
+    );
+
+    let exec_line = active_lines
+        .iter()
+        .copied()
+        .find(|l| l.starts_with("Exec="))
+        .expect("deploy/btindexer-vm.container missing Exec= line");
+    for flag in [
+        "-storageDataPath=/victoria-metrics-data",
+        "-promscrape.config=/etc/btindexer/vm-scrape.yml",
+        "-retentionPeriod=90d",
+        "-httpListenAddr=:8428",
+        "-memory.allowedBytes=256MB",
+    ] {
+        assert!(
+            exec_line.contains(flag),
+            "deploy/btindexer-vm.container Exec= missing flag {flag}: {exec_line}"
+        );
+    }
+
+    let stop_timeout: u64 = active_lines
+        .iter()
+        .find_map(|l| l.strip_prefix("StopTimeout="))
+        .and_then(|v| v.parse().ok())
+        .expect("valid StopTimeout");
+    let timeout_stop_sec: u64 = active_lines
+        .iter()
+        .find_map(|l| l.strip_prefix("TimeoutStopSec="))
+        .and_then(|v| v.parse().ok())
+        .expect("valid TimeoutStopSec");
+    assert!(
+        stop_timeout < timeout_stop_sec,
+        "StopTimeout ({stop_timeout}) must be strictly less than TimeoutStopSec ({timeout_stop_sec})"
+    );
+}
+
+fn validate_vm_scrape_yml(root: &Path) {
+    let scrape_yml =
+        read_utf8_bom_free_lf(&root.join("deploy/vm-scrape.yml"), "deploy/vm-scrape.yml");
+    for required_fragment in [
+        "scrape_interval: 30s",
+        "scrape_timeout: 5s",
+        "metrics_path: /metrics",
+        "__unix_socket__: '/run/btindexer/api.sock'",
+    ] {
+        assert!(
+            scrape_yml.contains(required_fragment),
+            "deploy/vm-scrape.yml missing required fragment: {required_fragment}"
+        );
+    }
+}
+
+#[test]
+fn static_deploy_quadlet_and_config_are_valid() {
+    use bt_config::{ApiConfigResolved, ApiListeners, IpFamilies};
+
+    let root = workspace_root();
+
+    validate_btindexer_container(root);
+    validate_btindexer_vm_container(root);
+    validate_vm_scrape_yml(root);
 
     let starter_cfg = read_utf8_bom_free_lf(
         &root.join("deploy/btindexer.textproto"),

@@ -29,12 +29,12 @@ StopTimeout=30
 
 # Persistent storage, read-only config directory (directory mount survives atomic
 # editor renames), and runtime directory for the Unix domain socket.
-# `:Z` sets private SELinux labels on SELinux-enforcing hosts (ignored as a no-op
-# when SELinux is disabled, e.g. default Debian). Use `:z` instead if another
-# container also mounts the same directory on an SELinux host.
-Volume=%h/.local/state/btindexer:/var/lib/btindexer:Z
-Volume=%h/.config/btindexer:/etc/btindexer:ro,Z
-Volume=%t/btindexer:/run/btindexer:Z
+# `:z` sets shared SELinux labels so `btindexer-vm.container` can share
+# `%h/.local/state/btindexer/metrics`, `%h/.config/btindexer`, and `%t/btindexer`
+# on SELinux-enforcing hosts (ignored as a no-op on non-SELinux hosts like Debian).
+Volume=%h/.local/state/btindexer:/var/lib/btindexer:z
+Volume=%h/.config/btindexer:/etc/btindexer:ro,z
+Volume=%t/btindexer:/run/btindexer:z
 
 # Optional split storage (e.g. HDD metadata.db + SSD derived/):
 # Volume=/mnt/ssd/btindexer-derived:/var/lib/btindexer-derived:Z

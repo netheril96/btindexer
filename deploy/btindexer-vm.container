@@ -1,0 +1,46 @@
+[Unit]
+Description=VictoriaMetrics time-series scraper for btindexer
+After=btindexer.service
+Wants=btindexer.service
+
+[Container]
+ContainerName=btindexer-vm
+Image=docker.io/victoriametrics/victoria-metrics:v1.158.0
+Exec=-storageDataPath=/victoria-metrics-data -promscrape.config=/etc/btindexer/vm-scrape.yml -retentionPeriod=90d -httpListenAddr=:8428 -memory.allowedBytes=256MB
+
+# Loopback-only UI/API on non-default host port 38428 (avoids colliding with standard 8428;
+# accessible via SSH tunnel, never exposed on LAN/WAN).
+# No Network=host needed: scrapes btindexer natively over the mounted Unix domain socket.
+PublishPort=127.0.0.1:38428:8428
+
+# Match btindexer's UID/GID mapping so VictoriaMetrics runs non-root inside the container
+# while matching the host owner of 0600 /run/btindexer/api.sock and TSDB data.
+UserNS=keep-id:uid=10001,gid=10001
+User=10001
+Group=10001
+
+# Hardening (v1.158.0 image does not ship curl; check http://127.0.0.1:38428/health from host)
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=all
+
+# Optional hard cgroup memory limit (note: -memory.allowedBytes only caps internal VM caches):
+# PodmanArgs=--memory=512m
+
+StopSignal=SIGTERM
+StopTimeout=30
+
+# Persistent TSDB under %h/.local/state/btindexer/metrics, shared read-only config dir,
+# and shared runtime dir containing btindexer's api.sock (`:z` for SELinux sharing).
+Volume=%h/.local/state/btindexer/metrics:/victoria-metrics-data:z
+Volume=%h/.config/btindexer:/etc/btindexer:ro,z
+Volume=%t/btindexer:/run/btindexer:z
+
+[Service]
+ExecStartPre=/usr/bin/mkdir -p %h/.local/state/btindexer/metrics %h/.config/btindexer %t/btindexer
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=45
+
+[Install]
+WantedBy=default.target
