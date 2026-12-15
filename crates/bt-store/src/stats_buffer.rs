@@ -11,6 +11,14 @@ use crate::types::{SwarmStats, TorrentId, apply_passive_delta, decay_activity};
 /// Hard cap on distinct dirty [`TorrentId`] entries buffered in [`SwarmStatsBuffer`].
 pub const MAX_DIRTY_STATS_ENTRIES: usize = 100_000;
 
+/// High-water fill percentage (`80%`) at which callers should trigger an early async flush.
+///
+/// Triggering a flush at `80%` of `max_dirty_entries` gives background flushing headroom to drain
+/// pending deltas to Fjall before hitting the `100%` hard cap (`MAX_DIRTY_STATS_ENTRIES`), where
+/// [`SwarmStatsBuffer::record_passive_hit`] begins dropping brand-new keys.
+pub const STATS_FLUSH_HIGH_WATER_PERCENT: usize = 80;
+const _: () = assert!(STATS_FLUSH_HIGH_WATER_PERCENT > 0 && STATS_FLUSH_HIGH_WATER_PERCENT <= 100);
+
 const DROP_WARN_INTERVAL: u64 = 10_000;
 
 /// Narrow persistence seam for [`SwarmStatsBuffer`] flush and live merged reads.
@@ -210,6 +218,28 @@ impl SwarmStatsBuffer {
             ),
             ..merged
         }))
+    }
+
+    /// Returns the high-water dirty entry count at which [`Self::needs_flush`] becomes `true`.
+    ///
+    /// Returns `0` when `max_dirty_entries == 0`; otherwise computes `80%` of `max_dirty_entries`
+    /// without overflow (`>= 1` whenever `max_dirty_entries > 0`).
+    #[must_use]
+    pub const fn flush_threshold(&self) -> usize {
+        if self.max_dirty_entries == 0 {
+            return 0;
+        }
+        let threshold = (self.max_dirty_entries / 100) * STATS_FLUSH_HIGH_WATER_PERCENT
+            + ((self.max_dirty_entries % 100) * STATS_FLUSH_HIGH_WATER_PERCENT) / 100;
+        if threshold == 0 { 1 } else { threshold }
+    }
+
+    /// Returns `true` when the buffer has reached or exceeded its high-water [`Self::flush_threshold`].
+    ///
+    /// Always returns `false` when `max_dirty_entries == 0`.
+    #[must_use]
+    pub fn needs_flush(&self) -> bool {
+        self.max_dirty_entries > 0 && self.dirty_len() >= self.flush_threshold()
     }
 
     /// Returns the number of distinct dirty [`TorrentId`] entries currently buffered.
@@ -544,5 +574,98 @@ mod tests {
         assert_eq!(live.passive_hits_total, 3);
         // 2_000 decayed 1 day -> 1_000, + 1_000 -> 2_000, then read-decayed 1 more day -> 1_000.
         assert_eq!(live.recent_activity_milli, 1_000);
+    }
+
+    #[test]
+    fn flush_threshold_exact_boundaries_and_overflow_safety() {
+        assert_eq!(
+            SwarmStatsBuffer::with_max_dirty_entries(0).flush_threshold(),
+            0
+        );
+        assert_eq!(
+            SwarmStatsBuffer::with_max_dirty_entries(1).flush_threshold(),
+            1
+        );
+        assert_eq!(
+            SwarmStatsBuffer::with_max_dirty_entries(2).flush_threshold(),
+            1
+        );
+        assert_eq!(
+            SwarmStatsBuffer::with_max_dirty_entries(5).flush_threshold(),
+            4
+        );
+        assert_eq!(
+            SwarmStatsBuffer::with_max_dirty_entries(10).flush_threshold(),
+            8
+        );
+        assert_eq!(
+            SwarmStatsBuffer::with_max_dirty_entries(MAX_DIRTY_STATS_ENTRIES).flush_threshold(),
+            80_000
+        );
+        let max_threshold = SwarmStatsBuffer::with_max_dirty_entries(usize::MAX).flush_threshold();
+        let expected_max_threshold = usize::try_from(
+            (u128::try_from(usize::MAX).expect("fits")
+                * u128::try_from(STATS_FLUSH_HIGH_WATER_PERCENT).expect("fits"))
+                / 100,
+        )
+        .expect("fits");
+        assert!(max_threshold > 0);
+        assert!(max_threshold < usize::MAX);
+        assert_eq!(max_threshold, expected_max_threshold);
+    }
+
+    #[test]
+    fn needs_flush_tracks_high_water_and_flush_success_or_failure() {
+        let backend = FakeStatsBackend::default();
+
+        // Zero capacity disables buffering and never requests flush.
+        let zero_buf = SwarmStatsBuffer::with_max_dirty_entries(0);
+        assert!(!zero_buf.needs_flush());
+        assert!(zero_buf.record_passive_hit(tid(1), 1_000));
+        assert_eq!(zero_buf.dirty_len(), 0);
+        assert!(!zero_buf.needs_flush());
+
+        // max_dirty_entries = 5 -> flush_threshold = 4.
+        let buf = SwarmStatsBuffer::with_max_dirty_entries(5);
+        assert_eq!(buf.flush_threshold(), 4);
+        assert!(!buf.needs_flush());
+
+        for i in 1_u64..=3 {
+            assert!(!buf.record_passive_hit(tid(i), 1_000));
+            assert!(!buf.needs_flush());
+        }
+
+        // Repeated hits on existing keys do not increase dirty_len or trigger needs_flush.
+        assert!(!buf.record_passive_hit(tid(1), 2_000));
+        assert!(!buf.record_passive_hit(tid(2), 2_000));
+        assert_eq!(buf.dirty_len(), 3);
+        assert!(!buf.needs_flush());
+
+        // 4th distinct key reaches flush_threshold (4) while record_passive_hit stays false (< 5).
+        assert!(!buf.record_passive_hit(tid(4), 2_000));
+        assert_eq!(buf.dirty_len(), 4);
+        assert!(buf.needs_flush());
+
+        // 5th distinct key exceeds flush_threshold (limit + 1) and hits hard capacity (5).
+        assert!(buf.record_passive_hit(tid(5), 2_000));
+        assert_eq!(buf.dirty_len(), 5);
+        assert!(buf.needs_flush());
+
+        // 6th distinct key is dropped at hard capacity while keeping needs_flush == true.
+        assert!(buf.record_passive_hit(tid(6), 2_000));
+        assert_eq!(buf.dropped_updates(), 1);
+        assert_eq!(buf.dirty_len(), 5);
+        assert!(buf.needs_flush());
+
+        // Failed flush re-merges deltas and preserves needs_flush == true.
+        backend.fail_next_put.store(true, Ordering::SeqCst);
+        assert!(buf.flush(&backend).is_err());
+        assert_eq!(buf.dirty_len(), 5);
+        assert!(buf.needs_flush());
+
+        // Successful flush drains buffer and resets needs_flush back to false.
+        assert_eq!(buf.flush(&backend).expect("flush"), 5);
+        assert_eq!(buf.dirty_len(), 0);
+        assert!(!buf.needs_flush());
     }
 }

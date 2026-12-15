@@ -729,6 +729,13 @@ impl TorrentStore {
         self.triage_cache.release_in_flight(hash)
     }
 
+    /// Returns `true` when [`SwarmStatsBuffer`] has reached or exceeded its high-water flush
+    /// threshold (`80%` of capacity), checked in `O(1)` with zero I/O.
+    #[must_use]
+    pub fn stats_buffer_needs_flush(&self) -> bool {
+        self.stats_buffer.needs_flush()
+    }
+
     /// Flushes dirty passive swarm stats deltas from [`SwarmStatsBuffer`] to Fjall.
     ///
     /// # Errors
@@ -3287,5 +3294,57 @@ mod tests {
             ro.lookup_by_v1(v1_hash(99), 2_000, &cancelled),
             Err(StoreError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn stats_buffer_needs_flush_tracks_high_water_threshold_and_resets_on_flush() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = test_storage_cfg(tmp.path());
+        let (mut store, _) = TorrentStore::open(&cfg).expect("open fresh store");
+
+        assert!(!store.stats_buffer_needs_flush());
+
+        // Override capacity in-module so we can deterministically exercise the 80% threshold (4/5).
+        store.stats_buffer = SwarmStatsBuffer::with_max_dirty_entries(5);
+        assert!(!store.stats_buffer_needs_flush());
+
+        let v1s: Vec<InfoHashV1> = (1_u8..=4).map(v1_hash).collect();
+        let records: Vec<NewTorrentRecord> = v1s
+            .iter()
+            .enumerate()
+            .map(|(idx, &v1)| make_record(InfoHash::V1(v1), &format!("stats-t-{idx}"), 1_000))
+            .collect();
+        let outcome = store.persist_batch(&records).expect("persist");
+        assert_eq!(outcome.inserted.len(), 4);
+
+        let dht_hashes: Vec<DhtHash> = v1s.iter().map(InfoHashV1::to_dht_hash).collect();
+
+        // 3 distinct known hits -> below threshold (4) -> false.
+        let decisions_3 = store
+            .triage_batch(&dht_hashes[..3], 2_000)
+            .expect("triage 3");
+        assert!(
+            decisions_3
+                .iter()
+                .all(|(_, d)| matches!(d, TriageDecision::SkipKnown(_)))
+        );
+        assert!(!store.stats_buffer_needs_flush());
+
+        // Repeated hits on already-dirty keys stay below threshold -> false.
+        store
+            .triage_batch(&dht_hashes[..3], 2_001)
+            .expect("repeat 3");
+        assert!(!store.stats_buffer_needs_flush());
+
+        // 4th distinct known hit reaches flush_threshold (4) -> true.
+        let decisions_4 = store
+            .triage_batch(&dht_hashes[3..4], 2_002)
+            .expect("triage 4");
+        assert!(matches!(decisions_4[0].1, TriageDecision::SkipKnown(_)));
+        assert!(store.stats_buffer_needs_flush());
+
+        // Flushing drains dirty entries and immediately resets stats_buffer_needs_flush() to false.
+        assert_eq!(store.flush_stats().expect("flush_stats"), 4);
+        assert!(!store.stats_buffer_needs_flush());
     }
 }

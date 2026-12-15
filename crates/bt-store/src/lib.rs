@@ -21,7 +21,9 @@ pub use sqlite::{
     BackfillCancellation, BackfillOutcome, CURRENT_SCHEMA_VERSION, MetadataDbStats, PreparedAppend,
     SqliteMetadataReader, SqliteMetadataStore, WalCheckpointStats,
 };
-pub use stats_buffer::{MAX_DIRTY_STATS_ENTRIES, SwarmStatsBackend, SwarmStatsBuffer};
+pub use stats_buffer::{
+    MAX_DIRTY_STATS_ENTRIES, STATS_FLUSH_HIGH_WATER_PERCENT, SwarmStatsBackend, SwarmStatsBuffer,
+};
 pub use store::{
     OpenReport, PersistBatchOutcome, ReadOnlyLookupStore, RebuildStats, StoreLock, StoreStats,
     TorrentStore, TorrentWithStats, TriageDecision, inspect_derived_watermark, lookup_offline_v1,
