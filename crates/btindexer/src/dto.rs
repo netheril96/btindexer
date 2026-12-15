@@ -88,6 +88,17 @@ pub enum ServerMode {
     SearchOnly,
 }
 
+impl ServerMode {
+    /// Returns the stable `snake_case` identifier for this server mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Daemon => "daemon",
+            Self::SearchOnly => "search_only",
+        }
+    }
+}
+
 /// Permanent SQLite and derived Fjall storage metrics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreStatsDto {
@@ -650,11 +661,7 @@ fn write_crawler_stats(out: &mut String, crawler: CrawlerStatsDto) {
 #[must_use]
 pub fn format_stats_text(stats: &StatsDto) -> String {
     let mut out = String::with_capacity(512);
-    let mode_label = match stats.mode {
-        ServerMode::Daemon => "daemon",
-        ServerMode::SearchOnly => "search_only",
-    };
-    let _ = writeln!(out, "Mode: {mode_label}");
+    let _ = writeln!(out, "Mode: {}", stats.mode.as_str());
     write_store_stats(&mut out, &stats.store);
 
     if let Some(dht) = stats.dht {

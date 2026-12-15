@@ -26,6 +26,7 @@ use tokio::sync::watch;
 use crate::cli::{LookupHash, parse_lookup_hash};
 use crate::dto::{ApiErrorDto, HealthDto, StatsDto, TorrentDto};
 use crate::error::{ApiError, LookupError};
+use crate::metrics::{CONTENT_TYPE_PROMETHEUS, render_prometheus_metrics};
 
 const CONTENT_TYPE_NDJSON: &str = "application/x-ndjson";
 const STREAM_ERROR_NDJSON: &[u8] = br#"{"error":"search stream failed","code":"stream_error"}
@@ -43,7 +44,7 @@ pub trait LookupService: Send + Sync + 'static {
     ) -> ServiceFuture<'_, Result<Option<TorrentWithStats>, LookupError>>;
 }
 
-/// Narrow asynchronous metrics-snapshot boundary for `GET /v1/stats`.
+/// Narrow asynchronous metrics-snapshot boundary for `GET /v1/stats` and `GET /metrics`.
 pub trait StatsService: Send + Sync + 'static {
     /// Collects a point-in-time [`StatsDto`] snapshot.
     fn snapshot(&self) -> ServiceFuture<'_, Result<StatsDto, ApiError>>;
@@ -287,6 +288,24 @@ async fn stats_handler(State(state): State<ApiState>) -> Response {
     }
 }
 
+async fn metrics_handler(State(state): State<ApiState>) -> Response {
+    match state.stats.snapshot().await {
+        Ok(snapshot) => (
+            StatusCode::OK,
+            [(
+                CONTENT_TYPE,
+                HeaderValue::from_static(CONTENT_TYPE_PROMETHEUS),
+            )],
+            render_prometheus_metrics(&snapshot),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "metrics snapshot failed");
+            internal_error_response()
+        }
+    }
+}
+
 async fn healthz_handler(State(state): State<ApiState>) -> Response {
     match state.health.check().await {
         Ok(()) => (StatusCode::OK, Json(HealthDto { status: "ok" })).into_response(),
@@ -307,6 +326,7 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/v1/search", get(search_handler))
         .route("/v1/torrents/{hash}", get(lookup_torrent_handler))
         .route("/v1/stats", get(stats_handler))
+        .route("/metrics", get(metrics_handler))
         .route("/healthz", get(healthz_handler))
         .fallback(not_found_handler)
         .layer(middleware::from_fn(security_headers_middleware))
@@ -554,16 +574,21 @@ mod tests {
         String::from_utf8(bytes.to_vec()).expect("utf8 body")
     }
 
-    async fn send_get(router: Router, uri: &str) -> Response {
+    async fn send_method(router: Router, method: axum::http::Method, uri: &str) -> Response {
         router
             .oneshot(
                 Request::builder()
+                    .method(method)
                     .uri(uri)
                     .body(Body::empty())
                     .expect("request"),
             )
             .await
             .expect("router response")
+    }
+
+    async fn send_get(router: Router, uri: &str) -> Response {
+        send_method(router, axum::http::Method::GET, uri).await
     }
 
     #[tokio::test]
@@ -882,6 +907,91 @@ mod tests {
         assert_security_headers(&stats_500);
         let stats_body = response_text(stats_500).await;
         assert!(!stats_body.contains("secret-db-path"));
+    }
+
+    #[tokio::test]
+    async fn metrics_route_serves_prometheus_text_head_method_not_allowed_and_sanitized_500() {
+        let state_for_get = || {
+            test_state(
+                Arc::new(FakeSearch::with_hits(Vec::new())),
+                Arc::new(FakeLookup::new(Ok(None))),
+                Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
+                Arc::new(FakeHealth { healthy: true }),
+            )
+            .0
+        };
+
+        // GET /metrics -> 200 with Prometheus 0.0.4 media type and security headers
+        let get_resp = send_get(build_router(state_for_get()), "/metrics").await;
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        assert_eq!(
+            get_resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some(CONTENT_TYPE_PROMETHEUS)
+        );
+        assert_security_headers(&get_resp);
+        let body = response_text(get_resp).await;
+        assert!(body.ends_with('\n'));
+        assert!(body.contains("# HELP btindexer_mode_info "));
+        assert!(body.contains("# TYPE btindexer_mode_info gauge"));
+        assert!(body.contains("btindexer_mode_info{mode=\"search_only\"} 1"));
+        assert!(body.contains("btindexer_store_torrents 10"));
+
+        // HEAD /metrics -> 200 with matching headers and empty body
+        let head_resp = send_method(
+            build_router(state_for_get()),
+            axum::http::Method::HEAD,
+            "/metrics",
+        )
+        .await;
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_eq!(
+            head_resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some(CONTENT_TYPE_PROMETHEUS)
+        );
+        assert_security_headers(&head_resp);
+        assert_eq!(response_text(head_resp).await, "");
+
+        // POST /metrics -> 405 Method Not Allowed with security headers
+        let post_resp = send_method(
+            build_router(state_for_get()),
+            axum::http::Method::POST,
+            "/metrics",
+        )
+        .await;
+        assert_eq!(post_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_security_headers(&post_resp);
+
+        // GET /metrics on snapshot error -> sanitized 500 JSON (no internal path or Prometheus headers)
+        let (state_err, _tx_err) = test_state(
+            Arc::new(FakeSearch::with_hits(Vec::new())),
+            Arc::new(FakeLookup::new(Ok(None))),
+            Arc::new(FakeStats::new(Err(ApiError::Internal(
+                "secret-db-path".to_owned(),
+            )))),
+            Arc::new(FakeHealth { healthy: true }),
+        );
+        let err_resp = send_get(build_router(state_err), "/metrics").await;
+        assert_eq!(err_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            err_resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_security_headers(&err_resp);
+        let err_body = response_text(err_resp).await;
+        assert!(!err_body.contains("secret-db-path"));
+        assert!(!err_body.contains("# HELP"));
+        assert!(!err_body.contains("# TYPE"));
+        let err_json: ApiErrorDto = serde_json::from_str(&err_body).expect("ApiErrorDto json");
+        assert_eq!(err_json.code, "internal_error");
     }
 
     #[tokio::test]

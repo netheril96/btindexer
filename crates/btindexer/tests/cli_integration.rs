@@ -370,7 +370,11 @@ fn send_http_request_uds(path: &Path, req: &str) -> std::io::Result<String> {
 }
 
 #[cfg(unix)]
-fn uds_get_body(uds_path: &Path, path_and_query: &str, expected_status: &str) -> String {
+fn uds_get_response(
+    uds_path: &Path,
+    path_and_query: &str,
+    expected_status: &str,
+) -> (String, String) {
     let req =
         format!("GET {path_and_query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     let resp = send_http_request_uds(uds_path, &req).expect("UDS GET");
@@ -378,10 +382,54 @@ fn uds_get_body(uds_path: &Path, path_and_query: &str, expected_status: &str) ->
         resp.starts_with(expected_status),
         "expected {expected_status} for {path_and_query}, got:\n{resp}"
     );
-    let (_, body) = resp
+    let (headers, body) = resp
         .split_once("\r\n\r\n")
         .expect("HTTP headers/body separator");
-    body.to_owned()
+    (headers.to_owned(), body.to_owned())
+}
+
+#[cfg(unix)]
+fn uds_get_body(uds_path: &Path, path_and_query: &str, expected_status: &str) -> String {
+    uds_get_response(uds_path, path_and_query, expected_status).1
+}
+
+#[cfg(unix)]
+fn assert_uds_search_only_metrics(uds_path: &Path) {
+    let (metrics_headers, metrics_body) = uds_get_response(uds_path, "/metrics", "HTTP/1.1 200 OK");
+    let metrics_headers_lower = metrics_headers.to_ascii_lowercase();
+    assert!(
+        metrics_headers_lower.contains(&format!(
+            "content-type: {}",
+            btindexer::CONTENT_TYPE_PROMETHEUS
+        )),
+        "missing Prometheus content-type header in:\n{metrics_headers}"
+    );
+    assert!(
+        metrics_headers_lower.contains("x-content-type-options: nosniff"),
+        "missing nosniff header in:\n{metrics_headers}"
+    );
+    assert!(
+        metrics_headers_lower.contains("cache-control: no-store"),
+        "missing no-store header in:\n{metrics_headers}"
+    );
+    assert!(
+        metrics_body.contains("btindexer_mode_info{mode=\"search_only\"} 1"),
+        "missing mode_info in:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("btindexer_store_torrents 2"),
+        "missing store_torrents in:\n{metrics_body}"
+    );
+    for forbidden in [
+        "btindexer_dht_",
+        "btindexer_metainfo_",
+        "btindexer_crawler_",
+    ] {
+        assert!(
+            !metrics_body.contains(forbidden),
+            "search-only /metrics must omit {forbidden}:\n{metrics_body}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -464,6 +512,9 @@ fn bin_live_serve_search_only_tcp_and_uds_handles_sigterm_cleanly() {
     assert_eq!(stats_json["store"]["torrent_count"], 2);
     assert_eq!(stats_json["store"]["max_id"], 2);
     assert_eq!(stats_json["store"]["derived_locked"], false);
+
+    // Query /metrics over UDS and verify Prometheus exposition format, headers, and search-only omission.
+    assert_uds_search_only_metrics(&uds_path);
 
     // Query /v1/torrents/{v1}, /v1/torrents/{v2}, and missing hash over UDS.
     let v1_body = uds_get_body(

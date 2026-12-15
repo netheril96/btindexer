@@ -7,6 +7,7 @@ pub mod cli;
 pub mod dto;
 pub mod error;
 pub mod logging;
+pub mod metrics;
 pub mod server;
 #[cfg(unix)]
 pub mod uds;
@@ -26,6 +27,7 @@ pub use dto::{
 };
 pub use error::{ApiError, AppError, LookupError, ParseHashError};
 pub use logging::init_logging;
+pub use metrics::{CONTENT_TYPE_PROMETHEUS, render_prometheus_metrics};
 pub use server::{ApiServer, ApiServerHandle, BoundApiListeners};
 #[cfg(unix)]
 pub use uds::{UnixSocketGuard, bind_unix_listener};
