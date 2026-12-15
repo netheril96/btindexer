@@ -1182,7 +1182,6 @@ fn validate_btindexer_vm_container(root: &Path) {
 
     for required_line in [
         "ContainerName=btindexer-vm",
-        "PublishPort=127.0.0.1:38428:8428",
         "UserNS=keep-id:uid=10001,gid=10001",
         "User=10001",
         "Group=10001",
@@ -1196,6 +1195,7 @@ fn validate_btindexer_vm_container(root: &Path) {
         "Volume=%h/.config/btindexer:/etc/btindexer:ro,z",
         "Volume=%t/btindexer:/run/btindexer:z",
         "ExecStartPre=/usr/bin/mkdir -p %h/.local/state/btindexer/metrics %h/.config/btindexer %t/btindexer",
+        "ExecStartPre=/usr/bin/rm -f %t/btindexer/metrics.sock",
     ] {
         assert!(
             vm_lines.contains(&required_line),
@@ -1219,14 +1219,10 @@ fn validate_btindexer_vm_container(root: &Path) {
         .iter()
         .filter(|l| l.starts_with("PublishPort="))
         .collect();
-    assert!(!publish_ports.is_empty(), "PublishPort= must be present");
-    for port_line in publish_ports {
-        assert!(
-            port_line.starts_with("PublishPort=127.0.0.1:")
-                || port_line.starts_with("PublishPort=[::1]:"),
-            "every PublishPort= must bind strictly to loopback, found: {port_line}"
-        );
-    }
+    assert!(
+        publish_ports.is_empty(),
+        "deploy/btindexer-vm.container must not publish TCP ports when using UDS: {publish_ports:?}"
+    );
 
     assert!(
         !active_lines
@@ -1244,7 +1240,7 @@ fn validate_btindexer_vm_container(root: &Path) {
         "-storageDataPath=/victoria-metrics-data",
         "-promscrape.config=/etc/btindexer/vm-scrape.yml",
         "-retentionPeriod=90d",
-        "-httpListenAddr=:8428",
+        "-httpListenAddr=unix:/run/btindexer/metrics.sock",
         "-memory.allowedBytes=256MB",
     ] {
         assert!(

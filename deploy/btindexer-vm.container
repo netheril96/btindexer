@@ -6,20 +6,19 @@ Wants=btindexer.service
 [Container]
 ContainerName=btindexer-vm
 Image=docker.io/victoriametrics/victoria-metrics:v1.158.0
-Exec=-storageDataPath=/victoria-metrics-data -promscrape.config=/etc/btindexer/vm-scrape.yml -retentionPeriod=90d -httpListenAddr=:8428 -memory.allowedBytes=256MB
+Exec=-storageDataPath=/victoria-metrics-data -promscrape.config=/etc/btindexer/vm-scrape.yml -retentionPeriod=90d -httpListenAddr=unix:/run/btindexer/metrics.sock -memory.allowedBytes=256MB
 
-# Loopback-only UI/API on non-default host port 38428 (avoids colliding with standard 8428;
-# accessible via SSH tunnel, never exposed on LAN/WAN).
-# No Network=host needed: scrapes btindexer natively over the mounted Unix domain socket.
-PublishPort=127.0.0.1:38428:8428
+# UDS-only UI/API on /run/btindexer/metrics.sock (mounted from %t/btindexer on host).
+# Zero published TCP ports and no Network=host; forward over SSH UDS forwarding for vmui.
+# Also scrapes btindexer natively over /run/btindexer/api.sock.
 
 # Match btindexer's UID/GID mapping so VictoriaMetrics runs non-root inside the container
-# while matching the host owner of 0600 /run/btindexer/api.sock and TSDB data.
+# while matching the host owner of 0600 /run/btindexer/api.sock, metrics.sock, and TSDB data.
 UserNS=keep-id:uid=10001,gid=10001
 User=10001
 Group=10001
 
-# Hardening (v1.158.0 image does not ship curl; check http://127.0.0.1:38428/health from host)
+# Hardening (v1.158.0 image does not ship curl; query %t/btindexer/metrics.sock from host)
 ReadOnly=true
 NoNewPrivileges=true
 DropCapability=all
@@ -38,6 +37,7 @@ Volume=%t/btindexer:/run/btindexer:z
 
 [Service]
 ExecStartPre=/usr/bin/mkdir -p %h/.local/state/btindexer/metrics %h/.config/btindexer %t/btindexer
+ExecStartPre=/usr/bin/rm -f %t/btindexer/metrics.sock
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=45

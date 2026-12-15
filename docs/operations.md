@@ -119,15 +119,15 @@ cp deploy/vm-scrape.yml ~/.config/btindexer/vm-scrape.yml
 cp deploy/btindexer-vm.container ~/.config/containers/systemd/btindexer-vm.container
 systemctl --user daemon-reload
 systemctl --user start btindexer-vm.service
-curl -fsS http://127.0.0.1:38428/health
+curl -fsS --unix-socket "$XDG_RUNTIME_DIR/btindexer/metrics.sock" http://localhost/health
 ```
 
 - As with `btindexer.service`, do not run `systemctl --user enable` on `btindexer-vm.service` (Quadlet applies `[Install] WantedBy=default.target` automatically during `daemon-reload`).
-- **Storage & resource bounds:** TSDB data persists under `~/.local/state/btindexer/metrics` (`-retentionPeriod=90d`), while `UserNS=keep-id:uid=10001,gid=10001` + `User=10001` + `Group=10001` preserves owner-only `0600` access to `api.sock`. `-memory.allowedBytes=256MB` caps VictoriaMetrics's internal caches; uncomment `# PodmanArgs=--memory=512m` in `btindexer-vm.container` to enforce a hard cgroup memory limit.
-- **SSH-tunneled `vmui` access:** `PublishPort=127.0.0.1:38428:8428` binds strictly to host loopback (avoiding collisions with standard port `8428` and never exposing `vmui` or `/api/v1/write` on LAN/WAN). Forward it locally over SSH and open `http://127.0.0.1:38428/vmui`:
+- **Storage & resource bounds:** TSDB data persists under `~/.local/state/btindexer/metrics` (`-retentionPeriod=90d`), while `UserNS=keep-id:uid=10001,gid=10001` + `User=10001` + `Group=10001` preserves owner-only `0600` access to `api.sock` (and keeps `metrics.sock` + TSDB owned by your host user inside mode-`0700` `$XDG_RUNTIME_DIR`). `-memory.allowedBytes=256MB` caps VictoriaMetrics's internal caches; uncomment `# PodmanArgs=--memory=512m` in `btindexer-vm.container` to enforce a hard cgroup memory limit.
+- **UDS-only UI & SSH-tunneled `vmui` access:** VictoriaMetrics listens solely over Unix domain socket (`-httpListenAddr=unix:/run/btindexer/metrics.sock`, exposed on the host as `$XDG_RUNTIME_DIR/btindexer/metrics.sock`) with zero published TCP ports, so `vmui` and `/api/v1/write` are never reachable on LAN/WAN. Forward your local port over SSH stream-local forwarding (replace `<uid>` with the remote `id -u`, e.g. `1001`) and open `http://127.0.0.1:38428/vmui`:
 
 ```sh
-ssh -L 38428:127.0.0.1:38428 <host>
+ssh -L 38428:/run/user/<uid>/btindexer/metrics.sock <host>
 ```
 
 #### Useful PromQL / MetricsQL Queries
