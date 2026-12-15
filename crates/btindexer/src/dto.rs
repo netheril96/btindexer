@@ -454,6 +454,38 @@ impl From<CrawlerMetricsSnapshot> for CrawlerStatsDto {
     }
 }
 
+/// Maximum Unix timestamp representable as 4-digit RFC 3339 UTC (`9999-12-31T23:59:59Z`).
+const MAX_RFC3339_YEAR_9999_SECS: u64 = 253_402_300_799;
+
+/// Formats a Unix timestamp (seconds since epoch) as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`),
+/// falling back to raw decimal seconds if beyond `9999-12-31T23:59:59Z`.
+fn format_utc_timestamp(unix_secs: u64) -> String {
+    if unix_secs > MAX_RFC3339_YEAR_9999_SECS {
+        return unix_secs.to_string();
+    }
+    let Ok(days) = i64::try_from(unix_secs / 86_400) else {
+        return unix_secs.to_string();
+    };
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's Gregorian `civil_from_days` (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 /// Formats a [`TorrentDto`] into a deterministic human-readable text block.
 #[must_use]
 pub fn format_torrent_text(torrent: &TorrentDto) -> String {
@@ -468,7 +500,11 @@ pub fn format_torrent_text(torrent: &TorrentDto) -> String {
     }
     let _ = writeln!(out, "Size: {} bytes", torrent.total_size);
     let _ = writeln!(out, "Files Count: {}", torrent.file_count);
-    let _ = writeln!(out, "Discovered At: {}", torrent.discovered_at);
+    let _ = writeln!(
+        out,
+        "Discovered At: {}",
+        format_utc_timestamp(torrent.discovered_at)
+    );
     if let Some(source) = &torrent.source {
         let _ = writeln!(out, "Source: {source}");
     }
@@ -485,7 +521,7 @@ pub fn format_torrent_text(torrent: &TorrentDto) -> String {
         let _ = writeln!(
             out,
             "Stats: last_seen_at={} discovery_peers={} passive_hits_total={} recent_activity_milli={}",
-            stats.last_seen_at,
+            format_utc_timestamp(stats.last_seen_at),
             stats.discovery_peers,
             stats.passive_hits_total,
             stats.recent_activity_milli
@@ -933,12 +969,32 @@ mod tests {
         );
         assert!(text.contains("Size: 4800000000 bytes"));
         assert!(text.contains("Files Count: 50"));
+        assert!(text.contains("Discovered At: 2023-11-14T22:13:20Z"));
         assert!(text.contains("Source: dht"));
         assert!(text.contains("Flags: private=false files_truncated=true files_unknown=false"));
         assert!(text.contains("Magnet: magnet:?xt=urn:btih:"));
-        assert!(text.contains("Stats: last_seen_at=1700001000 discovery_peers=12 passive_hits_total=88 recent_activity_milli=4500"));
+        assert!(text.contains("Stats: last_seen_at=2023-11-14T22:30:00Z discovery_peers=12 passive_hits_total=88 recent_activity_milli=4500"));
         assert!(text.contains("ubuntu-24.04.iso (4799999000 bytes)"));
         assert!(text.contains("truncated; total file count: 50"));
+    }
+
+    #[test]
+    fn format_utc_timestamp_handles_boundaries_and_leap_years() {
+        assert_eq!(format_utc_timestamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc_timestamp(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(format_utc_timestamp(1_709_251_199), "2024-02-29T23:59:59Z");
+        assert_eq!(format_utc_timestamp(1_709_251_200), "2024-03-01T00:00:00Z");
+        assert_eq!(format_utc_timestamp(4_107_542_399), "2100-02-28T23:59:59Z");
+        assert_eq!(format_utc_timestamp(4_107_542_400), "2100-03-01T00:00:00Z");
+        assert_eq!(
+            format_utc_timestamp(MAX_RFC3339_YEAR_9999_SECS),
+            "9999-12-31T23:59:59Z"
+        );
+        assert_eq!(
+            format_utc_timestamp(MAX_RFC3339_YEAR_9999_SECS + 1),
+            "253402300800"
+        );
+        assert_eq!(format_utc_timestamp(u64::MAX), u64::MAX.to_string());
     }
 
     #[test]

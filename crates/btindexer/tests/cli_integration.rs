@@ -181,6 +181,25 @@ fn run_btindexer_json(args: &[&str]) -> serde_json::Value {
     serde_json::from_slice(&out.stdout).expect("valid json stdout")
 }
 
+fn assert_offline_search_text(cfg_str: &str) {
+    let text_out = btindexer_cmd()
+        .args([
+            "--config",
+            cfg_str,
+            "search",
+            "--offline",
+            "ubuntu NOT beta",
+        ])
+        .output()
+        .expect("run text search");
+    assert_eq!(text_out.status.code(), Some(0));
+    let text_stdout = String::from_utf8(text_out.stdout).expect("utf8 text search");
+    assert!(
+        text_stdout.contains("Discovered At: 2023-11-14T22:13:21Z\n"),
+        "expected UTC RFC 3339 timestamp in search text output:\n{text_stdout}"
+    );
+}
+
 #[test]
 fn bin_populated_store_search_lookup_stats_and_rebuild_with_lock_contention() {
     let dir = temp_dir_with_spaces("btindexer bin store ");
@@ -191,7 +210,7 @@ fn bin_populated_store_search_lookup_stats_and_rebuild_with_lock_contention() {
     // Hold `<derived_dir>.lock` live while running concurrent search & stats!
     let live_store = populate_store(&cfg_path);
 
-    // 1. Concurrent `search --offline "ubuntu NOT beta" --format ndjson`
+    // 1. Concurrent `search --offline "ubuntu NOT beta" --format ndjson` & default text
     let hit = run_btindexer_json(&[
         "--config",
         cfg_str,
@@ -204,6 +223,7 @@ fn bin_populated_store_search_lookup_stats_and_rebuild_with_lock_contention() {
     ]);
     assert_eq!(hit["name"], "Ubuntu 24.04 LTS");
     assert_eq!(hit["files"].as_array().expect("files").len(), 2);
+    assert_offline_search_text(cfg_str);
 
     // 2. Concurrent `stats --offline --format json` reports derived_locked=true
     let stats_json = run_btindexer_json(&[
