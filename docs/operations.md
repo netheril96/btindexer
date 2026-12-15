@@ -106,7 +106,38 @@ curl -fsS --unix-socket "$XDG_RUNTIME_DIR/btindexer/api.sock" \
 
 - **Cgroup auto-tuning visibility:** Quadlet runs rootless containers with `CgroupsMode=split` and a private cgroup namespace by default. Setting `# PodmanArgs=--memory=4g --cpus=4` in `btindexer.container` places limits directly on the container's `/sys/fs/cgroup` root so `SysHostProbe` clamps `AutoDefaults` accurately. (If you prefer systemd `[Service]` `MemoryHigh=`/`MemoryMax=` instead, add `PodmanArgs=--cgroupns=host` so the ancestor walk can see the service slice limits.)
 - **Rootless cgroup v2 delegation:** Rootless Podman needs `memory` and `cpu` controllers delegated to `user@.service` (e.g., `Delegate=cpu cpuset io memory pids` in a drop-in under `/etc/systemd/system/user@.service.d/delegate.conf`).
-- **SELinux volume labels (`:Z`):** The `Volume=` directives use `:Z` / `:ro,Z`, which are ignored as a no-op on hosts with SELinux disabled (such as default Debian). On SELinux-enforcing hosts, `:Z` sets a private label; switch to `:z` if another container also mounts `/run/btindexer` or the state directory.
+- **SELinux volume labels (`:z`):** Both `btindexer.container` and `btindexer-vm.container` use shared `:z` / `:ro,z` labels (ignored as a no-op on hosts with SELinux disabled, such as default Debian) so both containers can access `%h/.local/state/btindexer/metrics`, `%h/.config/btindexer`, and `%t/btindexer` without SELinux relabel conflicts. When upgrading an existing SELinux deployment from `:Z`, update `btindexer.container`, run `systemctl --user daemon-reload`, and restart `btindexer.service` before starting `btindexer-vm.service`.
+
+### VictoriaMetrics Monitoring (UDS Scrape & `vmui`)
+
+The repository also ships a rootless single-node VictoriaMetrics Quadlet unit ([deploy/btindexer-vm.container](../deploy/btindexer-vm.container)) and scrape configuration ([deploy/vm-scrape.yml](../deploy/vm-scrape.yml)). It scrapes `btindexer`'s `GET /metrics` endpoint directly over `/run/btindexer/api.sock` via `__unix_socket__: '/run/btindexer/api.sock'` (requires VictoriaMetrics `>= v1.148.0`; pinned to `v1.158.0`) without opening any TCP listener on `btindexer` and without `Network=host`.
+
+1. Install the scrape config and Quadlet unit, reload systemd, and start the scraper:
+
+```sh
+cp deploy/vm-scrape.yml ~/.config/btindexer/vm-scrape.yml
+cp deploy/btindexer-vm.container ~/.config/containers/systemd/btindexer-vm.container
+systemctl --user daemon-reload
+systemctl --user start btindexer-vm.service
+curl -fsS http://127.0.0.1:38428/health
+```
+
+- As with `btindexer.service`, do not run `systemctl --user enable` on `btindexer-vm.service` (Quadlet applies `[Install] WantedBy=default.target` automatically during `daemon-reload`).
+- **Storage & resource bounds:** TSDB data persists under `~/.local/state/btindexer/metrics` (`-retentionPeriod=90d`), while `UserNS=keep-id:uid=10001,gid=10001` + `User=10001` + `Group=10001` preserves owner-only `0600` access to `api.sock`. `-memory.allowedBytes=256MB` caps VictoriaMetrics's internal caches; uncomment `# PodmanArgs=--memory=512m` in `btindexer-vm.container` to enforce a hard cgroup memory limit.
+- **SSH-tunneled `vmui` access:** `PublishPort=127.0.0.1:38428:8428` binds strictly to host loopback (avoiding collisions with standard port `8428` and never exposing `vmui` or `/api/v1/write` on LAN/WAN). Forward it locally over SSH and open `http://127.0.0.1:38428/vmui`:
+
+```sh
+ssh -L 38428:127.0.0.1:38428 <host>
+```
+
+#### Useful PromQL / MetricsQL Queries
+
+- **Persistence rate (torrents/min):** `rate(btindexer_crawler_torrents_persisted_total[5m]) * 60`
+- **TCP / uTP fetch yield:** `rate(btindexer_metainfo_successes_by_transport_total[5m]) / rate(btindexer_metainfo_attempts_by_transport_total[5m])`
+- **IPv4 / IPv6 fetch yield:** `rate(btindexer_metainfo_successes_by_family_total[5m]) / rate(btindexer_metainfo_attempts_by_family_total[5m])`
+- **`get_peers` hit rate:** `sum(rate(btindexer_crawler_get_peers_total{outcome="ok"}[5m])) / sum(rate(btindexer_crawler_get_peers_total[5m]))`
+- **DHT inbound drop %:** `rate(btindexer_dht_packets_dropped_total{reason="rate_limited"}[5m]) / ignoring(reason, direction) rate(btindexer_dht_packets_total{direction="received"}[5m]) * 100`
+- **Pipeline saturation & stats drops:** `btindexer_store_in_flight_hashes`, `btindexer_store_dirty_stats_entries`, `increase(btindexer_store_dropped_stats_updates_total[1h])`
 
 ## Migrating from `bitmagnet` (`btindexer-import-bitmagnet`)
 

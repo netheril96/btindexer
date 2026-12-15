@@ -39,6 +39,21 @@ Returns a `StatsDto` JSON snapshot in `O(1)` (on SQLite schema `v2`, `torrent_co
 - `metainfo` (`MetainfoStatsDto`, omitted when `mode == "search_only"`): `tcp_attempts`, `utp_attempts`, `tcp_success`, `utp_success`, `v4_attempts`, `v4_success`, `v6_attempts`, `v6_success`, `rate_limited`, `timeouts`, `connect_errors`, `handshake_errors`, `missing_metadata`, `protocol_errors`, `peer_rejects`, `hash_mismatches`, `invalid_metainfo`.
 - `crawler` (`CrawlerStatsDto`, omitted when `mode == "search_only"`): `bootstrap_runs`, `bootstrap_errors`, `discovered_nodes_dropped`, `samples_received`, `passive_announces_received`, `triaged_new`, `triaged_known`, `triaged_skipped`, `triage_errors`, `get_peers_ok`, `get_peers_empty`, `get_peers_fanout_queries`, `get_peers_fanout_peers_found`, `metadata_fetched`, `metadata_failed`, `metadata_rate_limited`, `filter_rejected_private`, `filter_rejected_name_short`, `filter_rejected_size_small`, `invalid_record_errors`, `torrents_persisted`, `persist_errors`, `failed_batch_errors`, `banned_batch_errors`, `stats_flushed`, `stats_flush_errors`, `wal_checkpoint_errors`.
 
+#### `GET /metrics`
+
+Exposes all `StatsDto` gauges and counters in standard Prometheus `0.0.4` text exposition format (`Content-Type: text/plain; version=0.0.4; charset=utf-8`), with `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.
+
+- `200 OK` (`GET` / `HEAD`): returns Prometheus text exposition on `GET`, or matching headers with an empty body on `HEAD`.
+- `405 Method Not Allowed`: returned for unsupported HTTP methods (such as `POST`), including security headers.
+- `500 Internal Server Error`: returned as sanitized `ApiErrorDto` JSON (`code: "internal_error"`) if taking the stats snapshot fails, never partial Prometheus output.
+- **Daemon mode (`btindexer_mode_info{mode="daemon"} 1`):** emits **37 metric families** (**64 time series**) across:
+  - `mode`: `btindexer_mode_info`
+  - `store`: `btindexer_store_torrents`, `btindexer_store_max_id`, `btindexer_store_db_size_bytes`, `btindexer_store_last_indexed_id`, `btindexer_store_derived_locked`, `btindexer_store_dirty_stats_entries`, `btindexer_store_dropped_stats_updates_total`, `btindexer_store_triage_cache_entries`, `btindexer_store_in_flight_hashes`
+  - `dht`: `btindexer_dht_packets_total`, `btindexer_dht_packets_dropped_total`, `btindexer_dht_passive_announces_total`, `btindexer_dht_outbound_timeouts_total`, `btindexer_dht_bep42_rekeys_total`, `btindexer_dht_routing_nodes`
+  - `metainfo`: `btindexer_metainfo_attempts_by_transport_total`, `btindexer_metainfo_successes_by_transport_total`, `btindexer_metainfo_attempts_by_family_total`, `btindexer_metainfo_successes_by_family_total`, `btindexer_metainfo_errors_total` (transport-sliced and IP-family-sliced totals live in separate metric families so `sum(...)` never double-counts)
+  - `crawler`: `btindexer_crawler_bootstrap_runs_total`, `btindexer_crawler_bootstrap_errors_total`, `btindexer_crawler_discovered_nodes_dropped_total`, `btindexer_crawler_samples_received_total`, `btindexer_crawler_passive_announces_received_total`, `btindexer_crawler_triaged_total`, `btindexer_crawler_triage_errors_total`, `btindexer_crawler_get_peers_total`, `btindexer_crawler_get_peers_fanout_queries_total`, `btindexer_crawler_get_peers_fanout_peers_found_total`, `btindexer_crawler_metadata_fetches_total`, `btindexer_crawler_filter_rejected_total`, `btindexer_crawler_invalid_record_errors_total`, `btindexer_crawler_torrents_persisted_total`, `btindexer_crawler_store_errors_total`, `btindexer_crawler_stats_flushed_total`
+- **`--search-only` mode (`btindexer_mode_info{mode="search_only"} 1`):** omits `None` optional `store` metrics (`btindexer_store_dirty_stats_entries`, `btindexer_store_dropped_stats_updates_total`, `btindexer_store_triage_cache_entries`, `btindexer_store_in_flight_hashes`, and `btindexer_store_last_indexed_id` if unavailable) and daemon-only `btindexer_dht_*`, `btindexer_metainfo_*`, and `btindexer_crawler_*` families completely rather than fabricating `0` series.
+
 #### `GET /v1/torrents/{hash}`
 
 Point lookup by case-insensitive 40-hex v1 or 64-hex v2 info-hash.
@@ -82,6 +97,7 @@ curl -fsS -G --data-urlencode 'q=ubuntu NOT beta' --data-urlencode 'limit=5' \
 
 # Unix domain socket (default mode 0o600; host can be any dummy hostname like localhost)
 curl -fsS --unix-socket ./data/api.sock http://localhost/v1/stats
+curl -fsS --unix-socket "/run/user/$(id -u)/btindexer/api.sock" http://localhost/metrics
 curl -fsS --unix-socket ./data/api.sock \
   'http://localhost/v1/search?q=ubuntu&include_files=true&limit=10'
 ```
@@ -102,7 +118,7 @@ Invalid `search` queries and invalid `lookup` hashes always fail fast with exit 
 | Command | Mode / Locking | Description |
 | --- | --- | --- |
 | `btindexer serve` | Holds `<derived_dir>.lock` | Runs DHT crawler, `TorrentStore`, and HTTP/UDS API. |
-| `btindexer serve --search-only` | Read-only SQLite WAL + holds `<derived_dir>.lock` | Serves `O(1)` `/v1/torrents/{hash}`, `/v1/search` (with live `stats`), `/v1/stats`, and `/healthz` from existing `metadata.db` and `derived/` without binding DHT/uTP sockets or running `sync_tail()`. Aborts fast (exit `1`) if `metadata.db` or `derived/` is missing or if `<derived_dir>.lock` is held by another `btindexer` instance; fails with exit `2` if `api.disable_api` is `true`. |
+| `btindexer serve --search-only` | Read-only SQLite WAL + holds `<derived_dir>.lock` | Serves `O(1)` `/v1/torrents/{hash}`, `/v1/search` (with live `stats`), `/v1/stats`, `/metrics`, and `/healthz` from existing `metadata.db` and `derived/` without binding DHT/uTP sockets or running `sync_tail()`. Aborts fast (exit `1`) if `metadata.db` or `derived/` is missing or if `<derived_dir>.lock` is held by another `btindexer` instance; fails with exit `2` if `api.disable_api` is `true`. |
 | `btindexer search <QUERY>` | Online UDS (default) or `--offline` SQLite WAL | Streams matches (`--include-files`, `--limit <N>`, `--format text\|ndjson`, `--socket <PATH>`, `--offline`). |
 | `btindexer lookup <HASH>` | Online UDS (default) or `--offline` (`<derived_dir>.lock`) | Looks up 40-hex v1 or 64-hex v2 hash (`--format text\|json`, `--socket <PATH>`, `--offline`). In `--offline` mode, fails with exit `1` if `serve` holds `<derived_dir>.lock`. |
 | `btindexer stats` | Online UDS (default) or `--offline` SQLite + lock check | Prints server, DHT/metainfo/crawler (online daemon), and store stats (`--format text\|json`, `--socket <PATH>`, `--offline`). |
