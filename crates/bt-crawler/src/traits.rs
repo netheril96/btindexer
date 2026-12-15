@@ -319,6 +319,12 @@ pub trait CrawlerStore: Send + Sync + 'static {
     /// Synchronously releases `hash` from the non-evicting in-flight set.
     fn release_in_flight(&self, hash: DhtHash) -> bool;
 
+    /// Returns `true` when the in-memory swarm stats buffer has reached its high-water
+    /// flush threshold and should be flushed promptly by housekeeping.
+    fn stats_buffer_needs_flush(&self) -> bool {
+        false
+    }
+
     /// Flushes dirty passive swarm-stats deltas to derived storage.
     fn flush_stats(&self) -> impl Future<Output = Result<usize, StoreError>> + Send;
 
@@ -402,6 +408,10 @@ impl CrawlerStore for LiveCrawlerStore {
 
     fn release_in_flight(&self, hash: DhtHash) -> bool {
         self.0.release_in_flight(hash)
+    }
+
+    fn stats_buffer_needs_flush(&self) -> bool {
+        self.0.stats_buffer_needs_flush()
     }
 
     async fn flush_stats(&self) -> Result<usize, StoreError> {
@@ -586,8 +596,10 @@ mod tests {
         assert_eq!(h3_triage, vec![(h3, TriageDecision::SkipBanned)]);
 
         // 6. flush_stats, wal_checkpoint_passive, and sync all succeed via spawn_blocking.
+        assert!(!adapter.stats_buffer_needs_flush());
         let flushed = adapter.flush_stats().await.expect("flush_stats");
         assert!(flushed >= 1);
+        assert!(!adapter.stats_buffer_needs_flush());
         let _ckpt = adapter
             .wal_checkpoint_passive()
             .await

@@ -19,7 +19,7 @@ use bt_protocol::id::{DhtHash, NodeId};
 use bt_protocol::krpc::{KrpcErrorCode, KrpcResponse};
 use bt_store::{NewTorrentRecord, StoreError, TriageDecision, WalCheckpointStats};
 use rand::RngCore as _;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior};
 
@@ -382,6 +382,7 @@ where
     let metadata_sem = Arc::new(Semaphore::new(cfg.crawler.metadata_fetch_concurrency.get()));
     let selector = Arc::new(VnodeSelector::new(vnodes));
     let discovered_filter = Arc::new(DiscoveredNodeFilter::new());
+    let stats_flush_notify = Arc::new(Notify::new());
 
     let mut phase2_tasks = spawn_dht_tasks(
         &ctx,
@@ -407,9 +408,12 @@ where
             ctx.clone(),
             cfg.crawler.triage_batch_size,
             cfg.crawler.triage_batch_wait,
-            triage_rx,
-            get_peers_tx,
-            metadata_tx.clone(),
+            TriageChannels {
+                rx: triage_rx,
+                get_peers_tx,
+                metadata_tx: metadata_tx.clone(),
+                stats_flush_notify: Arc::clone(&stats_flush_notify),
+            },
             shutdown_rx.clone(),
         )),
         tokio::spawn(get_peers_task(
@@ -442,6 +446,7 @@ where
             ctx.clone(),
             cfg.storage.fjall.stats_flush_interval,
             cfg.storage.sqlite.wal_checkpoint_interval,
+            stats_flush_notify,
             shutdown_rx.clone(),
         )),
     ]);
@@ -1561,13 +1566,18 @@ async fn report_completed_trackers<D: CrawlerDht>(dht: &D, trackers: Vec<Arc<Sam
     }
 }
 
+struct TriageChannels {
+    rx: mpsc::Receiver<DiscoveryItem>,
+    get_peers_tx: mpsc::Sender<GetPeersJob>,
+    metadata_tx: mpsc::Sender<MetadataJob>,
+    stats_flush_notify: Arc<Notify>,
+}
+
 async fn triage_task<D, F, S, C>(
     ctx: PipelineCtx<D, F, S, C>,
     batch_size: std::num::NonZeroUsize,
     batch_wait: Duration,
-    mut triage_rx: mpsc::Receiver<DiscoveryItem>,
-    get_peers_tx: mpsc::Sender<GetPeersJob>,
-    metadata_tx: mpsc::Sender<MetadataJob>,
+    mut channels: TriageChannels,
     mut shutdown: watch::Receiver<bool>,
 ) -> usize
 where
@@ -1584,10 +1594,14 @@ where
     };
 
     while let Some(items) =
-        next_batch_until_shutdown(&mut triage_rx, batch_size, batch_wait, &mut shutdown).await
+        next_batch_until_shutdown(&mut channels.rx, batch_size, batch_wait, &mut shutdown).await
     {
         let hashes: Vec<DhtHash> = items.iter().map(DiscoveryItem::hash).collect();
-        match ctx.store.triage_batch(&hashes, ctx.clock.now_unix()).await {
+        let triage_result = ctx.store.triage_batch(&hashes, ctx.clock.now_unix()).await;
+        if ctx.store.stats_buffer_needs_flush() {
+            channels.stats_flush_notify.notify_one();
+        }
+        match triage_result {
             Err(err) => {
                 tracing::warn!(%err, batch_len = items.len(), "triage_batch failed");
                 ctx.metrics.inc_triage_errors();
@@ -1628,7 +1642,7 @@ where
                                 drop(job);
                                 return 0;
                             }
-                            match get_peers_tx.try_send(job) {
+                            match channels.get_peers_tx.try_send(job) {
                                 Ok(()) => true,
                                 Err(mpsc::error::TrySendError::Full(dropped_job)) => {
                                     drop(dropped_job);
@@ -1641,10 +1655,10 @@ where
                             }
                         }
                         TriageDispatch::GetPeers(job) => {
-                            send_with_shutdown(&get_peers_tx, job, &mut shutdown).await
+                            send_with_shutdown(&channels.get_peers_tx, job, &mut shutdown).await
                         }
                         TriageDispatch::Metadata(job) => {
-                            send_with_shutdown(&metadata_tx, job, &mut shutdown).await
+                            send_with_shutdown(&channels.metadata_tx, job, &mut shutdown).await
                         }
                     };
                     if !sent {
@@ -2374,10 +2388,32 @@ async fn banned_task<D, F, S, C>(
     }
 }
 
+async fn run_housekeeping_stats_flush<D, F, S, C>(ctx: &PipelineCtx<D, F, S, C>) -> bool
+where
+    D: CrawlerDht,
+    F: CrawlerFetcher,
+    S: CrawlerStore,
+    C: Clock,
+{
+    match ctx.store.flush_stats().await {
+        Ok(flushed) => {
+            ctx.metrics
+                .add_stats_flushed(u64::try_from(flushed).unwrap_or(u64::MAX));
+            true
+        }
+        Err(err) => {
+            tracing::warn!(%err, "housekeeping flush_stats failed");
+            ctx.metrics.inc_stats_flush_errors();
+            false
+        }
+    }
+}
+
 async fn housekeeping_task<D, F, S, C>(
     ctx: PipelineCtx<D, F, S, C>,
     stats_flush_interval: Duration,
     wal_checkpoint_interval: Duration,
+    stats_flush_notify: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) -> usize
 where
@@ -2400,22 +2436,24 @@ where
         tokio::select! {
             biased;
             () = wait_shutdown(&mut shutdown) => break,
-            _ = stats_interval.tick() => {
-                match ctx.store.flush_stats().await {
-                    Ok(flushed) => {
-                        ctx.metrics.add_stats_flushed(u64::try_from(flushed).unwrap_or(u64::MAX));
-                    }
-                    Err(err) => {
-                        tracing::warn!(%err, "housekeeping flush_stats failed");
-                        ctx.metrics.inc_stats_flush_errors();
-                    }
-                }
-            }
             _ = ckpt_interval.tick() => {
                 if let Err(err) = ctx.store.wal_checkpoint_passive().await {
                     tracing::warn!(%err, "housekeeping wal_checkpoint_passive failed");
                     ctx.metrics.inc_wal_checkpoint_errors();
                 }
+            }
+            () = stats_flush_notify.notified() => {
+                if !ctx.store.stats_buffer_needs_flush() {
+                    continue;
+                }
+                if run_housekeeping_stats_flush(&ctx).await {
+                    stats_interval.reset();
+                } else if !sleep_or_shutdown(TRANSIENT_ERROR_BACKOFF, &mut shutdown).await {
+                    break;
+                }
+            }
+            _ = stats_interval.tick() => {
+                let _ = run_housekeeping_stats_flush(&ctx).await;
             }
         }
     }
@@ -2872,6 +2910,13 @@ mod tests {
         wal_checkpoint_calls: usize,
         sync_calls: usize,
         fail_sync: bool,
+        stats_needs_flush: bool,
+        triage_sets_needs_flush: bool,
+        flush_errors_remaining: usize,
+        flush_gate: Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
     }
 
     #[derive(Default)]
@@ -2892,6 +2937,9 @@ mod tests {
             _now_unix: u64,
         ) -> impl Future<Output = Result<Vec<(DhtHash, TriageDecision)>, StoreError>> {
             let mut g = self.state.lock().unwrap();
+            if g.triage_sets_needs_flush {
+                g.stats_needs_flush = true;
+            }
             if g.triage_errors_remaining > 0 {
                 g.triage_errors_remaining -= 1;
                 return std::future::ready(Err(StoreError::Io(io::Error::other(
@@ -2979,10 +3027,32 @@ mod tests {
             self.state.lock().unwrap().in_flight.remove(&hash)
         }
 
-        fn flush_stats(&self) -> impl Future<Output = Result<usize, StoreError>> {
-            let mut g = self.state.lock().unwrap();
-            g.flush_calls += 1;
-            std::future::ready(Ok(1))
+        fn stats_buffer_needs_flush(&self) -> bool {
+            self.state.lock().unwrap().stats_needs_flush
+        }
+
+        async fn flush_stats(&self) -> Result<usize, StoreError> {
+            let (err_injected, gate) = {
+                let mut g = self.state.lock().unwrap();
+                g.flush_calls += 1;
+                if g.flush_errors_remaining > 0 {
+                    g.flush_errors_remaining -= 1;
+                    (true, None)
+                } else {
+                    g.stats_needs_flush = false;
+                    (false, g.flush_gate.take())
+                }
+            };
+            if err_injected {
+                return Err(StoreError::Io(io::Error::other(
+                    "injected flush_stats error",
+                )));
+            }
+            if let Some((entered_tx, release_rx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+            }
+            Ok(1)
         }
 
         fn wal_checkpoint_passive(
@@ -5443,5 +5513,276 @@ mod tests {
         let report = handle.shutdown().await;
         assert_eq!(report.metrics.triaged_new, 4);
         assert!(store.snapshot_in_flight().is_empty());
+    }
+
+    fn spawn_housekeeping_test_task(
+        store: Arc<FakeCrawlerStore>,
+        stats_flush_interval: Duration,
+    ) -> (
+        Arc<CrawlerMetrics>,
+        Arc<Notify>,
+        watch::Sender<bool>,
+        JoinHandle<usize>,
+    ) {
+        spawn_housekeeping_test_task_with_intervals(
+            store,
+            stats_flush_interval,
+            Duration::from_secs(300),
+        )
+    }
+
+    fn spawn_housekeeping_test_task_with_intervals(
+        store: Arc<FakeCrawlerStore>,
+        stats_flush_interval: Duration,
+        wal_checkpoint_interval: Duration,
+    ) -> (
+        Arc<CrawlerMetrics>,
+        Arc<Notify>,
+        watch::Sender<bool>,
+        JoinHandle<usize>,
+    ) {
+        let metrics = Arc::new(CrawlerMetrics::default());
+        let ctx = PipelineCtx {
+            dht: Arc::new(FakeCrawlerDht::with_vnodes(vec![v4_vnode(0)])),
+            fetcher: Arc::new(FakeCrawlerFetcher::default()),
+            store,
+            clock: Arc::new(FakeClock::new(1_700_000_000)),
+            metrics: Arc::clone(&metrics),
+            drain_timeout: Duration::from_millis(50),
+        };
+        let notify = Arc::new(Notify::new());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(housekeeping_task(
+            ctx,
+            stats_flush_interval,
+            wal_checkpoint_interval,
+            Arc::clone(&notify),
+            shutdown_rx,
+        ));
+        (metrics, notify, shutdown_tx, task)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_stats_flush_triggers_immediately_on_triage_and_resets_periodic_interval() {
+        let mut cfg = test_config();
+        cfg.storage.fjall.stats_flush_interval = Duration::from_secs(300);
+        cfg.storage.sqlite.wal_checkpoint_interval = Duration::from_secs(600);
+        cfg.crawler.triage_batch_size = nz(1);
+
+        let owner = v4_vnode(0);
+        let dht = Arc::new(FakeCrawlerDht::with_vnodes(vec![owner]));
+        let fetcher = Arc::new(FakeCrawlerFetcher::default());
+        let store = Arc::new(FakeCrawlerStore::default());
+        let (ptx, prx) = mpsc::channel(4);
+
+        let handle = Crawler::start_with_drain_timeout(
+            &cfg,
+            dht,
+            prx,
+            fetcher,
+            Arc::clone(&store),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        // Advance 100s (well short of 300s) so a non-reset periodic timer would fire at t=300s.
+        tokio::time::advance(Duration::from_secs(100)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(store.state.lock().unwrap().flush_calls, 0);
+        assert_eq!(handle.metrics().stats_flushed, 0);
+
+        // Simulate high-water crossing during triage_batch -> early flush runs immediately (< 1s).
+        store.state.lock().unwrap().triage_sets_needs_flush = true;
+        let started = Instant::now();
+        ptx.send(PassiveEvent::AnnouncePeer {
+            info_hash: DhtHash::new([0xA1; 20]),
+            peer: v4_addr(50, 6881),
+            vnode: owner,
+        })
+        .await
+        .unwrap();
+
+        pump_until(|| store.state.lock().unwrap().flush_calls == 1).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(handle.metrics().stats_flushed, 1);
+        assert!(!store.state.lock().unwrap().stats_needs_flush);
+
+        store.state.lock().unwrap().triage_sets_needs_flush = false;
+
+        // Advancing 250s after the early flush (t=350s, past original t=300s deadline) must NOT
+        // fire a premature periodic flush because stats_interval was reset.
+        tokio::time::advance(Duration::from_secs(250)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(store.state.lock().unwrap().flush_calls, 1);
+        assert_eq!(handle.metrics().stats_flushed, 1);
+
+        // Advancing past 300s after the early flush (t=405s) triggers the periodic flush.
+        tokio::time::advance(Duration::from_secs(55)).await;
+        pump_until(|| store.state.lock().unwrap().flush_calls == 2).await;
+        assert_eq!(handle.metrics().stats_flushed, 2);
+
+        // Even when triage_batch returns Err, an earlier passive hit in the batch that hit
+        // high-water must still trigger an immediate early flush.
+        {
+            let mut g = store.state.lock().unwrap();
+            g.triage_sets_needs_flush = true;
+            g.triage_errors_remaining = 1;
+        }
+        let err_started = Instant::now();
+        ptx.send(PassiveEvent::AnnouncePeer {
+            info_hash: DhtHash::new([0xA2; 20]),
+            peer: v4_addr(51, 6881),
+            vnode: owner,
+        })
+        .await
+        .unwrap();
+
+        pump_until(|| store.state.lock().unwrap().flush_calls == 3).await;
+        assert!(err_started.elapsed() < Duration::from_secs(1));
+        assert_eq!(handle.metrics().triage_errors, 1);
+        assert_eq!(handle.metrics().stats_flushed, 3);
+
+        let report = handle.shutdown().await;
+        assert!(report.final_stats_flush.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn housekeeping_skips_spurious_stats_flush_notification_when_below_threshold() {
+        let store = Arc::new(FakeCrawlerStore::default());
+        let (metrics, notify, shutdown_tx, task) =
+            spawn_housekeeping_test_task(Arc::clone(&store), Duration::from_secs(300));
+
+        assert!(!store.stats_buffer_needs_flush());
+        notify.notify_one();
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+
+        assert_eq!(store.state.lock().unwrap().flush_calls, 0);
+        assert_eq!(metrics.snapshot().stats_flushed, 0);
+
+        // Setting needs_flush without re-notifying must not trigger a flush, proving the
+        // spurious notification permit was actively consumed and discarded.
+        store.state.lock().unwrap().stats_needs_flush = true;
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(store.state.lock().unwrap().flush_calls, 0);
+        assert_eq!(metrics.snapshot().stats_flushed, 0);
+
+        let _ = shutdown_tx.send(true);
+        assert_eq!(task.await.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn housekeeping_coalesces_back_to_back_stats_flush_while_in_flight() {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+
+        let store = Arc::new(FakeCrawlerStore::default());
+        {
+            let mut g = store.state.lock().unwrap();
+            g.stats_needs_flush = true;
+            g.flush_gate = Some((entered_tx, release_rx));
+        }
+
+        let (metrics, notify, shutdown_tx, task) =
+            spawn_housekeeping_test_task(Arc::clone(&store), Duration::from_secs(300));
+
+        notify.notify_one();
+        entered_rx.await.expect("flush #1 entered");
+        assert_eq!(store.state.lock().unwrap().flush_calls, 1);
+        assert!(!store.state.lock().unwrap().stats_needs_flush);
+
+        // While flush #1 is blocked in-flight, buffer refills to high-water and notifies 3 times.
+        store.state.lock().unwrap().stats_needs_flush = true;
+        notify.notify_one();
+        notify.notify_one();
+        notify.notify_one();
+
+        let started = Instant::now();
+        release_tx.send(()).expect("release flush #1");
+
+        pump_until(|| store.state.lock().unwrap().flush_calls == 2).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(metrics.snapshot().stats_flushed, 2);
+        assert!(!store.state.lock().unwrap().stats_needs_flush);
+
+        // Multiple in-flight notifications coalesced into a single follow-up flush.
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(store.state.lock().unwrap().flush_calls, 2);
+        assert_eq!(metrics.snapshot().stats_flushed, 2);
+
+        let _ = shutdown_tx.send(true);
+        assert_eq!(task.await.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn housekeeping_stats_flush_error_backoff_prevents_spin_and_shutdown_interrupts_immediately()
+     {
+        let store = Arc::new(FakeCrawlerStore::default());
+        {
+            let mut g = store.state.lock().unwrap();
+            g.stats_needs_flush = true;
+            g.flush_errors_remaining = 5;
+        }
+
+        let (metrics, notify, shutdown_tx, task) =
+            spawn_housekeeping_test_task(Arc::clone(&store), Duration::from_secs(300));
+
+        notify.notify_one();
+        pump_until(|| metrics.snapshot().stats_flush_errors == 1).await;
+        assert_eq!(store.state.lock().unwrap().flush_calls, 1);
+
+        // Repeatedly notifying while in TRANSIENT_ERROR_BACKOFF (1s) must not spin for 500ms.
+        for _ in 0..10 {
+            notify.notify_one();
+            tokio::time::advance(Duration::from_millis(50)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(metrics.snapshot().stats_flush_errors, 1);
+        assert_eq!(store.state.lock().unwrap().flush_calls, 1);
+
+        // After TRANSIENT_ERROR_BACKOFF (1s) elapses, stored notification triggers retry #2.
+        tokio::time::advance(Duration::from_millis(550)).await;
+        pump_until(|| metrics.snapshot().stats_flush_errors == 2).await;
+        assert_eq!(store.state.lock().unwrap().flush_calls, 2);
+
+        // Signalling shutdown mid-backoff exits housekeeping_task immediately (< 100ms).
+        let shutdown_started = Instant::now();
+        let _ = shutdown_tx.send(true);
+        assert_eq!(task.await.unwrap(), 0);
+        assert!(shutdown_started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn housekeeping_wal_checkpoint_not_starved_by_continuous_stats_flush_errors() {
+        let store = Arc::new(FakeCrawlerStore::default());
+        {
+            let mut g = store.state.lock().unwrap();
+            g.stats_needs_flush = true;
+            g.flush_errors_remaining = 100;
+        }
+
+        let (metrics, notify, shutdown_tx, task) = spawn_housekeeping_test_task_with_intervals(
+            Arc::clone(&store),
+            Duration::from_secs(300),
+            Duration::from_secs(3),
+        );
+
+        // Continuously fail and re-notify in 500ms steps so notify_one() runs mid-backoff;
+        // at t=3.0s/3.5s and t=6.0s/6.5s, ckpt_interval and a stored stats_flush_notify
+        // permit are simultaneously ready, and ckpt_interval must take priority.
+        for _ in 0..14 {
+            notify.notify_one();
+            tokio::time::advance(Duration::from_millis(500)).await;
+            tokio::task::yield_now().await;
+        }
+
+        assert!(metrics.snapshot().stats_flush_errors >= 6);
+        assert_eq!(store.state.lock().unwrap().wal_checkpoint_calls, 2);
+
+        let _ = shutdown_tx.send(true);
+        assert_eq!(task.await.unwrap(), 0);
     }
 }
