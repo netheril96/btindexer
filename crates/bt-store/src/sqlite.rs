@@ -14,8 +14,8 @@ use bt_protocol::id::DhtHash;
 use bt_protocol::infohash::{InfoHash, InfoHashV1, InfoHashV2};
 use rusqlite::types::ValueRef;
 use rusqlite::{
-    Connection, InterruptHandle, OpenFlags, OptionalExtension, Row, Transaction,
-    TransactionBehavior, params,
+    Connection, InterruptHandle, OpenFlags, OptionalExtension, Row, Rows, Transaction,
+    TransactionBehavior, params, params_from_iter,
 };
 
 use crate::error::StoreError;
@@ -25,6 +25,7 @@ use crate::types::{NewTorrentRecord, RawScannedRow, StoredTorrent, TorrentFlags,
 pub const CURRENT_SCHEMA_VERSION: i32 = 2;
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
+const GET_RAW_BY_IDS_CHUNK_SIZE: usize = 500;
 
 const CREATE_TORRENTS_TABLE_SQL: &str = "
 CREATE TABLE IF NOT EXISTS torrents (
@@ -75,6 +76,11 @@ const INSERT_TORRENT_SQL: &str = "
 INSERT INTO torrents (
     v1_hash, v2_hash, name, total_size, file_count, source, flags, discovered_at, files_zstd
 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+";
+
+const SELECT_RAW_COLUMNS_FROM_TORRENTS: &str = "
+SELECT id, v1_hash, v2_hash, name, total_size, file_count, source, flags, discovered_at, files_zstd
+FROM torrents
 ";
 
 const SELECT_BY_ID_SQL: &str = "
@@ -716,11 +722,38 @@ impl SqliteMetadataReader {
         let after_i64 = after_id.map_or(0_i64, |id| id.as_i64());
 
         let mut stmt = self.conn.prepare_cached(SCAN_CHUNK_SQL)?;
-        let mut rows = stmt.query(params![after_i64, limit_i64])?;
+        let rows = stmt.query(params![after_i64, limit_i64])?;
         let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            let cols = extract_raw_columns(row)?;
-            out.push(validate_raw_columns(cols)?);
+        collect_validated_raw_rows(rows, &mut out)?;
+        Ok(out)
+    }
+
+    /// Fetches and validates raw rows for the requested `ids` in strictly ascending [`TorrentId`]
+    /// order without decompressing `files_zstd`.
+    ///
+    /// Duplicate input IDs are deduplicated and missing IDs are omitted. Queries are chunked in
+    /// batches of at most 500 SQLite bind parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::IntegerRange`] if any numeric column is out of range,
+    /// [`StoreError::CorruptRow`] if any fetched row violates flag or hash invariants, or
+    /// [`StoreError::Sqlite`] on query failure.
+    pub fn get_raw_by_ids(&self, ids: &[TorrentId]) -> Result<Vec<RawScannedRow>, StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut sorted_ids: Vec<i64> = ids.iter().map(TorrentId::as_i64).collect();
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+
+        let mut out = Vec::with_capacity(sorted_ids.len());
+        for chunk in sorted_ids.chunks(GET_RAW_BY_IDS_CHUNK_SIZE) {
+            let sql = build_get_raw_by_ids_sql(chunk.len());
+            let mut stmt = self.conn.prepare_cached(&sql)?;
+            let rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
+            collect_validated_raw_rows(rows, &mut out)?;
         }
         Ok(out)
     }
@@ -947,6 +980,37 @@ struct RawRowColumns {
     flags: i64,
     discovered_at: i64,
     files_zstd: Option<Vec<u8>>,
+}
+
+fn build_get_raw_by_ids_sql(count: usize) -> String {
+    debug_assert!(count > 0 && count <= GET_RAW_BY_IDS_CHUNK_SIZE);
+    let prefix = SELECT_RAW_COLUMNS_FROM_TORRENTS.trim();
+    let where_prefix = " WHERE id IN (";
+    let suffix = ") ORDER BY id ASC";
+    let mut sql = String::with_capacity(
+        prefix.len() + where_prefix.len() + count.saturating_mul(3) + suffix.len(),
+    );
+    sql.push_str(prefix);
+    sql.push_str(where_prefix);
+    for idx in 0..count {
+        if idx > 0 {
+            sql.push_str(", ");
+        }
+        sql.push('?');
+    }
+    sql.push_str(suffix);
+    sql
+}
+
+fn collect_validated_raw_rows(
+    mut rows: Rows<'_>,
+    out: &mut Vec<RawScannedRow>,
+) -> Result<(), StoreError> {
+    while let Some(row) = rows.next()? {
+        let cols = extract_raw_columns(row)?;
+        out.push(validate_raw_columns(cols)?);
+    }
+    Ok(())
 }
 
 fn extract_raw_columns(row: &Row<'_>) -> rusqlite::Result<RawRowColumns> {
@@ -2555,6 +2619,248 @@ mod tests {
         assert!(matches!(
             reader.find_by_v2_after(v2_third, None, &cancelled),
             Err(StoreError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn get_raw_by_ids_empty_single_and_missing() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("batch_single.db");
+        let mut store =
+            SqliteMetadataStore::open(&db_path, &test_sqlite_cfg(SqlitePageSize::B4096))
+                .expect("open store");
+        let reader = store.open_reader().expect("open reader");
+
+        assert_eq!(reader.get_raw_by_ids(&[]).expect("empty input"), Vec::new());
+
+        let r_single = v1_record(1, "alpha.iso", StoredFilesLayout::SingleFile);
+        let ids = store
+            .append_batch(&[PreparedAppend::new(&r_single, None).expect("p1")])
+            .expect("append");
+        let missing = TorrentId::try_from_u64(999).expect("999");
+
+        let one = reader.get_raw_by_ids(&[ids[0]]).expect("single existing");
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].id, ids[0]);
+        assert_eq!(one[0].info_hash, r_single.info_hash());
+        assert_eq!(one[0].name, "alpha.iso");
+        assert_eq!(one[0].total_size, 4_096);
+        assert_eq!(one[0].file_count, 1);
+        assert_eq!(one[0].source.as_deref(), Some("dht"));
+        assert_eq!(one[0].flags, r_single.flags());
+        assert_eq!(one[0].discovered_at, r_single.discovered_at());
+        assert_eq!(one[0].files_zstd, None);
+
+        assert_eq!(
+            reader.get_raw_by_ids(&[missing]).expect("single missing"),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn get_raw_by_ids_unsorted_duplicates_and_raw_files_zstd() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("batch_mixed.db");
+        let mut store =
+            SqliteMetadataStore::open(&db_path, &test_sqlite_cfg(SqlitePageSize::B4096))
+                .expect("open store");
+
+        let r_single = v1_record(1, "alpha.iso", StoredFilesLayout::SingleFile);
+        let top_files = vec![
+            TorrentFile {
+                path: "dir/video.mkv".to_owned(),
+                size: 3_000,
+            },
+            TorrentFile {
+                path: "dir/subs.srt".to_owned(),
+                size: 1_096,
+            },
+        ];
+        let r_hybrid = NewTorrentRecord::new(
+            InfoHash::Hybrid {
+                v1: InfoHashV1::new([2; 20]),
+                v2: InfoHashV2::new([3; 32]),
+            },
+            "hybrid_pack".to_owned(),
+            4_096,
+            StoredFilesLayout::MultiFile {
+                total_files: NonZeroU64::new(5).expect("non-zero"),
+                top_files: top_files.clone(),
+            },
+            true,
+            Some("tracker".to_owned()),
+            1_700_000_200,
+            11,
+        )
+        .expect("valid hybrid");
+        let compressed = compress_files(&top_files).expect("compress");
+        let r_zero_capped = v1_record(
+            4,
+            "zero_cap_multi",
+            StoredFilesLayout::MultiFile {
+                total_files: NonZeroU64::new(3).expect("non-zero"),
+                top_files: Vec::new(),
+            },
+        );
+        // Fourth row stores arbitrary non-zstd bytes in files_zstd to prove get_raw_by_ids
+        // does not decompress files_zstd eagerly.
+        let r_uncompressed_probe = v1_record(5, "raw_probe", StoredFilesLayout::SingleFile);
+
+        let ids = store
+            .append_batch(&[
+                PreparedAppend::new(&r_single, None).expect("p1"),
+                PreparedAppend::new(&r_hybrid, Some(&compressed)).expect("p2"),
+                PreparedAppend::new(&r_zero_capped, None).expect("p3"),
+                PreparedAppend::new(&r_uncompressed_probe, None).expect("p4"),
+            ])
+            .expect("append");
+        let invalid_zstd_payload = b"not-valid-zstd-frame".to_vec();
+        store
+            .conn
+            .execute(
+                "UPDATE torrents SET file_count = 2, flags = 0, files_zstd = ?1 WHERE id = ?2",
+                params![invalid_zstd_payload.as_slice(), ids[3].as_i64()],
+            )
+            .expect("set raw non-zstd bytes");
+
+        let reader = store.open_reader().expect("open reader");
+        let missing_low = TorrentId::try_from_u64(998).expect("998");
+        let missing_high = TorrentId::try_from_u64(999).expect("999");
+
+        let mixed = reader
+            .get_raw_by_ids(&[
+                ids[3],
+                missing_high,
+                ids[1],
+                ids[0],
+                ids[3],
+                missing_low,
+                ids[2],
+                ids[1],
+            ])
+            .expect("mixed batch");
+        assert_eq!(
+            mixed.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![ids[0], ids[1], ids[2], ids[3]]
+        );
+        assert_eq!(mixed[0].info_hash, r_single.info_hash());
+        assert_eq!(mixed[0].files_zstd, None);
+        assert_eq!(mixed[1].info_hash, r_hybrid.info_hash());
+        assert_eq!(mixed[1].name, "hybrid_pack");
+        assert_eq!(mixed[1].file_count, 5);
+        assert_eq!(mixed[1].source.as_deref(), Some("tracker"));
+        assert_eq!(mixed[1].flags, r_hybrid.flags());
+        assert_eq!(mixed[1].discovered_at, r_hybrid.discovered_at());
+        assert_eq!(mixed[1].files_zstd.as_deref(), Some(compressed.as_slice()));
+        assert_eq!(mixed[1].decompress_files().expect("decompress"), top_files);
+        assert_eq!(mixed[2].flags, r_zero_capped.flags());
+        assert_eq!(mixed[2].files_zstd, None);
+        assert_eq!(
+            mixed[3].files_zstd.as_deref(),
+            Some(invalid_zstd_payload.as_slice())
+        );
+    }
+
+    #[test]
+    fn get_raw_by_ids_chunk_boundaries_and_cross_chunk_ordering() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("chunked_batch.db");
+        let mut store =
+            SqliteMetadataStore::open(&db_path, &test_sqlite_cfg(SqlitePageSize::B4096))
+                .expect("open store");
+
+        let total_rows = 1_060_usize;
+        let records: Vec<NewTorrentRecord> = (0..total_rows)
+            .map(|i| {
+                let mut hash = [0_u8; 20];
+                let idx_bytes = u64::try_from(i + 1).expect("u64").to_be_bytes();
+                hash[..8].copy_from_slice(&idx_bytes);
+                NewTorrentRecord::new(
+                    InfoHash::V1(InfoHashV1::new(hash)),
+                    format!("torrent_{i:04}"),
+                    1_024 + u64::try_from(i).expect("u64"),
+                    StoredFilesLayout::SingleFile,
+                    false,
+                    None,
+                    1_700_000_000 + u64::try_from(i).expect("u64"),
+                    1,
+                )
+                .expect("valid record")
+            })
+            .collect();
+        let prepared: Vec<PreparedAppend<'_>> = records
+            .iter()
+            .map(|r| PreparedAppend::new(r, None).expect("prepared"))
+            .collect();
+        let ids = store.append_batch(&prepared).expect("append 1060 rows");
+        let reader = store.open_reader().expect("open reader");
+
+        // Exercise exact chunk boundaries around 500 and > 1000 rows in unsorted order with dupes.
+        for count in [499_usize, 500, 501, 1_050] {
+            let mut query_ids: Vec<TorrentId> = ids[..count].iter().copied().rev().collect();
+            query_ids.push(ids[0]);
+            query_ids.push(ids[count / 2]);
+            query_ids.push(TorrentId::try_from_u64(9_999_999).expect("missing"));
+
+            let rows = reader.get_raw_by_ids(&query_ids).expect("chunked query");
+            assert_eq!(rows.len(), count, "expected exact count for {count}");
+            assert!(
+                rows.windows(2).all(|w| w[0].id < w[1].id),
+                "rows must be strictly ascending for {count}"
+            );
+            for (idx, row) in rows.iter().enumerate() {
+                assert_eq!(row.id, ids[idx]);
+                assert_eq!(row.name, format!("torrent_{idx:04}"));
+            }
+        }
+    }
+
+    #[test]
+    fn get_raw_by_ids_rejects_corrupt_requested_row() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("corrupt_batch.db");
+        let mut store =
+            SqliteMetadataStore::open(&db_path, &test_sqlite_cfg(SqlitePageSize::B4096))
+                .expect("open store");
+
+        let valid = v1_record(7, "good_row", StoredFilesLayout::SingleFile);
+        let valid_ids = store
+            .append_batch(&[PreparedAppend::new(&valid, None).expect("prepared")])
+            .expect("append valid");
+
+        // Insert a corrupt row bypassing domain validation (IS_HYBRID without v2_hash).
+        let corrupt_flags =
+            i64::from((TorrentFlags::IS_SINGLE_FILE | TorrentFlags::IS_HYBRID).bits());
+        store
+            .conn
+            .execute(
+                INSERT_TORRENT_SQL,
+                params![
+                    Some([0x88_u8; 20].as_slice()),
+                    None::<&[u8]>,
+                    "corrupt_row",
+                    10_i64,
+                    1_i64,
+                    None::<&str>,
+                    corrupt_flags,
+                    100_i64,
+                    None::<&[u8]>
+                ],
+            )
+            .expect("raw insert corrupt row");
+        let corrupt_id = TorrentId::try_from_u64(store.max_id().expect("max_id")).expect("id");
+
+        let reader = store.open_reader().expect("open reader");
+
+        // Querying only the valid row succeeds even when a corrupt row exists elsewhere.
+        let ok_rows = reader.get_raw_by_ids(&valid_ids).expect("valid-only batch");
+        assert_eq!(ok_rows.len(), 1);
+        assert_eq!(ok_rows[0].id, valid_ids[0]);
+
+        // Including the corrupt row in a batch returns StoreError::CorruptRow.
+        assert!(matches!(
+            reader.get_raw_by_ids(&[valid_ids[0], corrupt_id]),
+            Err(StoreError::CorruptRow(_))
         ));
     }
 }
