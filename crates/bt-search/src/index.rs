@@ -6,6 +6,8 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bt_config::SearchIndexConfigResolved;
 use bt_protocol::metainfo::TorrentFile;
@@ -272,21 +274,7 @@ impl SearchIndexReader {
         cfg: &SearchIndexConfigResolved,
         sqlite_max_id: u64,
     ) -> Result<Self, SearchError> {
-        if !check_dir_exists(dir)? {
-            return Err(SearchError::IndexMissing(dir.to_path_buf()));
-        }
-        if fs::read_dir(dir)?.next().is_none() {
-            return Err(SearchError::IndexMissing(dir.to_path_buf()));
-        }
-        match fs::metadata(dir.join(META_JSON_FILE)) {
-            Ok(meta) if meta.is_file() => {}
-            Ok(_) => return Err(SearchError::IndexMissing(dir.to_path_buf())),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(SearchError::IndexMissing(dir.to_path_buf()));
-            }
-            Err(err) => return Err(SearchError::Io(err)),
-        }
-
+        ensure_existing_index_dir(dir)?;
         let tokenizer_cfg = TokenizerConfig::from(cfg);
         let (index, fields, _payload) = open_validated_index(dir, &tokenizer_cfg, sqlite_max_id)?;
         let reader = build_manual_reader(&index)?;
@@ -362,6 +350,10 @@ pub struct SearchIndexWriter {
     committed_last_id: u64,
     // Drop `writer` (releasing `.tantivy-writer.lock`) before releasing `<search_index_dir>.lock`.
     lock: SearchIndexLock,
+    #[cfg(test)]
+    fail_next_commit: AtomicBool,
+    #[cfg(test)]
+    fail_next_reload: AtomicBool,
 }
 
 impl fmt::Debug for SearchIndexWriter {
@@ -395,7 +387,6 @@ impl SearchIndexWriter {
     ) -> Result<Self, SearchError> {
         let _ = check_dir_exists(dir)?;
         let lock = SearchIndexLock::acquire(dir)?;
-        let tokenizer_cfg = TokenizerConfig::from(cfg);
 
         if !check_dir_exists(dir)? {
             fs::create_dir_all(dir)?;
@@ -410,6 +401,27 @@ impl SearchIndexWriter {
                 reason: "non-empty search index directory is missing meta.json".to_owned(),
             });
         }
+        Self::open_existing_locked(dir, cfg, sqlite_max_id, lock)
+    }
+
+    /// Opens an already-initialized search index using an already-held [`SearchIndexLock`]
+    /// (used by `open_or_create` and `rebuild_search_index --resume`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::IndexMissing`] if `dir` does not exist, is empty, or lacks `meta.json`,
+    /// or [`SearchError::InvalidIndexPath`], [`SearchError::IndexCorrupt`],
+    /// [`SearchError::IndexIncompatibleVersion`], [`SearchError::IndexIncompatibleConfig`],
+    /// [`SearchError::IndexAheadOfMetadata`], [`SearchError::IndexLocked`], [`SearchError::Tantivy`],
+    /// or [`SearchError::Io`].
+    pub(crate) fn open_existing_locked(
+        dir: &Path,
+        cfg: &SearchIndexConfigResolved,
+        sqlite_max_id: u64,
+        lock: SearchIndexLock,
+    ) -> Result<Self, SearchError> {
+        ensure_existing_index_dir(dir)?;
+        let tokenizer_cfg = TokenizerConfig::from(cfg);
         let (index, fields, payload) = open_validated_index(dir, &tokenizer_cfg, sqlite_max_id)?;
         let writer = open_tantivy_writer(dir, &index, cfg)?;
         let reader = build_manual_reader(&index)?;
@@ -425,6 +437,10 @@ impl SearchIndexWriter {
             },
             committed_last_id: payload.last_indexed_id,
             lock,
+            #[cfg(test)]
+            fail_next_commit: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_next_reload: AtomicBool::new(false),
         })
     }
 
@@ -466,6 +482,10 @@ impl SearchIndexWriter {
             },
             committed_last_id: 0,
             lock,
+            #[cfg(test)]
+            fail_next_commit: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_next_reload: AtomicBool::new(false),
         };
         handle.commit_with_watermark(0)?;
         Ok(handle)
@@ -514,6 +534,12 @@ impl SearchIndexWriter {
                 attempted: last_indexed_id,
             });
         }
+        #[cfg(test)]
+        if self.fail_next_commit.swap(false, Ordering::SeqCst) {
+            return Err(SearchError::Io(io::Error::other(
+                "injected search index commit failure",
+            )));
+        }
         let payload = IndexCommitPayload::for_config(&self.reader.tokenizer_cfg, last_indexed_id);
         let payload_json =
             serde_json::to_string(&payload).map_err(|err| SearchError::IndexCorrupt {
@@ -524,6 +550,12 @@ impl SearchIndexWriter {
         prepared.set_payload(&payload_json);
         prepared.commit()?;
         self.committed_last_id = last_indexed_id;
+        #[cfg(test)]
+        if self.fail_next_reload.swap(false, Ordering::SeqCst) {
+            return Err(SearchError::Io(io::Error::other(
+                "injected search index reader reload failure",
+            )));
+        }
         self.reader.reload()?;
         Ok(payload)
     }
@@ -536,6 +568,16 @@ impl SearchIndexWriter {
     pub fn rollback(&mut self) -> Result<(), SearchError> {
         self.writer.rollback()?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_next_commit_failure(&self) {
+        self.fail_next_commit.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_next_reload_failure(&self) {
+        self.fail_next_reload.store(true, Ordering::SeqCst);
     }
 
     /// Switches the writer to [`NoMergePolicy`] so a graceful shutdown commit does not spawn new
@@ -557,6 +599,12 @@ impl SearchIndexWriter {
         Ok(())
     }
 
+    /// Returns the filesystem directory path of this index writer.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Returns a clone of the paired [`SearchIndexReader`].
     #[must_use]
     pub fn reader(&self) -> SearchIndexReader {
@@ -573,6 +621,20 @@ impl SearchIndexWriter {
     #[must_use]
     pub const fn fields(&self) -> SearchFields {
         self.reader.fields
+    }
+}
+
+fn ensure_existing_index_dir(dir: &Path) -> Result<(), SearchError> {
+    if !check_dir_exists(dir)? || fs::read_dir(dir)?.next().is_none() {
+        return Err(SearchError::IndexMissing(dir.to_path_buf()));
+    }
+    match fs::metadata(dir.join(META_JSON_FILE)) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(SearchError::IndexMissing(dir.to_path_buf())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(SearchError::IndexMissing(dir.to_path_buf()))
+        }
+        Err(err) => Err(SearchError::Io(err)),
     }
 }
 

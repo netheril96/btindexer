@@ -5,6 +5,7 @@ pub mod engine;
 pub mod error;
 pub mod eval;
 pub mod index;
+pub mod indexer;
 pub mod linear;
 pub mod query;
 pub mod query_compiler;
@@ -20,6 +21,10 @@ pub use eval::{FileListPresence, Tribool};
 pub use index::{
     CURRENT_SCHEMA_VERSION, IndexCommitPayload, SearchIndexLock, SearchIndexReader,
     SearchIndexStatsSnapshot, SearchIndexWriter, build_schema, validate_search_rebuild_paths,
+};
+pub use indexer::{
+    RebuildSearchMode, RebuildSearchStats, SearchIndexMetrics, SearchIndexMetricsSnapshot,
+    SearchIndexSource, SearchIndexerHandle, SearchIndexerTask, StepOutcome, rebuild_search_index,
 };
 pub use linear::LinearScanEngine;
 pub use query::{MAX_QUERY_BYTES, MAX_QUERY_DEPTH, MAX_QUERY_TERMS, ParsedQuery};
