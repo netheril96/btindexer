@@ -23,8 +23,8 @@ use bt_dht::{
 };
 use bt_metainfo::{LiveMetadataFetcher, MetainfoMetrics};
 use bt_search::{
-    LinearScanEngine, LiveStatsLookup, NoStatsLookup, ParsedQuery, SearchEngine, SearchRequest,
-    SqliteSourceFactory, StatsLookup,
+    LinearScanEngine, LiveStatsLookup, NoStatsLookup, ParsedQuery, SearchEngine, SearchMode,
+    SearchRequest, SqliteSourceFactory, StatsLookup,
 };
 use bt_store::{
     BackfillCancellation, BackfillOutcome, ReadOnlyLookupStore, RebuildStats, SqliteMetadataReader,
@@ -685,6 +685,7 @@ async fn run_search<W: Write>(
             query: parsed_query,
             include_files,
             limit,
+            mode: SearchMode::LinearScan,
         })
         .await?;
 

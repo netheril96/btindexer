@@ -143,6 +143,19 @@ pub enum SearchError {
         max: usize,
     },
 
+    /// Requested ranked result limit exceeded the configured `search.max_ranked_limit`.
+    #[error("ranked search limit {requested} exceeds maximum permitted {max}")]
+    RankedLimitExceeded {
+        /// Requested result limit (`limit` query param or `default_ranked_limit`).
+        requested: usize,
+        /// Configured hard maximum (`search.max_ranked_limit`).
+        max: usize,
+    },
+
+    /// Indexed search mode (`stream` or `ranked`) was requested while search indexing is disabled.
+    #[error("search index is disabled; only linear scan (--mode linear) is available")]
+    SearchIndexDisabled,
+
     /// Search index directory does not exist, is empty, or is uninitialized.
     #[error("search index missing or uninitialized at `{}`", .0.display())]
     IndexMissing(PathBuf),

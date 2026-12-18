@@ -27,15 +27,30 @@ pub type SearchStream = mpsc::Receiver<Result<SearchHit, SearchError>>;
 pub type SearchFuture<'a> =
     Pin<Box<dyn Future<Output = Result<SearchStream, SearchError>> + Send + 'a>>;
 
-/// Parameters controlling a streaming search execution.
+/// Execution strategy selected for a [`SearchRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchMode {
+    /// Unranked streaming with segment-`min_value` ordering and per-chunk ascending
+    /// [`TorrentId`] hydration (`O(hydration_batch_size)` memory).
+    #[default]
+    IndexedStream,
+    /// Return BM25-ranked top-`K` indexed matches ordered by `(score DESC, torrent_id ASC)`.
+    IndexedRanked,
+    /// Streaming SQLite linear scan with Kleene pre-evaluation and literal substring matching.
+    LinearScan,
+}
+
+/// Parameters controlling a search execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchRequest {
-    /// Parsed and validated boolean substring query.
+    /// Parsed and validated boolean search query.
     pub query: ParsedQuery,
     /// When `true`, matches include decompressed `files` (`Some(Vec::new())` if none stored).
     pub include_files: bool,
     /// Optional hard cap on emitted matching hits.
     pub limit: Option<NonZeroUsize>,
+    /// Execution mode (indexed streaming, indexed ranked, or linear scan).
+    pub mode: SearchMode,
 }
 
 /// Single matching torrent emitted on [`SearchStream`].
@@ -106,6 +121,36 @@ pub trait MetadataSourceFactory: Send + Sync + 'static {
     fn open_source(&self) -> Result<Self::Source, StoreError>;
 }
 
+/// Batch metadata reader fetching validated rows for sorted [`TorrentId`] slices.
+pub trait MetadataBatchFetcher: Send + 'static {
+    /// Fetches and validates raw rows for `ids`, returning them in ascending [`TorrentId`] order
+    /// without prematurely decompressing `files_zstd` (missing IDs are omitted).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if querying or validating rows fails.
+    fn get_raw_by_ids(&self, ids: &[TorrentId]) -> Result<Vec<RawScannedRow>, StoreError>;
+}
+
+impl MetadataBatchFetcher for SqliteMetadataReader {
+    fn get_raw_by_ids(&self, ids: &[TorrentId]) -> Result<Vec<RawScannedRow>, StoreError> {
+        Self::get_raw_by_ids(self, ids)
+    }
+}
+
+/// Factory opening an independent [`MetadataBatchFetcher`] per search execution.
+pub trait MetadataBatchFactory: Send + Sync + 'static {
+    /// Concrete batch fetcher opened for a single indexed search.
+    type Fetcher: MetadataBatchFetcher;
+
+    /// Opens a read-only metadata batch fetcher.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if opening the metadata fetcher fails.
+    fn open_fetcher(&self) -> Result<Self::Fetcher, StoreError>;
+}
+
 /// Narrow seam for joining live or decayed [`SwarmStats`] onto matched rows.
 pub trait StatsLookup: Send + Sync + 'static {
     /// Looks up live [`SwarmStats`] for `id` evaluated at `now_unix`.
@@ -150,6 +195,14 @@ impl MetadataSourceFactory for SqliteSourceFactory {
     }
 }
 
+impl MetadataBatchFactory for SqliteSourceFactory {
+    type Fetcher = SqliteMetadataReader;
+
+    fn open_fetcher(&self) -> Result<Self::Fetcher, StoreError> {
+        SqliteMetadataReader::open_readonly(&self.metadata_db_path)
+    }
+}
+
 /// [`StatsLookup`] backed by a live [`TorrentStore`] (merging Fjall and dirty stats buffers).
 #[derive(Debug, Clone)]
 pub struct LiveStatsLookup {
@@ -186,4 +239,43 @@ impl StatsLookup for NoStatsLookup {
     ) -> Result<Option<SwarmStats>, StoreError> {
         Ok(None)
     }
+}
+
+/// Hydrates a [`RawScannedRow`] into a [`SearchHit`], optionally decompressing `files_zstd`
+/// and joining live [`SwarmStats`] evaluated at `now_unix`.
+pub(crate) fn hydrate_raw_row<S: StatsLookup>(
+    row: RawScannedRow,
+    include_files: bool,
+    stats_lookup: &S,
+    now_unix: u64,
+) -> Result<SearchHit, SearchError> {
+    let files = if include_files {
+        Some(row.decompress_files()?)
+    } else {
+        None
+    };
+    build_search_hit(row, files, stats_lookup, now_unix)
+}
+
+/// Builds a [`SearchHit`] from a [`RawScannedRow`] and pre-decoded optional `files`, joining
+/// live [`SwarmStats`] evaluated at `now_unix`.
+pub(crate) fn build_search_hit<S: StatsLookup>(
+    row: RawScannedRow,
+    files: Option<Vec<TorrentFile>>,
+    stats_lookup: &S,
+    now_unix: u64,
+) -> Result<SearchHit, SearchError> {
+    let stats = stats_lookup.get_live_stats(row.id, now_unix)?;
+    Ok(SearchHit {
+        id: row.id,
+        info_hash: row.info_hash,
+        name: row.name,
+        total_size: row.total_size,
+        file_count: row.file_count,
+        source: row.source,
+        flags: row.flags,
+        discovered_at: row.discovered_at,
+        files,
+        stats,
+    })
 }

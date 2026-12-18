@@ -287,6 +287,12 @@ impl SearchIndexReader {
         })
     }
 
+    /// Returns the filesystem directory path of this index reader.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Returns a point-in-time [`Searcher`] over the currently loaded index generation.
     #[must_use]
     pub fn searcher(&self) -> Searcher {

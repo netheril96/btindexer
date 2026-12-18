@@ -17,7 +17,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
-use bt_search::{ParsedQuery, SearchEngine, SearchError, SearchRequest, SearchStream};
+use bt_search::{ParsedQuery, SearchEngine, SearchError, SearchMode, SearchRequest, SearchStream};
 use bt_store::TorrentWithStats;
 use futures_util::stream;
 use serde::Deserialize;
@@ -217,6 +217,7 @@ async fn search_handler(
         query,
         include_files: params.include_files,
         limit: params.limit,
+        mode: SearchMode::LinearScan,
     };
 
     let rx = match state.search.search(req).await {

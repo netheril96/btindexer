@@ -9,12 +9,13 @@ pub mod indexer;
 pub mod linear;
 pub mod query;
 pub mod query_compiler;
+pub mod tantivy_engine;
 pub mod tokenizer;
 
 pub use engine::{
-    LiveStatsLookup, MetadataChunkSource, MetadataSourceFactory, NoStatsLookup,
-    SEARCH_CHANNEL_CAPACITY, SearchEngine, SearchFuture, SearchHit, SearchRequest, SearchStream,
-    SqliteSourceFactory, StatsLookup,
+    LiveStatsLookup, MetadataBatchFactory, MetadataBatchFetcher, MetadataChunkSource,
+    MetadataSourceFactory, NoStatsLookup, SEARCH_CHANNEL_CAPACITY, SearchEngine, SearchFuture,
+    SearchHit, SearchMode, SearchRequest, SearchStream, SqliteSourceFactory, StatsLookup,
 };
 pub use error::{QueryError, SearchError};
 pub use eval::{FileListPresence, Tribool};
@@ -29,6 +30,7 @@ pub use indexer::{
 pub use linear::LinearScanEngine;
 pub use query::{MAX_QUERY_BYTES, MAX_QUERY_DEPTH, MAX_QUERY_TERMS, ParsedQuery};
 pub use query_compiler::{MAX_COMPILED_CLAUSES, SearchFields, compile_query};
+pub use tantivy_engine::{CompositeSearchEngine, TantivySearchEngine};
 pub use tokenizer::{
     CURRENT_TOKENIZER_VERSION, EmittedToken, FILE_COMPONENT_POSITION_GAP, TokenizeMode,
     TokenizerConfig, build_pre_tokenized_files, build_pre_tokenized_name, normalize_text,

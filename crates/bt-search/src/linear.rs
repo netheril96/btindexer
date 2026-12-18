@@ -11,7 +11,8 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::engine::{
     MetadataChunkSource, MetadataSourceFactory, SEARCH_CHANNEL_CAPACITY, SearchEngine,
-    SearchFuture, SearchHit, SearchRequest, SearchStream, StatsLookup,
+    SearchFuture, SearchHit, SearchMode, SearchRequest, SearchStream, StatsLookup,
+    build_search_hit,
 };
 use crate::error::SearchError;
 use crate::eval::{FileListPresence, Tribool};
@@ -47,11 +48,23 @@ where
     }
 }
 
-fn default_unix_clock() -> u64 {
+pub(crate) fn default_unix_clock() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+pub(crate) fn validate_concurrency(
+    max_concurrent_searches: NonZeroUsize,
+) -> Result<Arc<Semaphore>, SearchError> {
+    if max_concurrent_searches.get() > Semaphore::MAX_PERMITS {
+        return Err(SearchError::InvalidConcurrency {
+            requested: max_concurrent_searches.get(),
+            max: Semaphore::MAX_PERMITS,
+        });
+    }
+    Ok(Arc::new(Semaphore::new(max_concurrent_searches.get())))
 }
 
 impl<F, S> LinearScanEngine<F, S> {
@@ -76,6 +89,23 @@ impl<F, S> LinearScanEngine<F, S> {
         )
     }
 
+    /// Creates a [`LinearScanEngine`] sharing a caller-owned concurrency `semaphore`.
+    #[must_use]
+    pub fn with_semaphore(
+        source_factory: Arc<F>,
+        stats_lookup: Arc<S>,
+        scan_chunk_size: NonZeroUsize,
+        concurrency_limiter: Arc<Semaphore>,
+    ) -> Self {
+        Self {
+            source_factory,
+            stats_lookup,
+            scan_chunk_size,
+            concurrency_limiter,
+            clock: Arc::new(default_unix_clock),
+        }
+    }
+
     /// Creates a [`LinearScanEngine`] with an injected `clock` returning Unix epoch seconds.
     ///
     /// # Errors
@@ -89,18 +119,12 @@ impl<F, S> LinearScanEngine<F, S> {
         max_concurrent_searches: NonZeroUsize,
         clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> Result<Self, SearchError> {
-        if max_concurrent_searches.get() > Semaphore::MAX_PERMITS {
-            return Err(SearchError::InvalidConcurrency {
-                requested: max_concurrent_searches.get(),
-                max: Semaphore::MAX_PERMITS,
-            });
-        }
-
+        let concurrency_limiter = validate_concurrency(max_concurrent_searches)?;
         Ok(Self {
             source_factory,
             stats_lookup,
             scan_chunk_size,
-            concurrency_limiter: Arc::new(Semaphore::new(max_concurrent_searches.get())),
+            concurrency_limiter,
             clock,
         })
     }
@@ -113,6 +137,9 @@ where
 {
     fn search(&self, request: SearchRequest) -> SearchFuture<'_> {
         Box::pin(async move {
+            if request.mode != SearchMode::LinearScan {
+                return Err(SearchError::SearchIndexDisabled);
+            }
             let permit = self
                 .concurrency_limiter
                 .clone()
@@ -233,30 +260,16 @@ fn process_row<S: StatsLookup>(
         }
     };
 
-    let stats = match stats_lookup.get_live_stats(row.id, now_unix) {
-        Ok(stats) => stats,
-        Err(err) => {
+    let row_id = row.id;
+    build_search_hit(row, files_opt, stats_lookup, now_unix)
+        .inspect_err(|err| {
             tracing::warn!(
                 error = %err,
-                torrent_id = row.id.get(),
+                torrent_id = row_id.get(),
                 "linear scan live stats lookup failed"
             );
-            return Err(SearchError::Store(err));
-        }
-    };
-
-    Ok(Some(SearchHit {
-        id: row.id,
-        info_hash: row.info_hash,
-        name: row.name,
-        total_size: row.total_size,
-        file_count: row.file_count,
-        source: row.source,
-        flags: row.flags,
-        discovered_at: row.discovered_at,
-        files: files_opt,
-        stats,
-    }))
+        })
+        .map(Some)
 }
 
 fn run_linear_scan<M, S>(
@@ -370,8 +383,17 @@ mod tests {
     use tokio::sync::{Notify, oneshot};
 
     use super::*;
-    use crate::engine::{LiveStatsLookup, NoStatsLookup, SqliteSourceFactory};
+    use crate::engine::{LiveStatsLookup, NoStatsLookup, SearchMode, SqliteSourceFactory};
     use crate::query::ParsedQuery;
+
+    fn linear_req(raw_query: &str) -> SearchRequest {
+        SearchRequest {
+            query: ParsedQuery::parse(raw_query).expect("parse"),
+            include_files: false,
+            limit: None,
+            mode: SearchMode::LinearScan,
+        }
+    }
 
     fn nz(v: usize) -> NonZeroUsize {
         NonZeroUsize::new(v).expect("non-zero")
@@ -547,6 +569,7 @@ mod tests {
                     query: ParsedQuery::parse("ubuntu OR debian").expect("parse"),
                     include_files: false,
                     limit: None,
+                    mode: SearchMode::LinearScan,
                 })
                 .await
                 .expect("search start"),
@@ -595,6 +618,7 @@ mod tests {
                 query: ParsedQuery::parse("ubuntu").expect("parse"),
                 include_files: true,
                 limit: None,
+                mode: SearchMode::LinearScan,
             })
             .await
             .expect("search start");
@@ -627,6 +651,7 @@ mod tests {
                     query: ParsedQuery::parse("ubuntu NOT cam").expect("parse"),
                     include_files: true,
                     limit: None,
+                    mode: SearchMode::LinearScan,
                 })
                 .await
                 .expect("search start"),
@@ -680,6 +705,7 @@ mod tests {
                     query: ParsedQuery::parse("ubuntu").expect("parse"),
                     include_files: false,
                     limit: None,
+                    mode: SearchMode::LinearScan,
                 })
                 .await
                 .expect("search"),
@@ -695,6 +721,7 @@ mod tests {
                     query: ParsedQuery::parse("ubuntu").expect("parse"),
                     include_files: true,
                     limit: None,
+                    mode: SearchMode::LinearScan,
                 })
                 .await
                 .expect("search"),
@@ -738,6 +765,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_indexed_modes_without_opening_source_or_consuming_permit() {
+        struct CountingEmptyFactory(Arc<AtomicUsize>);
+        impl MetadataSourceFactory for CountingEmptyFactory {
+            type Source = FakeChunkSource;
+            fn open_source(&self) -> Result<Self::Source, StoreError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(FakeChunkSource {
+                    chunks: Mutex::new(VecDeque::new()),
+                    scan_calls: Arc::new(AtomicUsize::new(0)),
+                    on_drop: None,
+                })
+            }
+        }
+
+        let open_count = Arc::new(AtomicUsize::new(0));
+
+        let engine = LinearScanEngine::new(
+            Arc::new(CountingEmptyFactory(Arc::clone(&open_count))),
+            Arc::new(NoStatsLookup),
+            nz(4),
+            nz(1),
+        )
+        .expect("engine");
+
+        for mode in [SearchMode::IndexedStream, SearchMode::IndexedRanked] {
+            let err = engine
+                .search(SearchRequest {
+                    query: ParsedQuery::parse("ubuntu").expect("parse"),
+                    include_files: false,
+                    limit: None,
+                    mode,
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(err, SearchError::SearchIndexDisabled));
+        }
+        assert_eq!(open_count.load(Ordering::SeqCst), 0);
+
+        let ok_hits = collect_stream(
+            engine
+                .search(linear_req("ubuntu"))
+                .await
+                .expect("linear ok"),
+        )
+        .await
+        .expect("collect");
+        assert_eq!(ok_hits.len(), 0);
+        assert_eq!(open_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn open_source_mid_scan_and_stats_errors_fail_closed_and_release_permit() {
         let permit_engine = LinearScanEngine::new(
             Arc::new(TwoOpenFactory(AtomicUsize::new(0))),
@@ -747,11 +825,7 @@ mod tests {
         )
         .expect("engine");
         let first_err = permit_engine
-            .search(SearchRequest {
-                query: ParsedQuery::parse("ubuntu").expect("parse"),
-                include_files: false,
-                limit: None,
-            })
+            .search(linear_req("ubuntu"))
             .await
             .expect_err("first open fails");
         assert!(matches!(
@@ -760,11 +834,7 @@ mod tests {
         ));
         let second_hits = collect_stream(
             permit_engine
-                .search(SearchRequest {
-                    query: ParsedQuery::parse("ubuntu").expect("parse"),
-                    include_files: false,
-                    limit: None,
-                })
+                .search(linear_req("ubuntu"))
                 .await
                 .expect("permit released on open failure"),
         )
@@ -794,11 +864,7 @@ mod tests {
         )
         .expect("engine");
         let mut mid_stream = mid_engine
-            .search(SearchRequest {
-                query: ParsedQuery::parse("ubuntu").expect("parse"),
-                include_files: false,
-                limit: None,
-            })
+            .search(linear_req("ubuntu"))
             .await
             .expect("start");
         assert_eq!(mid_stream.recv().await.unwrap().unwrap().id.get(), 1);
@@ -832,6 +898,7 @@ mod tests {
                 query: ParsedQuery::parse("ubuntu").expect("parse"),
                 include_files: false,
                 limit: None,
+                mode: SearchMode::LinearScan,
             })
             .await
             .expect("start");
@@ -865,6 +932,7 @@ mod tests {
                 query: ParsedQuery::parse("ubuntu").expect("parse"),
                 include_files: false,
                 limit: None,
+                mode: SearchMode::LinearScan,
             })
             .await
             .expect("start");
@@ -906,6 +974,7 @@ mod tests {
                 query: ParsedQuery::parse("ubuntu").expect("parse"),
                 include_files: false,
                 limit: None,
+                mode: SearchMode::LinearScan,
             })
             .await
             .expect("start");
@@ -966,6 +1035,7 @@ mod tests {
                         query: ParsedQuery::parse("ubuntu").expect("parse"),
                         include_files: false,
                         limit: limit.map(nz),
+                        mode: SearchMode::LinearScan,
                     })
                     .await
                     .expect("start"),
@@ -996,6 +1066,7 @@ mod tests {
                     query: ParsedQuery::parse("archlinux").expect("parse"),
                     include_files: false,
                     limit: None,
+                    mode: SearchMode::LinearScan,
                 })
                 .await
                 .expect("start"),
@@ -1107,6 +1178,7 @@ mod tests {
                 query: ParsedQuery::parse("ubuntu").expect("parse"),
                 include_files: false,
                 limit: None,
+                mode: SearchMode::LinearScan,
             })
             .await
             .expect("first search");
@@ -1120,6 +1192,7 @@ mod tests {
                 query: ParsedQuery::parse("ubuntu").expect("parse"),
                 include_files: false,
                 limit: None,
+                mode: SearchMode::LinearScan,
             })
             .await
             .expect_err("saturated");
@@ -1138,6 +1211,7 @@ mod tests {
                     query: ParsedQuery::parse("ubuntu").expect("parse"),
                     include_files: false,
                     limit: None,
+                    mode: SearchMode::LinearScan,
                 })
                 .await
                 .expect("permit released"),
@@ -1207,6 +1281,7 @@ mod tests {
                     query: ParsedQuery::parse("ubuntu").expect("parse"),
                     include_files: false,
                     limit: None,
+                    mode: SearchMode::LinearScan,
                 })
                 .await
                 .expect("search 1"),
@@ -1224,6 +1299,7 @@ mod tests {
                     query: ParsedQuery::parse("ubuntu").expect("parse"),
                     include_files: false,
                     limit: None,
+                    mode: SearchMode::LinearScan,
                 })
                 .await
                 .expect("search 2"),
@@ -1371,11 +1447,13 @@ mod tests {
                 query: live_query,
                 include_files: true,
                 limit: None,
+                mode: SearchMode::LinearScan,
             }),
             offline_engine.search(SearchRequest {
                 query: offline_query,
                 include_files: false,
                 limit: None,
+                mode: SearchMode::LinearScan,
             })
         );
 
