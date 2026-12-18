@@ -1,5 +1,7 @@
 //! Error types for `bt-search` query parsing and search execution.
 
+use std::path::PathBuf;
+
 use bt_store::{StoreError, TorrentId};
 
 /// Structured error returned when parsing a boolean substring search query fails.
@@ -140,6 +142,99 @@ pub enum SearchError {
         /// Configured hard maximum (`MAX_COMPILED_CLAUSES`).
         max: usize,
     },
+
+    /// Search index directory does not exist, is empty, or is uninitialized.
+    #[error("search index missing or uninitialized at `{}`", .0.display())]
+    IndexMissing(PathBuf),
+
+    /// Search index metadata, schema, or commit payload is missing or corrupted.
+    #[error("corrupt search index at `{}`: {reason}", path.display())]
+    IndexCorrupt {
+        /// Path to the search index directory.
+        path: PathBuf,
+        /// Human-readable corruption reason.
+        reason: String,
+    },
+
+    /// Search index was built with an incompatible schema or tokenizer version.
+    #[error(
+        "search index at `{}` has incompatible version \
+         (schema {found_schema} vs expected {expected_schema}, \
+          tokenizer {found_tokenizer} vs expected {expected_tokenizer}); run `btindexer rebuild-search`",
+        path.display()
+    )]
+    IndexIncompatibleVersion {
+        /// Path to the search index directory.
+        path: PathBuf,
+        /// Schema version found in the index commit payload.
+        found_schema: u32,
+        /// Schema version expected by this binary.
+        expected_schema: u32,
+        /// Tokenizer version found in the index commit payload.
+        found_tokenizer: u32,
+        /// Tokenizer version expected by this binary.
+        expected_tokenizer: u32,
+    },
+
+    /// Search index was built with incompatible tokenizer cap settings.
+    #[error(
+        "search index at `{}` has incompatible tokenizer config ({reason}); \
+         run `btindexer rebuild-search`",
+        path.display()
+    )]
+    IndexIncompatibleConfig {
+        /// Path to the search index directory.
+        path: PathBuf,
+        /// Description of the configuration mismatch.
+        reason: String,
+    },
+
+    /// Search index watermark is ahead of permanent SQLite `metadata.db` `max_id`.
+    #[error(
+        "search index at `{}` watermark ({index_last_id}) is ahead of SQLite max_id ({sqlite_max_id}); \
+         run `btindexer rebuild-search`",
+        path.display()
+    )]
+    IndexAheadOfMetadata {
+        /// Path to the search index directory.
+        path: PathBuf,
+        /// `last_indexed_id` recorded in the search index commit payload.
+        index_last_id: u64,
+        /// Highest permanent row ID in SQLite `metadata.db`.
+        sqlite_max_id: u64,
+    },
+
+    /// Attempted to commit a regressed search index `last_indexed_id` watermark.
+    #[error(
+        "non-monotonic search index watermark commit: previous {previous}, attempted {attempted}"
+    )]
+    NonMonotonicWatermark {
+        /// Previously committed `last_indexed_id`.
+        previous: u64,
+        /// Attempted regressed `last_indexed_id` (`attempted < previous`).
+        attempted: u64,
+    },
+
+    /// Exclusive advisory lock on `<search_index_dir>.lock` or Tantivy writer lock is held.
+    #[error("search index locked at `{}`", .0.display())]
+    IndexLocked(PathBuf),
+
+    /// Configured search index path is unsafe or invalid for index/rebuild operations.
+    #[error("invalid search index path `{}`: {reason}", path.display())]
+    InvalidIndexPath {
+        /// Invalid or unsafe path.
+        path: PathBuf,
+        /// Human-readable rejection reason.
+        reason: String,
+    },
+
+    /// Underlying Tantivy engine returned an error.
+    #[error("tantivy error: {0}")]
+    Tantivy(#[from] tantivy::TantivyError),
+
+    /// Filesystem I/O error during search index operations.
+    #[error("search index I/O error: {0}")]
+    Io(#[from] std::io::Error),
 
     /// Underlying metadata or stats storage returned an error.
     #[error("store error during search: {0}")]
