@@ -18,20 +18,22 @@ If a discovered candidate (#3 or #4) exists—including a dangling symlink—or 
 
 - **Canonical schema:** [../proto/config.proto](../proto/config.proto) (`btindexer.config.v1.Config`).
 - **Strict parsing:** Parsed with `prost-reflect` against the compiled protobuf descriptor. Unknown fields, UTF-8 BOM (`\u{FEFF}`), invalid UTF-8, directory paths, and files exceeding `4 MiB` (`4_194_304` bytes) are rejected at startup.
-- **Hardware auto-tuning:** On load, `SysHostProbe` inspects Linux `/proc/meminfo`, CPU parallelism, and `/sys/dev/block/<major>:<minor>/queue/rotational` independently for `metadata_db_path` and `derived_dir`, and clamps host RAM and CPU counts against effective Linux cgroup v2 (`memory.max`, `memory.high`, `cpu.max`) and cgroup v1 (`memory.limit_in_bytes`, `cpu.cfs_quota_us` / `cpu.cfs_period_us`) limits across `/proc/self/cgroup` ancestors. If probing fails (e.g. non-Linux or virtual filesystems), it logs a warning and falls back conservatively to `2 GiB` RAM, `2` CPUs, and HDD-safe defaults.
+- **Hardware auto-tuning:** On load, `SysHostProbe` inspects Linux `/proc/meminfo`, CPU parallelism, and `/sys/dev/block/<major>:<minor>/queue/rotational` independently for `metadata_db_path`, `derived_dir`, and `search_index_dir`, and clamps host RAM and CPU counts against effective Linux cgroup v2 (`memory.max`, `memory.high`, `cpu.max`) and cgroup v1 (`memory.limit_in_bytes`, `cpu.cfs_quota_us` / `cpu.cfs_period_us`) limits across `/proc/self/cgroup` ancestors. If probing fails (e.g. non-Linux or virtual filesystems), it logs a warning and falls back conservatively to `2 GiB` RAM, `2` CPUs, and HDD-safe defaults.
 - **Pinning defaults:** Run `btindexer config dump` to print every resolved and auto-tuned parameter as canonical `.textproto` so you can capture and pin an explicit configuration.
-- **`disable_*` boolean convention:** Every feature toggle defaults to `false` (enabled) so an empty configuration enables dual-stack DHT, BEP 42, default bootstrap nodes, passive announce harvesting, DHT node persistence, TCP/uTP metainfo transports, the HTTP API, and BEP 47 padding filtering.
+- **`disable_*` boolean convention:** Every feature toggle defaults to `false` (enabled) so an empty configuration enables dual-stack DHT, BEP 42, default bootstrap nodes, passive announce harvesting, DHT node persistence, TCP/uTP metainfo transports, the HTTP API, BEP 47 padding filtering, and the Tantivy search index (`search.disable_search_index: false`).
 
 ## Annotated `.textproto` Example
 
-The example below includes all six top-level sections (`storage`, `dht`, `metainfo`, `crawler`, `api`, `logging`):
+The example below includes all seven top-level sections (`storage`, `dht`, `metainfo`, `crawler`, `api`, `logging`, `search`):
 
 ```textproto
 storage {
   data_dir: "./data"
-  # Optional explicit overrides (default to <data_dir>/metadata.db and <data_dir>/derived):
+  # Optional explicit overrides (default to <data_dir>/metadata.db,
+  # <data_dir>/derived, and <data_dir>/search_index):
   # metadata_db_path: "/mnt/hdd/btindexer/metadata.db"
   # derived_dir: "/mnt/ssd/btindexer/derived"
+  # search_index_dir: "/mnt/ssd/btindexer/search_index"
 
   sqlite {
     page_size: 32768               # Power of two in [512, 65536]
@@ -131,20 +133,40 @@ logging {
   level: INFO                      # ERROR, WARN, INFO, DEBUG, TRACE
   json_format: false
 }
+
+search {
+  # Set disable_search_index: true (and omit all other search.* fields) to disable Tantivy indexing
+  disable_search_index: false
+  writer_memory_mb: 64             # Auto-tuned [16, 4096]
+  merge_threads: 1                 # Auto-tuned [1, 16] (1 on HDD, (cpus/2).clamp(1, 4) on SSD)
+  commit_batch_size: 2000          # [1, 1000000]
+  commit_interval_secs: 60         # [1, 86400]
+  rebuild_commit_batch_size: 250000 # [1000, 5000000]
+  max_indexed_name_tokens: 256     # [1, 65536]
+  max_indexed_file_tokens: 2048    # [1, 65536]
+  max_token_bytes: 64              # [8, 1024]
+  name_boost: 2.5                  # Finite float in (0.0, 100.0]
+  default_ranked_limit: 100        # [1, 100000]
+  max_ranked_limit: 10000          # [default_ranked_limit, 100000]
+  hydration_batch_size: 256        # [1, 10000]
+}
 ```
 
 ## Key Auto-Tuned & Static Defaults
 
-- **Auto-tuned storage defaults (`storage.*`):**
+- **Auto-tuned storage & search defaults (`storage.*`, `search.*`):**
   - `sqlite.page_size`: `32768` on HDD, `16384` on SSD.
   - `sqlite.persist_batch_size` / `persist_batch_interval_secs`: `1000` / `30s` on HDD; `500` / `15s` on SSD.
   - `fjall.cache_mb`: `(ram_mb / 16).clamp(64, 1024)`.
   - `fjall.write_buffer_mb`: `(ram_mb / 32).clamp(16, 128)` capped at `64` on HDD or `128` on SSD.
   - `fjall.compaction_workers`: `1` on HDD, `(cpu_count / 4).clamp(2, 4)` on SSD.
   - `triage_cache.memory_mb`: `(ram_mb / 16).clamp(64, 2048)`.
+  - `search.writer_memory_mb`: RAM `< 4 GiB` → `64`, `< 12 GiB` → `128`, `< 24 GiB` → `256`, `>= 24 GiB` → `512` (validated `[16, 4096]`).
+  - `search.merge_threads`: `1` on HDD (`search_index_dir`), `(cpu_count / 2).clamp(1, 4)` on SSD (validated `[1, 16]`).
 - **Other key defaults:**
-  - `storage.data_dir`: `./data` (`metadata.db`, `derived/`, and `dht_nodes.pb` inside it).
+  - `storage.data_dir`: `./data` (`metadata.db`, `derived/`, `search_index/`, and `dht_nodes.pb` inside it; `storage.search_index_dir` defaults to `<data_dir>/search_index` with sibling advisory lock `<search_index_dir>.lock`).
   - `storage.sqlite.synchronous`: `FULL`; `wal_checkpoint_interval_secs`: `300`; `fjall.stats_flush_interval_secs`: `60`.
+  - `search` defaults: `commit_batch_size = 2000`, `commit_interval_secs = 60`, `rebuild_commit_batch_size = 250000`, `max_indexed_name_tokens = 256`, `max_indexed_file_tokens = 2048`, `max_token_bytes = 64`, `name_boost = 2.5`, `default_ranked_limit = 100`, `max_ranked_limit = 10000`, `hydration_batch_size = 256`.
   - `dht.listen_ipv4` / `dht.listen_ipv6`: `0.0.0.0:33337` / `[::]:33337`.
   - `dht.bootstrap_nodes` (when omitted): `router.bittorrent.com:6881`, `dht.transmissionbt.com:6881`, `router.utorrent.com:6881`, `dht.libtorrent.org:25401`.
   - `dht.max_persisted_nodes_per_family`: `min(max_nodes_per_family, 2000)` (hard cap `65536`).
@@ -158,11 +180,12 @@ logging {
   - `dht.disable_default_bootstrap_nodes: true` fails if `dht.bootstrap_nodes` is empty.
   - `dht.disable_node_persistence: true` rejects setting `dht.persisted_nodes_path` or `dht.max_persisted_nodes_per_family`.
   - `api.disable_api: true` rejects setting any other `api.*` field (`listen_addr`, `listen_unix`, `unix_socket_mode`, `scan_chunk_size`, `max_concurrent_searches`).
+  - `search.disable_search_index: true` rejects setting any other `search.*` tuning field.
 - **Bounds & endpoints:**
   - `dht.listen_ipv4` / `listen_ipv6` reject port `0`, and `listen_ipv6` rejects IPv4-mapped IPv6 (`::ffff:x.x.x.x`).
   - `api.listen_unix` must be non-empty, contain no NUL bytes, not end with `/`, and fit within the `107`-byte Linux `sockaddr_un.sun_path` limit; `api.unix_socket_mode` requires `api.listen_unix` and must be in `0o001..=0o777`.
-  - Cross-field bounds: `dht.k_bucket_size <= dht.max_nodes_per_family`, `metainfo.hedged_peers_in_flight <= metainfo.max_peers_per_torrent`, `failed_hash_backoff.initial_delay_secs <= max_delay_secs` (`multiplier >= 1.0`).
-- **Lexical path conflict checks:** Rejects overlapping/identical paths among `data_dir`, `metadata_db_path` (and its `-wal`/`-shm`/`-journal` sidecars), `derived_dir` (and `<derived_dir>.lock`), `dht.persisted_nodes_path`, and `api.listen_unix`.
+  - Cross-field bounds: `dht.k_bucket_size <= dht.max_nodes_per_family`, `metainfo.hedged_peers_in_flight <= metainfo.max_peers_per_torrent`, `failed_hash_backoff.initial_delay_secs <= max_delay_secs` (`multiplier >= 1.0`), `search.default_ranked_limit <= search.max_ranked_limit` (`name_boost` finite in `(0.0, 100.0]`).
+- **Lexical path conflict checks:** Rejects overlapping/identical paths (including bidirectional descendant containment) among `data_dir`, `metadata_db_path` (and its `-wal`/`-shm`/`-journal` sidecars), `derived_dir` (and `<derived_dir>.lock`), `search_index_dir` (and `<search_index_dir>.lock`), `dht.persisted_nodes_path`, and `api.listen_unix`.
 
 ## Related
 

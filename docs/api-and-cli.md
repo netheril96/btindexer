@@ -35,6 +35,7 @@ Returns a `StatsDto` JSON snapshot in `O(1)` (on SQLite schema `v2`, `torrent_co
 
 - `mode`: `"daemon"` or `"search_only"`
 - `store` (`StoreStatsDto`): `max_id`, `torrent_count`, `db_size_bytes`, `last_indexed_id` (`u64 | null`), `derived_locked` (`bool`), and daemon-only fields (`dirty_stats_entries`, `dropped_stats_updates`, `triage_cache_len`, `in_flight_count` — `null` in `search_only` mode).
+- `search_index` (`SearchIndexStatsDto`, omitted when `search.disable_search_index: true` or offline index is missing/unreadable): `last_indexed_id`, `lag_rows` (`max_id.saturating_sub(last_indexed_id)`), `docs`, `segments`, `disk_bytes`, plus daemon-only fields (`commits_total`, `docs_indexed_total`, `last_commit_duration_ms`, `catching_up` — omitted when `None`).
 - `dht` (`DhtStatsDto`, omitted when `mode == "search_only"`): `packets_sent`, `packets_received`, `malformed_dropped`, `rate_limited_dropped`, `passive_announces_emitted`, `passive_announces_dropped`, `outbound_timeouts`, `bep42_rekeys`, `routing_nodes_v4`, `routing_nodes_v6`.
 - `metainfo` (`MetainfoStatsDto`, omitted when `mode == "search_only"`): `tcp_attempts`, `utp_attempts`, `tcp_success`, `utp_success`, `v4_attempts`, `v4_success`, `v6_attempts`, `v6_success`, `rate_limited`, `timeouts`, `connect_errors`, `handshake_errors`, `missing_metadata`, `protocol_errors`, `peer_rejects`, `hash_mismatches`, `invalid_metainfo`.
 - `crawler` (`CrawlerStatsDto`, omitted when `mode == "search_only"`): `bootstrap_runs`, `bootstrap_errors`, `discovered_nodes_dropped`, `samples_received`, `passive_announces_received`, `triaged_new`, `triaged_known`, `triaged_skipped`, `triage_errors`, `get_peers_ok`, `get_peers_empty`, `get_peers_fanout_queries`, `get_peers_fanout_peers_found`, `metadata_fetched`, `metadata_failed`, `metadata_rate_limited`, `filter_rejected_private`, `filter_rejected_name_short`, `filter_rejected_size_small`, `invalid_record_errors`, `torrents_persisted`, `persist_errors`, `failed_batch_errors`, `banned_batch_errors`, `stats_flushed`, `stats_flush_errors`, `wal_checkpoint_errors`.
@@ -46,13 +47,14 @@ Exposes all `StatsDto` gauges and counters in standard Prometheus `0.0.4` text e
 - `200 OK` (`GET` / `HEAD`): returns Prometheus text exposition on `GET`, or matching headers with an empty body on `HEAD`.
 - `405 Method Not Allowed`: returned for unsupported HTTP methods (such as `POST`), including security headers.
 - `500 Internal Server Error`: returned as sanitized `ApiErrorDto` JSON (`code: "internal_error"`) if taking the stats snapshot fails, never partial Prometheus output.
-- **Daemon mode (`btindexer_mode_info{mode="daemon"} 1`):** emits **37 metric families** (**64 time series**) across:
+- **Daemon mode (`btindexer_mode_info{mode="daemon"} 1`):** emits **46 metric families** (**73 time series** when `search_index` is enabled; **37 families** / **64 series** when `search.disable_search_index: true`) across:
   - `mode`: `btindexer_mode_info`
   - `store`: `btindexer_store_torrents`, `btindexer_store_max_id`, `btindexer_store_db_size_bytes`, `btindexer_store_last_indexed_id`, `btindexer_store_derived_locked`, `btindexer_store_dirty_stats_entries`, `btindexer_store_dropped_stats_updates_total`, `btindexer_store_triage_cache_entries`, `btindexer_store_in_flight_hashes`
+  - `search_index` (when enabled): gauges `btindexer_search_index_last_indexed_id`, `btindexer_search_index_lag_rows`, `btindexer_search_index_docs`, `btindexer_search_index_segments`, `btindexer_search_index_disk_bytes`, `btindexer_search_index_last_commit_duration_ms`, `btindexer_search_index_catching_up`; counters `btindexer_search_index_commits_total`, `btindexer_search_index_docs_indexed_total`
   - `dht`: `btindexer_dht_packets_total`, `btindexer_dht_packets_dropped_total`, `btindexer_dht_passive_announces_total`, `btindexer_dht_outbound_timeouts_total`, `btindexer_dht_bep42_rekeys_total`, `btindexer_dht_routing_nodes`
   - `metainfo`: `btindexer_metainfo_attempts_by_transport_total`, `btindexer_metainfo_successes_by_transport_total`, `btindexer_metainfo_attempts_by_family_total`, `btindexer_metainfo_successes_by_family_total`, `btindexer_metainfo_errors_total` (transport-sliced and IP-family-sliced totals live in separate metric families so `sum(...)` never double-counts)
   - `crawler`: `btindexer_crawler_bootstrap_runs_total`, `btindexer_crawler_bootstrap_errors_total`, `btindexer_crawler_discovered_nodes_dropped_total`, `btindexer_crawler_samples_received_total`, `btindexer_crawler_passive_announces_received_total`, `btindexer_crawler_triaged_total`, `btindexer_crawler_triage_errors_total`, `btindexer_crawler_get_peers_total`, `btindexer_crawler_get_peers_fanout_queries_total`, `btindexer_crawler_get_peers_fanout_peers_found_total`, `btindexer_crawler_metadata_fetches_total`, `btindexer_crawler_filter_rejected_total`, `btindexer_crawler_invalid_record_errors_total`, `btindexer_crawler_torrents_persisted_total`, `btindexer_crawler_store_errors_total`, `btindexer_crawler_stats_flushed_total`
-- **`--search-only` mode (`btindexer_mode_info{mode="search_only"} 1`):** omits `None` optional `store` metrics (`btindexer_store_dirty_stats_entries`, `btindexer_store_dropped_stats_updates_total`, `btindexer_store_triage_cache_entries`, `btindexer_store_in_flight_hashes`, and `btindexer_store_last_indexed_id` if unavailable) and daemon-only `btindexer_dht_*`, `btindexer_metainfo_*`, and `btindexer_crawler_*` families completely rather than fabricating `0` series.
+- **`--search-only` mode (`btindexer_mode_info{mode="search_only"} 1`):** omits `None` optional `store` metrics (`btindexer_store_dirty_stats_entries`, `btindexer_store_dropped_stats_updates_total`, `btindexer_store_triage_cache_entries`, `btindexer_store_in_flight_hashes`, and `btindexer_store_last_indexed_id` if unavailable), daemon-only `search_index` series (`btindexer_search_index_commits_total`, `btindexer_search_index_docs_indexed_total`, `btindexer_search_index_last_commit_duration_ms`, `btindexer_search_index_catching_up`, or all `btindexer_search_index_*` if disabled), and daemon-only `btindexer_dht_*`, `btindexer_metainfo_*`, and `btindexer_crawler_*` families completely rather than fabricating `0` series.
 
 #### `GET /v1/torrents/{hash}`
 
@@ -67,17 +69,21 @@ Point lookup by case-insensitive 40-hex v1 or 64-hex v2 info-hash.
 
 `TorrentDto` fields: `id`, `v1_hash` (`string | null`), `v2_hash` (`string | null`), `magnet`, `name`, `total_size`, `file_count`, `source` (`string | null`), `private`, `files_truncated`, `files_unknown`, `discovered_at`, plus optional `files` (`[{ "path": string, "size": u64 }]`) and optional `stats` (`{ "last_seen_at": u64, "discovery_peers": u32, "passive_hits_total": u64, "recent_activity_milli": u32 }`).
 
-#### `GET /v1/search?q=<QUERY>&include_files=<BOOL>&limit=<USIZE>`
+#### `GET /v1/search?q=<QUERY>&include_files=<BOOL>&limit=<USIZE>&mode=<MODE>`
 
-Streams matching `TorrentDto` records as `Content-Type: application/x-ndjson` (one JSON object per line). See [Search Query Syntax](search.md) for `q` rules.
+Streams matching `TorrentDto` records as `Content-Type: application/x-ndjson` (one JSON object per line). See [Search Query Syntax & Modes](search.md) for `q` and mode rules.
 
-- `q` (required): boolean substring query.
+- `q` (required): boolean search query.
+- `mode` (optional, default `stream`): execution strategy — `stream` (Tantivy unranked streaming), `ranked` (Tantivy BM25 relevance ranking with `name` boosted over `files`), or `linear` (case-insensitive literal substring scan directly over `metadata.db`).
 - `include_files` (optional, default `false`): include stored `files` array on each emitted `TorrentDto`.
-- `limit` (optional, `>= 1`): stop after emitting `limit` matches (`0` fails with `400`).
+- `limit` (optional, `>= 1`): stop after emitting `limit` matches (`0` fails with `400`). In `mode=ranked`, defaults to `search.default_ranked_limit` (`100`) and rejects `limit > search.max_ranked_limit` (`10000`) with `400`.
 - `stats` is populated with decayed swarm statistics in both `daemon` and `search_only` modes (when present in `derived/`).
 - Pre-stream errors:
-  - `400 Bad Request` (`code: "invalid_query_params"`): missing/malformed query parameters (e.g. `limit=0`).
+  - `400 Bad Request` (`code: "invalid_query_params"`): missing/malformed query parameters (e.g. `limit=0`, invalid `mode`, or `mode=ranked` `limit > search.max_ranked_limit`).
   - `400 Bad Request` (`code: "invalid_query"`): `q` failed `ParsedQuery::parse`.
+  - `400 Bad Request` (`code: "unindexable_query"`): in `stream`/`ranked`, a query term tokenized to zero tokens (e.g., `"---"`) or exceeded `search.max_token_bytes`; retry with `mode=linear`.
+  - `400 Bad Request` (`code: "query_too_complex"`): in `stream`/`ranked`, the compiled Tantivy query exceeded the `1024` posting-list clause limit.
+  - `503 Service Unavailable` (`code: "search_index_disabled"`): `mode=stream` or `mode=ranked` was requested while `search.disable_search_index: true` (pass `mode=linear` instead).
   - `503 Service Unavailable` (`code: "service_unavailable"`): `api.max_concurrent_searches` limit reached.
 - Mid-stream error: if a storage or serialization error occurs after `200 OK` headers are sent, the stream emits a final NDJSON error line and closes:
 
@@ -117,21 +123,22 @@ Invalid `search` queries and invalid `lookup` hashes always fail fast with exit 
 
 | Command | Mode / Locking | Description |
 | --- | --- | --- |
-| `btindexer serve` | Holds `<derived_dir>.lock` | Runs DHT crawler, `TorrentStore`, and HTTP/UDS API. |
-| `btindexer serve --search-only` | Read-only SQLite WAL + holds `<derived_dir>.lock` | Serves `O(1)` `/v1/torrents/{hash}`, `/v1/search` (with live `stats`), `/v1/stats`, `/metrics`, and `/healthz` from existing `metadata.db` and `derived/` without binding DHT/uTP sockets or running `sync_tail()`. Aborts fast (exit `1`) if `metadata.db` or `derived/` is missing or if `<derived_dir>.lock` is held by another `btindexer` instance; fails with exit `2` if `api.disable_api` is `true`. |
-| `btindexer search <QUERY>` | Online UDS (default) or `--offline` SQLite WAL | Streams matches (`--include-files`, `--limit <N>`, `--format text\|ndjson`, `--socket <PATH>`, `--offline`). |
+| `btindexer serve` | Holds `<derived_dir>.lock` and (if enabled) `<search_index_dir>.lock` | Runs DHT crawler, `TorrentStore`, background `SearchIndexerTask`, and HTTP/UDS API. |
+| `btindexer serve --search-only` | Read-only SQLite WAL + lock-free `search_index/` + holds `<derived_dir>.lock` | Serves `O(1)` `/v1/torrents/{hash}`, `/v1/search` (all modes), `/v1/stats`, `/metrics`, and `/healthz` from existing `metadata.db`, `derived/`, and `search_index/` (when enabled) without binding DHT/uTP sockets or acquiring `<search_index_dir>.lock`. Aborts fast (exit `1`) if `metadata.db`, `derived/`, or enabled `search_index/` is missing/incompatible or if `<derived_dir>.lock` is held; fails with exit `2` if `api.disable_api` is `true`. |
+| `btindexer search <QUERY>` | Online UDS (default) or `--offline` concurrent SQLite WAL + lock-free `search_index/` | Searches indexed torrents (`--mode stream\|ranked\|linear`, default `stream`, `--include-files`, `--limit <N>`, `--format text\|ndjson`, `--socket <PATH>`, `--offline`). Concurrent `--offline --mode stream\|ranked` reads work without acquiring `<search_index_dir>.lock` even while `btindexer serve` is running. |
 | `btindexer lookup <HASH>` | Online UDS (default) or `--offline` (`<derived_dir>.lock`) | Looks up 40-hex v1 or 64-hex v2 hash (`--format text\|json`, `--socket <PATH>`, `--offline`). In `--offline` mode, fails with exit `1` if `serve` holds `<derived_dir>.lock`. |
-| `btindexer stats` | Online UDS (default) or `--offline` SQLite + lock check | Prints server, DHT/metainfo/crawler (online daemon), and store stats (`--format text\|json`, `--socket <PATH>`, `--offline`). |
-| `btindexer rebuild-derived` | Offline; acquires `<derived_dir>.lock` | Rebuilds Fjall `derived/` from permanent `metadata.db`. Stop `serve` before running. |
+| `btindexer stats` | Online UDS (default) or `--offline` SQLite + lock/index check | Prints server, store, search index, and (online daemon) DHT/metainfo/crawler stats (`--format text\|json`, `--socket <PATH>`, `--offline`). |
+| `btindexer rebuild-derived` | Offline; acquires `<derived_dir>.lock` | Rebuilds Fjall `derived/` from permanent `metadata.db` without touching `search_index/`. Stop `serve` before running. |
+| `btindexer rebuild-search [--resume]` | Offline; acquires `<search_index_dir>.lock` | Rebuilds Tantivy `search_index/` from permanent `metadata.db` (`--resume` continues from the committed `last_indexed_id` watermark instead of wiping). Interruptible via `SIGINT`/`SIGTERM`, failing fast with exit `2` if `search.disable_search_index: true` or exit `1` if `serve` holds `<search_index_dir>.lock`. |
 | `btindexer config dump` | Pure config resolution | Prints effective hardware-tuned configuration as `.textproto`. |
 
 ## Exit Codes
 
 ### `btindexer`
 
-- **`0`**: Success, downstream stdout `BrokenPipe` (e.g., `btindexer search ... | head -n 1`), or clean `SIGINT`/`SIGTERM` shutdown of `serve`.
-- **`1`**: Runtime/I/O/storage/search/DHT/API/UDS-client/shutdown-durability errors, unreachable UDS in online mode, lock contention or missing `derived/` on `serve --search-only` / `lookup --offline` / `rebuild-derived`, or `lookup` torrent not found.
-- **`2`**: Invalid or conflicting CLI flags (`clap` errors, `--offline --socket`, empty/NUL `--socket`, missing UDS config in online mode, or `serve --search-only` with `api.disable_api: true`), config discovery/load/validation errors, invalid `search` query syntax, or invalid `lookup` hash length/hex.
+- **`0`**: Success, downstream stdout `BrokenPipe` (e.g., `btindexer search ... | head -n 1`), or clean `SIGINT`/`SIGTERM` shutdown of `serve` / `rebuild-search`.
+- **`1`**: Runtime/I/O/storage/search/DHT/API/UDS-client/shutdown-durability errors, unreachable UDS in online mode, `SearchIndexDisabled`, lock contention or missing `derived/` / `search_index/` on `serve --search-only` / `lookup --offline` / `rebuild-derived` / `rebuild-search`, or `lookup` torrent not found.
+- **`2`**: Invalid or conflicting CLI flags (`clap` errors, `--offline --socket`, empty/NUL `--socket`, missing UDS config in online mode, `serve --search-only` with `api.disable_api: true`, or `rebuild-search` with `search.disable_search_index: true`), config discovery/load/validation errors, invalid `search` query syntax, unindexable/over-complex indexed queries, `ranked` limit exceeding `search.max_ranked_limit` (matching both offline and online HTTP `400`), or invalid `lookup` hash length/hex.
 
 ### `btindexer-import-bitmagnet`
 
