@@ -19,12 +19,16 @@ pedantic = { level = "warn", priority = -1 }
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 crc32c = "0.6"
+fast2s = "0.3"
 fjall = "3"
 futures-util = "0.3"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+icu_casemap = "2"
+icu_normalizer = "2"
+icu_properties = "2"
 librqbit-dualstack-sockets = "0.7"
 librqbit-utp = "0.7"
 prost = "0.14"
@@ -41,6 +45,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 socket2 = "0.6"
 subtle = "2.6"
+tantivy = "0.27"
 tempfile = "3"
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

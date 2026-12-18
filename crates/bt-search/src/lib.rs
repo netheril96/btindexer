@@ -6,6 +6,7 @@ pub mod error;
 pub mod eval;
 pub mod linear;
 pub mod query;
+pub mod tokenizer;
 
 pub use engine::{
     LiveStatsLookup, MetadataChunkSource, MetadataSourceFactory, NoStatsLookup,
@@ -16,3 +17,8 @@ pub use error::{QueryError, SearchError};
 pub use eval::{FileListPresence, Tribool};
 pub use linear::LinearScanEngine;
 pub use query::{MAX_QUERY_BYTES, MAX_QUERY_DEPTH, MAX_QUERY_TERMS, ParsedQuery};
+pub use tokenizer::{
+    CURRENT_TOKENIZER_VERSION, EmittedToken, FILE_COMPONENT_POSITION_GAP, TokenizeMode,
+    TokenizerConfig, build_pre_tokenized_files, build_pre_tokenized_name, normalize_text,
+    tokenize_query_term, tokenize_text,
+};

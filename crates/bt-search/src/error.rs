@@ -121,6 +121,17 @@ pub enum SearchError {
     #[error("search worker task failed to join")]
     TaskJoin,
 
+    /// Query term tokenized to zero tokens or exceeded `max_token_bytes` in an indexed mode.
+    #[error(
+        "query term `{term}` cannot be evaluated by the search index ({reason}); try --mode linear"
+    )]
+    UnindexableQueryTerm {
+        /// Raw query term text from the user query.
+        term: String,
+        /// Human-readable reason the term could not be indexed.
+        reason: &'static str,
+    },
+
     /// Underlying metadata or stats storage returned an error.
     #[error("store error during search: {0}")]
     Store(#[from] StoreError),
