@@ -53,6 +53,12 @@ impl ParsedQuery {
 
         Ok(Self { root })
     }
+
+    /// Returns the parsed AST root expression.
+    #[must_use]
+    pub(crate) const fn root(&self) -> &QueryExpr {
+        &self.root
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +72,7 @@ pub(crate) enum QueryExpr {
 /// Pre-lowercased, non-empty search term compiled for fast matching.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompiledTerm {
+    raw: String,
     needle_lower: String,
     is_ascii: bool,
 }
@@ -76,9 +83,16 @@ impl CompiledTerm {
         debug_assert_ne!(needle_lower, "");
         let is_ascii = needle_lower.is_ascii();
         Self {
+            raw: raw.to_owned(),
             needle_lower,
             is_ascii,
         }
+    }
+
+    /// Returns the original un-lowercased term text (used by the Tantivy query compiler).
+    #[must_use]
+    pub(crate) fn raw(&self) -> &str {
+        &self.raw
     }
 
     /// Returns `true` if `haystack` contains this term under `str::to_lowercase()` semantics.

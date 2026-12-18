@@ -132,6 +132,15 @@ pub enum SearchError {
         reason: &'static str,
     },
 
+    /// Compiled Tantivy query expanded to more posting-list clauses than permitted.
+    #[error("compiled query requires {clauses} posting-list clauses (maximum permitted: {max})")]
+    QueryTooComplex {
+        /// Total posting-list terms generated across indexed fields.
+        clauses: usize,
+        /// Configured hard maximum (`MAX_COMPILED_CLAUSES`).
+        max: usize,
+    },
+
     /// Underlying metadata or stats storage returned an error.
     #[error("store error during search: {0}")]
     Store(#[from] StoreError),
