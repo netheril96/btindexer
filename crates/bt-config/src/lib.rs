@@ -27,15 +27,27 @@ pub use resolved::{
     BootstrapNodeKind, CrawlerConfigResolved, DEFAULT_BOOTSTRAP_NODES, DEFAULT_DATA_DIR,
     DEFAULT_DHT_PORT, DEFAULT_MAX_CONCURRENT_SEARCHES, DEFAULT_MAX_PERSISTED_NODES_CAP,
     DEFAULT_METADATA_SIZE_BYTES, DEFAULT_PERSISTED_NODES_FILENAME, DEFAULT_SCAN_CHUNK_SIZE,
+    DEFAULT_SEARCH_COMMIT_BATCH_SIZE, DEFAULT_SEARCH_COMMIT_INTERVAL_SECS,
+    DEFAULT_SEARCH_HYDRATION_BATCH_SIZE, DEFAULT_SEARCH_INDEX_DIRNAME,
+    DEFAULT_SEARCH_MAX_INDEXED_FILE_TOKENS, DEFAULT_SEARCH_MAX_INDEXED_NAME_TOKENS,
+    DEFAULT_SEARCH_MAX_RANKED_LIMIT, DEFAULT_SEARCH_MAX_TOKEN_BYTES, DEFAULT_SEARCH_NAME_BOOST,
+    DEFAULT_SEARCH_RANKED_LIMIT, DEFAULT_SEARCH_REBUILD_COMMIT_BATCH_SIZE,
     DEFAULT_UNIX_SOCKET_MODE, DhtConfigResolved, FilterConfigResolved, FjallConfigResolved,
     IpFamilies, Ipv4DhtEndpoint, Ipv6DhtEndpoint, LogLevel, LoggingConfigResolved,
     MAX_FILES_PER_TORRENT_CAP, MAX_MEMORY_MB, MAX_METADATA_SIZE_BYTES,
-    MAX_PERSISTED_NODES_PER_FAMILY, MAX_UNIX_SOCKET_PATH_BYTES, MAX_VIRTUAL_NODES_PER_FAMILY,
-    MIN_METADATA_SIZE_BYTES, MemorySizeMb, MetadataSizeLimit, MetainfoConfigResolved,
-    NodePersistenceConfig, PeerTransports, PositiveF64, RateLimit, ResolvedConfig,
-    SqliteConfigResolved, SqlitePageSize, SqliteSynchronous, StorageConfigResolved,
-    TcpTransportConfig, TriageCacheConfigResolved, UnixSocketConfig, UnixSocketMode,
-    UnixSocketPath, UtpTransportConfig, resolve_storage_paths, resolve_with_resources,
+    MAX_PERSISTED_NODES_PER_FAMILY, MAX_SEARCH_COMMIT_BATCH_SIZE, MAX_SEARCH_COMMIT_INTERVAL_SECS,
+    MAX_SEARCH_HYDRATION_BATCH_SIZE, MAX_SEARCH_INDEXED_TOKENS, MAX_SEARCH_MERGE_THREADS,
+    MAX_SEARCH_NAME_BOOST, MAX_SEARCH_RANKED_LIMIT_CAP, MAX_SEARCH_REBUILD_COMMIT_BATCH_SIZE,
+    MAX_SEARCH_TOKEN_BYTES, MAX_SEARCH_WRITER_MEMORY_MB, MAX_UNIX_SOCKET_PATH_BYTES,
+    MAX_VIRTUAL_NODES_PER_FAMILY, MIN_METADATA_SIZE_BYTES, MIN_SEARCH_COMMIT_BATCH_SIZE,
+    MIN_SEARCH_COMMIT_INTERVAL_SECS, MIN_SEARCH_HYDRATION_BATCH_SIZE, MIN_SEARCH_INDEXED_TOKENS,
+    MIN_SEARCH_MERGE_THREADS, MIN_SEARCH_RANKED_LIMIT, MIN_SEARCH_REBUILD_COMMIT_BATCH_SIZE,
+    MIN_SEARCH_TOKEN_BYTES, MIN_SEARCH_WRITER_MEMORY_MB, MemorySizeMb, MetadataSizeLimit,
+    MetainfoConfigResolved, NodePersistenceConfig, PeerTransports, PositiveF64, RateLimit,
+    ResolvedConfig, SearchConfigResolved, SearchIndexConfigResolved, SqliteConfigResolved,
+    SqlitePageSize, SqliteSynchronous, StorageConfigResolved, TcpTransportConfig,
+    TriageCacheConfigResolved, UnixSocketConfig, UnixSocketMode, UnixSocketPath,
+    UtpTransportConfig, resolve_storage_paths, resolve_with_resources,
 };
 
 /// Generated protobuf types for `btindexer.config.v1`.
@@ -101,6 +113,7 @@ mod tests {
             "btindexer.config.v1.CrawlerConfig",
             "btindexer.config.v1.ApiConfig",
             "btindexer.config.v1.LoggingConfig",
+            "btindexer.config.v1.SearchConfig",
         ];
         for name in expected_messages {
             assert!(
@@ -221,6 +234,7 @@ mod tests {
                 "disable_bep47_padding_filter",
             ),
             ("btindexer.config.v1.ApiConfig", "disable_api"),
+            ("btindexer.config.v1.SearchConfig", "disable_search_index"),
         ];
         for (msg_name, field_name) in disable_booleans {
             let msg = pool
@@ -238,6 +252,46 @@ mod tests {
 
         let config = proto::Config::default();
         assert_eq!(prost::Message::encoded_len(&config), 0);
+    }
+
+    #[test]
+    fn search_config_schema_fields_track_optional_presence() {
+        let pool = descriptor_pool().expect("descriptor pool should decode");
+        let storage_msg = pool
+            .get_message_by_name("btindexer.config.v1.StorageConfig")
+            .expect("StorageConfig exists");
+        assert!(
+            storage_msg
+                .get_field_by_name("search_index_dir")
+                .expect("StorageConfig.search_index_dir exists")
+                .supports_presence()
+        );
+
+        let search_msg = pool
+            .get_message_by_name("btindexer.config.v1.SearchConfig")
+            .expect("SearchConfig exists");
+        for opt_field in [
+            "writer_memory_mb",
+            "merge_threads",
+            "commit_batch_size",
+            "commit_interval_secs",
+            "rebuild_commit_batch_size",
+            "max_indexed_name_tokens",
+            "max_indexed_file_tokens",
+            "max_token_bytes",
+            "name_boost",
+            "default_ranked_limit",
+            "max_ranked_limit",
+            "hydration_batch_size",
+        ] {
+            let f = search_msg
+                .get_field_by_name(opt_field)
+                .unwrap_or_else(|| panic!("SearchConfig.{opt_field} exists"));
+            assert!(
+                f.supports_presence(),
+                "SearchConfig.{opt_field} must be proto3 optional"
+            );
+        }
     }
 
     #[test]

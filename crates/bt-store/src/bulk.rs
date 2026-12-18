@@ -103,7 +103,12 @@ impl DeferredBulkStore {
         spool_parent_dir: &Path,
         min_v1_exclusive: Option<InfoHashV1>,
     ) -> Result<(Self, BulkOpenReport), StoreError> {
-        validate_spool_parent_dir(spool_parent_dir, &cfg.metadata_db_path, &cfg.derived_dir)?;
+        validate_spool_parent_dir(
+            spool_parent_dir,
+            &cfg.metadata_db_path,
+            &cfg.derived_dir,
+            &cfg.search_index_dir,
+        )?;
 
         let lock = StoreLock::acquire(&cfg.derived_dir)?;
 
@@ -547,6 +552,7 @@ mod tests {
             data_dir: root.to_path_buf(),
             metadata_db_path: root.join("metadata.db"),
             derived_dir: root.join("derived"),
+            search_index_dir: root.join("search_index"),
             sqlite: SqliteConfigResolved {
                 page_size: SqlitePageSize::B4096,
                 synchronous: SqliteSynchronous::Full,

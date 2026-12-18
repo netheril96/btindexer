@@ -849,6 +849,7 @@ async fn run_serve(
         effective_cpus = host.cpu_count.get(),
         metadata_storage = ?host.metadata_storage,
         derived_storage = ?host.derived_storage,
+        search_index_storage = ?host.search_index_storage,
         "resolved effective host hardware resources"
     );
 
@@ -2089,6 +2090,7 @@ mod tests {
             "effective_cpus=",
             "metadata_storage=",
             "derived_storage=",
+            "search_index_storage=",
         ] {
             assert!(
                 serve_logs.contains(field),

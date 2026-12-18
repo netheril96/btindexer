@@ -256,8 +256,8 @@ pub fn load_from_str_with_probe(
     assert_no_unknown_fields(&dynamic)?;
 
     let raw: proto::Config = dynamic.transcode_to()?;
-    let (metadata_db_path, derived_dir) = resolve_storage_paths(&raw)?;
-    let host = probe.probe(&metadata_db_path, &derived_dir);
+    let (metadata_db_path, derived_dir, search_index_dir) = resolve_storage_paths(&raw)?;
+    let host = probe.probe(&metadata_db_path, &derived_dir, &search_index_dir);
     let config = resolve_with_resources(&raw, &host)?;
 
     Ok(LoadOutcome { config, host })
@@ -348,14 +348,15 @@ mod tests {
 
     use super::*;
     use crate::hardware::StorageKind;
-    use crate::resolved::{ApiConfigResolved, IpFamilies, PeerTransports};
+    use crate::resolved::{ApiConfigResolved, IpFamilies, PeerTransports, SearchConfigResolved};
 
     struct FixedProbe {
         ram_bytes: u64,
         cpus: NonZeroUsize,
         metadata_storage: StorageKind,
         derived_storage: StorageKind,
-        observed_paths: RefCell<Option<(PathBuf, PathBuf)>>,
+        search_index_storage: StorageKind,
+        observed_paths: RefCell<Option<(PathBuf, PathBuf, PathBuf)>>,
     }
 
     impl FixedProbe {
@@ -365,25 +366,51 @@ mod tests {
             metadata_storage: StorageKind,
             derived_storage: StorageKind,
         ) -> Self {
+            Self::with_search(
+                ram_bytes,
+                cpus,
+                metadata_storage,
+                derived_storage,
+                derived_storage,
+            )
+        }
+
+        fn with_search(
+            ram_bytes: u64,
+            cpus: usize,
+            metadata_storage: StorageKind,
+            derived_storage: StorageKind,
+            search_index_storage: StorageKind,
+        ) -> Self {
             Self {
                 ram_bytes,
                 cpus: NonZeroUsize::new(cpus).unwrap(),
                 metadata_storage,
                 derived_storage,
+                search_index_storage,
                 observed_paths: RefCell::new(None),
             }
         }
     }
 
     impl HostProbe for FixedProbe {
-        fn probe(&self, metadata_path: &Path, derived_path: &Path) -> HostResources {
-            *self.observed_paths.borrow_mut() =
-                Some((metadata_path.to_path_buf(), derived_path.to_path_buf()));
+        fn probe(
+            &self,
+            metadata_path: &Path,
+            derived_path: &Path,
+            search_index_path: &Path,
+        ) -> HostResources {
+            *self.observed_paths.borrow_mut() = Some((
+                metadata_path.to_path_buf(),
+                derived_path.to_path_buf(),
+                search_index_path.to_path_buf(),
+            ));
             HostResources {
                 total_ram_bytes: self.ram_bytes,
                 cpu_count: self.cpus,
                 metadata_storage: self.metadata_storage,
                 derived_storage: self.derived_storage,
+                search_index_storage: self.search_index_storage,
                 warnings: Vec::new(),
             }
         }
@@ -535,12 +562,19 @@ mod tests {
 
     #[test]
     fn load_from_str_probes_resolved_hybrid_storage_paths_before_auto_tuning() {
-        let probe = FixedProbe::new(16 * 1024 * MIB, 16, StorageKind::Hdd, StorageKind::Ssd);
+        let probe = FixedProbe::with_search(
+            16 * 1024 * MIB,
+            16,
+            StorageKind::Hdd,
+            StorageKind::Ssd,
+            StorageKind::Hdd,
+        );
         let input = r#"
             storage {
               data_dir: "/var/lib/btindexer"
               metadata_db_path: "/mnt/hdd/btindexer/metadata.db"
               derived_dir: "/mnt/nvme/btindexer/derived"
+              search_index_dir: "/mnt/hdd/btindexer/search_index"
             }
         "#;
 
@@ -550,11 +584,19 @@ mod tests {
             Some((
                 PathBuf::from("/mnt/hdd/btindexer/metadata.db"),
                 PathBuf::from("/mnt/nvme/btindexer/derived"),
+                PathBuf::from("/mnt/hdd/btindexer/search_index"),
             ))
         );
-        // Hybrid tuning: SQLite tuned for HDD, Fjall tuned for SSD
+        // Hybrid tuning: SQLite tuned for HDD, Fjall tuned for SSD, Search tuned for HDD + 16 GiB RAM
         assert_eq!(outcome.config.storage.sqlite.page_size.as_u32(), 32_768);
         assert_eq!(outcome.config.storage.fjall.compaction_workers.get(), 4);
+        match &outcome.config.search {
+            SearchConfigResolved::Enabled(search) => {
+                assert_eq!(search.writer_memory_mb.as_mb(), 256);
+                assert_eq!(search.merge_threads.get(), 1);
+            }
+            SearchConfigResolved::Disabled => panic!("expected SearchConfigResolved::Enabled"),
+        }
     }
 
     #[test]
@@ -569,6 +611,8 @@ mod tests {
             "dht { disable_node_persistence: true }\n",
             "dht { persisted_nodes_path: \"/var/lib/bt/custom.pb\" max_persisted_nodes_per_family: 1234 }\n",
             "crawler { filter { max_files_per_torrent: 0 min_name_length: 0 min_total_size_bytes: 0 } }\n",
+            "search { disable_search_index: true }\n",
+            "storage { search_index_dir: \"/mnt/idx\" }\nsearch { writer_memory_mb: 128 merge_threads: 3 commit_batch_size: 500 commit_interval_secs: 15 rebuild_commit_batch_size: 10000 max_indexed_name_tokens: 128 max_indexed_file_tokens: 1024 max_token_bytes: 48 name_boost: 3.5 default_ranked_limit: 50 max_ranked_limit: 5000 hydration_batch_size: 128 }\n",
         ] {
             let hdd_outcome = load_from_str_with_probe(raw_input, &hdd_probe).unwrap();
             let dumped = hdd_outcome.config.to_textproto().unwrap();
@@ -581,7 +625,7 @@ mod tests {
 
         // Spot check variant preservation on round-trip
         let v6_utp_disabled_api = load_from_str_with_probe(
-            "dht { disable_ipv4: true }\nmetainfo { disable_tcp: true }\napi { disable_api: true }\n",
+            "dht { disable_ipv4: true }\nmetainfo { disable_tcp: true }\napi { disable_api: true }\nsearch { disable_search_index: true }\n",
             &hdd_probe,
         )
         .unwrap();
@@ -594,6 +638,10 @@ mod tests {
             PeerTransports::UtpOnly(_)
         ));
         assert_eq!(v6_utp_disabled_api.config.api, ApiConfigResolved::Disabled);
+        assert_eq!(
+            v6_utp_disabled_api.config.search,
+            SearchConfigResolved::Disabled
+        );
     }
 
     #[test]

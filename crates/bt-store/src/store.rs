@@ -1309,19 +1309,21 @@ fn lock_path_for_derived_dir(derived_dir: &Path) -> Result<PathBuf, StoreError> 
 
 /// Validates that a temporary spill/spool parent directory does not collide with or reside
 /// inside `metadata_db_path` (including `-wal`/`-shm`/`-journal` sidecars), `derived_dir` (or
-/// any descendant of `derived_dir`), or `<derived_dir>.lock`, while allowing sibling subdirectories
-/// under `data_dir` (such as `<data_dir>/.btindexer-import-tmp`).
+/// any descendant of `derived_dir`), `<derived_dir>.lock`, `search_index_dir` (or any descendant),
+/// or `<search_index_dir>.lock`, while allowing sibling subdirectories under `data_dir` (such as
+/// `<data_dir>/.btindexer-import-tmp`).
 ///
 /// # Errors
 ///
 /// Returns [`StoreError::InvalidPath`] if `spool_parent_dir` (or `metadata_db_path` /
-/// `derived_dir`) is empty, points to a regular file or dangling symlink, resolves to the
-/// filesystem root, or overlaps protected storage paths; returns [`StoreError::Io`] on unexpected
-/// filesystem errors.
+/// `derived_dir` / `search_index_dir`) is empty, points to a regular file or dangling symlink,
+/// resolves to the filesystem root, or overlaps protected storage paths; returns [`StoreError::Io`]
+/// on unexpected filesystem errors.
 pub fn validate_spool_parent_dir(
     spool_parent_dir: &Path,
     metadata_db_path: &Path,
     derived_dir: &Path,
+    search_index_dir: &Path,
 ) -> Result<(), StoreError> {
     if spool_parent_dir.as_os_str().is_empty() {
         return Err(StoreError::InvalidPath(spool_parent_dir.to_path_buf()));
@@ -1331,6 +1333,9 @@ pub fn validate_spool_parent_dir(
     }
     if derived_dir.as_os_str().is_empty() {
         return Err(StoreError::InvalidPath(derived_dir.to_path_buf()));
+    }
+    if search_index_dir.as_os_str().is_empty() {
+        return Err(StoreError::InvalidPath(search_index_dir.to_path_buf()));
     }
 
     match fs::symlink_metadata(spool_parent_dir) {
@@ -1361,11 +1366,15 @@ pub fn validate_spool_parent_dir(
     }
     let abs_meta = anchor_and_normalize(metadata_db_path)?;
     let abs_derived = anchor_and_normalize(derived_dir)?;
-    let lex_lock = lock_path_for_derived_dir(&abs_derived)?;
+    let lex_derived_lock = lock_path_for_derived_dir(&abs_derived)?;
+    let abs_search = anchor_and_normalize(search_index_dir)?;
+    let lex_search_lock = lock_path_for_derived_dir(&abs_search)?;
 
     let mut protected_lex = build_protected_targets(&abs_meta);
     protected_lex.push(abs_derived.clone());
-    protected_lex.push(lex_lock.clone());
+    protected_lex.push(lex_derived_lock.clone());
+    protected_lex.push(abs_search.clone());
+    protected_lex.push(lex_search_lock.clone());
     for target in &protected_lex {
         if is_same_or_descendant(&abs_spool, target) {
             return Err(StoreError::InvalidPath(spool_parent_dir.to_path_buf()));
@@ -1380,12 +1389,18 @@ pub fn validate_spool_parent_dir(
         .map_err(|_| StoreError::InvalidPath(metadata_db_path.to_path_buf()))?;
     let canon_derived = canonicalize_with_existing_ancestor(&abs_derived)
         .map_err(|_| StoreError::InvalidPath(derived_dir.to_path_buf()))?;
-    let canon_lock = canonicalize_with_existing_ancestor(&lex_lock)
+    let canon_derived_lock = canonicalize_with_existing_ancestor(&lex_derived_lock)
         .map_err(|_| StoreError::InvalidPath(derived_dir.to_path_buf()))?;
+    let canon_search = canonicalize_with_existing_ancestor(&abs_search)
+        .map_err(|_| StoreError::InvalidPath(search_index_dir.to_path_buf()))?;
+    let canon_search_lock = canonicalize_with_existing_ancestor(&lex_search_lock)
+        .map_err(|_| StoreError::InvalidPath(search_index_dir.to_path_buf()))?;
 
     let mut protected_canon = build_protected_targets(&canon_meta);
     protected_canon.push(canon_derived);
-    protected_canon.push(canon_lock);
+    protected_canon.push(canon_derived_lock);
+    protected_canon.push(canon_search);
+    protected_canon.push(canon_search_lock);
     for target in &protected_canon {
         if is_same_or_descendant(&canon_spool, target) {
             return Err(StoreError::InvalidPath(spool_parent_dir.to_path_buf()));
@@ -1629,6 +1644,7 @@ mod tests {
             data_dir: root.to_path_buf(),
             metadata_db_path: root.join("metadata.db"),
             derived_dir: root.join("derived"),
+            search_index_dir: root.join("search_index"),
             sqlite: SqliteConfigResolved {
                 page_size: SqlitePageSize::B4096,
                 synchronous: SqliteSynchronous::Full,
@@ -2964,37 +2980,38 @@ mod tests {
         fs::create_dir_all(&data_dir).unwrap();
         let meta = data_dir.join("metadata.db");
         let derived = data_dir.join("derived");
+        let search_index = data_dir.join("search_index");
         fs::write(&meta, b"sqlite").unwrap();
         fs::write(data_dir.join("metadata.db-wal"), b"wal").unwrap();
         fs::create_dir_all(derived.join("nested")).unwrap();
 
-        // Rejected: empty, root, regular file, dangling symlink, metadata & sidecars, derived & descendant & symlinks, lock.
+        // Rejected: empty, root, regular file, dangling symlink, metadata & sidecars, derived & descendants & symlinks & lock.
         assert!(matches!(
-            validate_spool_parent_dir(Path::new(""), &meta, &derived),
+            validate_spool_parent_dir(Path::new(""), &meta, &derived, &search_index),
             Err(StoreError::InvalidPath(_))
         ));
         assert!(matches!(
-            validate_spool_parent_dir(Path::new("/"), &meta, &derived),
+            validate_spool_parent_dir(Path::new("/"), &meta, &derived, &search_index),
             Err(StoreError::InvalidPath(_))
         ));
         let reg_file = data_dir.join("regular.txt");
         fs::write(&reg_file, b"hi").unwrap();
         assert!(matches!(
-            validate_spool_parent_dir(&reg_file, &meta, &derived),
+            validate_spool_parent_dir(&reg_file, &meta, &derived, &search_index),
             Err(StoreError::InvalidPath(_))
         ));
         assert!(matches!(
-            validate_spool_parent_dir(&reg_file.join("child"), &meta, &derived),
+            validate_spool_parent_dir(&reg_file.join("child"), &meta, &derived, &search_index),
             Err(StoreError::InvalidPath(_))
         ));
         let dangling = data_dir.join("dangling_link");
         symlink(data_dir.join("missing_target"), &dangling).unwrap();
         assert!(matches!(
-            validate_spool_parent_dir(&dangling, &meta, &derived),
+            validate_spool_parent_dir(&dangling, &meta, &derived, &search_index),
             Err(StoreError::InvalidPath(_))
         ));
         assert!(matches!(
-            validate_spool_parent_dir(&dangling.join("child"), &meta, &derived),
+            validate_spool_parent_dir(&dangling.join("child"), &meta, &derived, &search_index),
             Err(StoreError::InvalidPath(_))
         ));
 
@@ -3010,7 +3027,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    validate_spool_parent_dir(&bad, &meta, &derived),
+                    validate_spool_parent_dir(&bad, &meta, &derived, &search_index),
                     Err(StoreError::InvalidPath(_))
                 ),
                 "expected InvalidPath for {}",
@@ -3021,20 +3038,92 @@ mod tests {
         let sym_to_derived = data_dir.join("sym_derived");
         symlink(&derived, &sym_to_derived).unwrap();
         assert!(matches!(
-            validate_spool_parent_dir(&sym_to_derived, &meta, &derived),
+            validate_spool_parent_dir(&sym_to_derived, &meta, &derived, &search_index),
             Err(StoreError::InvalidPath(_))
         ));
         assert!(matches!(
-            validate_spool_parent_dir(&sym_to_derived.join("nested"), &meta, &derived),
+            validate_spool_parent_dir(
+                &sym_to_derived.join("nested"),
+                &meta,
+                &derived,
+                &search_index
+            ),
             Err(StoreError::InvalidPath(_))
         ));
 
         // Allowed: sibling subdir under data_dir, data_dir itself, external temp dir with spaces.
-        validate_spool_parent_dir(&data_dir.join(".btindexer-import-tmp"), &meta, &derived)
-            .expect("sibling subdir allowed");
-        validate_spool_parent_dir(&data_dir, &meta, &derived).expect("data_dir allowed");
-        validate_spool_parent_dir(&tmp.path().join("external tmp"), &meta, &derived)
-            .expect("external dir allowed");
+        validate_spool_parent_dir(
+            &data_dir.join(".btindexer-import-tmp"),
+            &meta,
+            &derived,
+            &search_index,
+        )
+        .expect("sibling subdir allowed");
+        validate_spool_parent_dir(&data_dir, &meta, &derived, &search_index)
+            .expect("data_dir allowed");
+        validate_spool_parent_dir(
+            &tmp.path().join("external tmp"),
+            &meta,
+            &derived,
+            &search_index,
+        )
+        .expect("external dir allowed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_spool_parent_dir_protects_search_index_dir_and_lock() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let meta = data_dir.join("metadata.db");
+        let derived = data_dir.join("derived");
+        let search_index = data_dir.join("search_index");
+        fs::create_dir_all(search_index.join("nested")).unwrap();
+
+        assert!(matches!(
+            validate_spool_parent_dir(
+                &data_dir.join(".btindexer-import-tmp"),
+                &meta,
+                &derived,
+                Path::new("")
+            ),
+            Err(StoreError::InvalidPath(_))
+        ));
+
+        for bad in [
+            search_index.clone(),
+            search_index.join("nested"),
+            search_index.join("future_child"),
+            data_dir.join("search_index.lock"),
+        ] {
+            assert!(
+                matches!(
+                    validate_spool_parent_dir(&bad, &meta, &derived, &search_index),
+                    Err(StoreError::InvalidPath(_))
+                ),
+                "expected InvalidPath for {}",
+                bad.display()
+            );
+        }
+
+        let sym_to_search = data_dir.join("sym_search");
+        symlink(&search_index, &sym_to_search).unwrap();
+        assert!(matches!(
+            validate_spool_parent_dir(&sym_to_search, &meta, &derived, &search_index),
+            Err(StoreError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            validate_spool_parent_dir(
+                &sym_to_search.join("nested"),
+                &meta,
+                &derived,
+                &search_index
+            ),
+            Err(StoreError::InvalidPath(_))
+        ));
     }
 
     #[test]

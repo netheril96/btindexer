@@ -32,6 +32,96 @@ pub const MAX_VIRTUAL_NODES_PER_FAMILY: u16 = 256;
 /// Default filename inside `storage.data_dir` for persisted DHT routing-table contacts.
 pub const DEFAULT_PERSISTED_NODES_FILENAME: &str = "dht_nodes.pb";
 
+/// Default directory name inside `storage.data_dir` for the Tantivy search index.
+pub const DEFAULT_SEARCH_INDEX_DIRNAME: &str = "search_index";
+
+/// Minimum allowed `search.writer_memory_mb` (16 MiB, required by Tantivy per-thread budget).
+pub const MIN_SEARCH_WRITER_MEMORY_MB: u32 = 16;
+
+/// Maximum allowed `search.writer_memory_mb` (4096 MiB).
+pub const MAX_SEARCH_WRITER_MEMORY_MB: u32 = 4_096;
+
+/// Minimum allowed `search.merge_threads`.
+pub const MIN_SEARCH_MERGE_THREADS: usize = 1;
+
+/// Maximum allowed `search.merge_threads`.
+pub const MAX_SEARCH_MERGE_THREADS: usize = 16;
+
+/// Default steady-state `search.commit_batch_size`.
+pub const DEFAULT_SEARCH_COMMIT_BATCH_SIZE: u32 = 2_000;
+
+/// Minimum allowed `search.commit_batch_size`.
+pub const MIN_SEARCH_COMMIT_BATCH_SIZE: usize = 1;
+
+/// Maximum allowed `search.commit_batch_size`.
+pub const MAX_SEARCH_COMMIT_BATCH_SIZE: usize = 1_000_000;
+
+/// Default `search.commit_interval_secs`.
+pub const DEFAULT_SEARCH_COMMIT_INTERVAL_SECS: u32 = 60;
+
+/// Minimum allowed `search.commit_interval_secs`.
+pub const MIN_SEARCH_COMMIT_INTERVAL_SECS: u32 = 1;
+
+/// Maximum allowed `search.commit_interval_secs`.
+pub const MAX_SEARCH_COMMIT_INTERVAL_SECS: u32 = 86_400;
+
+/// Default `search.rebuild_commit_batch_size`.
+pub const DEFAULT_SEARCH_REBUILD_COMMIT_BATCH_SIZE: u32 = 250_000;
+
+/// Minimum allowed `search.rebuild_commit_batch_size`.
+pub const MIN_SEARCH_REBUILD_COMMIT_BATCH_SIZE: usize = 1_000;
+
+/// Maximum allowed `search.rebuild_commit_batch_size`.
+pub const MAX_SEARCH_REBUILD_COMMIT_BATCH_SIZE: usize = 5_000_000;
+
+/// Default `search.max_indexed_name_tokens`.
+pub const DEFAULT_SEARCH_MAX_INDEXED_NAME_TOKENS: u32 = 256;
+
+/// Default `search.max_indexed_file_tokens`.
+pub const DEFAULT_SEARCH_MAX_INDEXED_FILE_TOKENS: u32 = 2_048;
+
+/// Minimum allowed `search.max_indexed_name_tokens` and `search.max_indexed_file_tokens`.
+pub const MIN_SEARCH_INDEXED_TOKENS: usize = 1;
+
+/// Maximum allowed `search.max_indexed_name_tokens` and `search.max_indexed_file_tokens`.
+pub const MAX_SEARCH_INDEXED_TOKENS: usize = 65_536;
+
+/// Default `search.max_token_bytes`.
+pub const DEFAULT_SEARCH_MAX_TOKEN_BYTES: u32 = 64;
+
+/// Minimum allowed `search.max_token_bytes`.
+pub const MIN_SEARCH_TOKEN_BYTES: usize = 8;
+
+/// Maximum allowed `search.max_token_bytes`.
+pub const MAX_SEARCH_TOKEN_BYTES: usize = 1_024;
+
+/// Default `search.name_boost`.
+pub const DEFAULT_SEARCH_NAME_BOOST: f64 = 2.5;
+
+/// Maximum allowed `search.name_boost`.
+pub const MAX_SEARCH_NAME_BOOST: f64 = 100.0;
+
+/// Default `search.default_ranked_limit`.
+pub const DEFAULT_SEARCH_RANKED_LIMIT: u32 = 100;
+
+/// Default `search.max_ranked_limit`.
+pub const DEFAULT_SEARCH_MAX_RANKED_LIMIT: u32 = 10_000;
+
+/// Minimum allowed `search.default_ranked_limit` and `search.max_ranked_limit`.
+pub const MIN_SEARCH_RANKED_LIMIT: usize = 1;
+
+/// Maximum allowed `search.default_ranked_limit` and `search.max_ranked_limit`.
+pub const MAX_SEARCH_RANKED_LIMIT_CAP: usize = 100_000;
+
+/// Default `search.hydration_batch_size`.
+pub const DEFAULT_SEARCH_HYDRATION_BATCH_SIZE: u32 = 256;
+
+/// Minimum allowed `search.hydration_batch_size`.
+pub const MIN_SEARCH_HYDRATION_BATCH_SIZE: usize = 1;
+
+/// Maximum allowed `search.hydration_batch_size`.
+pub const MAX_SEARCH_HYDRATION_BATCH_SIZE: usize = 10_000;
+
 /// Default per-IP-family cap for persisted DHT contacts when `dht.max_persisted_nodes_per_family` is omitted.
 pub const DEFAULT_MAX_PERSISTED_NODES_CAP: usize = 2_000;
 
@@ -890,9 +980,34 @@ pub struct StorageConfigResolved {
     pub data_dir: PathBuf,
     pub metadata_db_path: PathBuf,
     pub derived_dir: PathBuf,
+    pub search_index_dir: PathBuf,
     pub sqlite: SqliteConfigResolved,
     pub fjall: FjallConfigResolved,
     pub triage_cache: TriageCacheConfigResolved,
+}
+
+/// Resolved Tantivy search index configuration when search indexing is enabled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchIndexConfigResolved {
+    pub writer_memory_mb: MemorySizeMb,
+    pub merge_threads: NonZeroUsize,
+    pub commit_batch_size: NonZeroUsize,
+    pub commit_interval: Duration,
+    pub rebuild_commit_batch_size: NonZeroUsize,
+    pub max_indexed_name_tokens: NonZeroUsize,
+    pub max_indexed_file_tokens: NonZeroUsize,
+    pub max_token_bytes: NonZeroUsize,
+    pub name_boost: PositiveF64,
+    pub default_ranked_limit: NonZeroUsize,
+    pub max_ranked_limit: NonZeroUsize,
+    pub hydration_batch_size: NonZeroUsize,
+}
+
+/// Resolved Tantivy search index configuration (`Disabled` or `Enabled`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchConfigResolved {
+    Disabled,
+    Enabled(SearchIndexConfigResolved),
 }
 
 /// Resolved DHT routing-table node persistence configuration (`Disabled` or `Enabled`).
@@ -977,19 +1092,23 @@ pub struct ResolvedConfig {
     pub crawler: CrawlerConfigResolved,
     pub api: ApiConfigResolved,
     pub logging: LoggingConfigResolved,
+    pub search: SearchConfigResolved,
 }
 
-/// Resolves and validates `(metadata_db_path, derived_dir)` from raw protobuf storage fields
-/// without requiring host probing, so the caller can probe the actual target filesystems first.
+/// Resolves and validates `(metadata_db_path, derived_dir, search_index_dir)` from raw protobuf
+/// storage fields without requiring host probing, so the caller can probe the actual target
+/// filesystems first.
 ///
 /// # Errors
 ///
 /// Returns [`ConfigError::InvalidStoragePath`] or [`ConfigError::StoragePathConflict`] if any
 /// storage path is empty, contains interior NUL, or conflicts after lexical normalization.
-pub fn resolve_storage_paths(raw: &proto::Config) -> Result<(PathBuf, PathBuf), ConfigError> {
-    let (_data_dir, metadata_db_path, derived_dir) =
+pub fn resolve_storage_paths(
+    raw: &proto::Config,
+) -> Result<(PathBuf, PathBuf, PathBuf), ConfigError> {
+    let (_data_dir, metadata_db_path, derived_dir, search_index_dir) =
         validate_and_resolve_storage_paths(raw.storage.as_ref())?;
-    Ok((metadata_db_path, derived_dir))
+    Ok((metadata_db_path, derived_dir, search_index_dir))
 }
 
 /// Resolves and validates a raw [`proto::Config`] against probed [`HostResources`].
@@ -1008,6 +1127,7 @@ pub fn resolve_with_resources(
     let crawler = resolve_crawler(raw.crawler.as_ref())?;
     let api = resolve_api(raw.api.as_ref())?;
     let logging = resolve_logging(raw.logging.as_ref())?;
+    let search = resolve_search(raw.search.as_ref(), &auto)?;
 
     validate_cross_subsystem_paths(&storage, &dht, &api)?;
 
@@ -1018,6 +1138,7 @@ pub fn resolve_with_resources(
         crawler,
         api,
         logging,
+        search,
     })
 }
 
@@ -1033,6 +1154,7 @@ impl ResolvedConfig {
             crawler: Some(self.crawler.to_proto()),
             api: Some(self.api.to_proto()),
             logging: Some(self.logging.to_proto()),
+            search: Some(self.search.to_proto()),
         }
     }
 }
@@ -1043,6 +1165,7 @@ impl StorageConfigResolved {
             data_dir: Some(self.data_dir.to_string_lossy().into_owned()),
             metadata_db_path: Some(self.metadata_db_path.to_string_lossy().into_owned()),
             derived_dir: Some(self.derived_dir.to_string_lossy().into_owned()),
+            search_index_dir: Some(self.search_index_dir.to_string_lossy().into_owned()),
             sqlite: Some(proto::SqliteConfig {
                 page_size: Some(self.sqlite.page_size.as_u32()),
                 synchronous: self.sqlite.synchronous.to_proto_i32(),
@@ -1063,6 +1186,43 @@ impl StorageConfigResolved {
             triage_cache: Some(proto::TriageCacheConfig {
                 memory_mb: Some(self.triage_cache.memory_size.as_mb()),
             }),
+        }
+    }
+}
+
+impl SearchConfigResolved {
+    fn to_proto(&self) -> proto::SearchConfig {
+        match self {
+            Self::Disabled => proto::SearchConfig {
+                disable_search_index: true,
+                writer_memory_mb: None,
+                merge_threads: None,
+                commit_batch_size: None,
+                commit_interval_secs: None,
+                rebuild_commit_batch_size: None,
+                max_indexed_name_tokens: None,
+                max_indexed_file_tokens: None,
+                max_token_bytes: None,
+                name_boost: None,
+                default_ranked_limit: None,
+                max_ranked_limit: None,
+                hydration_batch_size: None,
+            },
+            Self::Enabled(cfg) => proto::SearchConfig {
+                disable_search_index: false,
+                writer_memory_mb: Some(cfg.writer_memory_mb.as_mb()),
+                merge_threads: Some(usize_to_u32(cfg.merge_threads.get())),
+                commit_batch_size: Some(usize_to_u32(cfg.commit_batch_size.get())),
+                commit_interval_secs: Some(duration_secs_u32(cfg.commit_interval)),
+                rebuild_commit_batch_size: Some(usize_to_u32(cfg.rebuild_commit_batch_size.get())),
+                max_indexed_name_tokens: Some(usize_to_u32(cfg.max_indexed_name_tokens.get())),
+                max_indexed_file_tokens: Some(usize_to_u32(cfg.max_indexed_file_tokens.get())),
+                max_token_bytes: Some(usize_to_u32(cfg.max_token_bytes.get())),
+                name_boost: Some(cfg.name_boost.get()),
+                default_ranked_limit: Some(usize_to_u32(cfg.default_ranked_limit.get())),
+                max_ranked_limit: Some(usize_to_u32(cfg.max_ranked_limit.get())),
+                hydration_batch_size: Some(usize_to_u32(cfg.hydration_batch_size.get())),
+            },
         }
     }
 }
@@ -1237,7 +1397,7 @@ impl LoggingConfigResolved {
 
 fn validate_and_resolve_storage_paths(
     raw: Option<&proto::StorageConfig>,
-) -> Result<(PathBuf, PathBuf, PathBuf), ConfigError> {
+) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), ConfigError> {
     let data_dir_str = match raw.and_then(|s| s.data_dir.as_deref()) {
         Some(v) => {
             validate_storage_path_str(v, "storage.data_dir")?;
@@ -1263,9 +1423,18 @@ fn validate_and_resolve_storage_paths(
         None => data_dir.join("derived"),
     };
 
+    let search_index_dir = match raw.and_then(|s| s.search_index_dir.as_deref()) {
+        Some(v) => {
+            validate_storage_path_str(v, "storage.search_index_dir")?;
+            PathBuf::from(v)
+        }
+        None => data_dir.join(DEFAULT_SEARCH_INDEX_DIRNAME),
+    };
+
     let norm_data = lexical_normalize(&data_dir);
     let norm_meta = lexical_normalize(&metadata_db_path);
     let norm_derived = lexical_normalize(&derived_dir);
+    let norm_search = lexical_normalize(&search_index_dir);
 
     if norm_meta == norm_derived {
         return Err(ConfigError::StoragePathConflict {
@@ -1304,7 +1473,81 @@ fn validate_and_resolve_storage_paths(
         });
     }
 
-    Ok((data_dir, metadata_db_path, derived_dir))
+    validate_search_index_storage_conflicts(
+        &norm_data,
+        &data_dir,
+        &norm_meta,
+        &metadata_db_path,
+        &norm_derived,
+        &derived_dir,
+        &norm_search,
+        &search_index_dir,
+    )?;
+
+    Ok((data_dir, metadata_db_path, derived_dir, search_index_dir))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_search_index_storage_conflicts(
+    norm_data: &Path,
+    data_dir: &Path,
+    norm_meta: &Path,
+    metadata_db_path: &Path,
+    norm_derived: &Path,
+    derived_dir: &Path,
+    norm_search: &Path,
+    search_index_dir: &Path,
+) -> Result<(), ConfigError> {
+    let search_lock = lock_sidecar_if_named(norm_search);
+    let derived_lock = lock_sidecar_if_named(norm_derived);
+
+    if norm_search == norm_data || is_same_or_descendant(norm_data, norm_search) {
+        return Err(ConfigError::StoragePathConflict {
+            reason: format!(
+                "storage.search_index_dir ('{}') conflicts with storage.data_dir ('{}')",
+                search_index_dir.display(),
+                data_dir.display()
+            ),
+        });
+    }
+    if let Some(ref lock) = search_lock
+        && (lock == norm_data || is_same_or_descendant(norm_data, lock))
+    {
+        return Err(ConfigError::StoragePathConflict {
+            reason: format!(
+                "search_index_dir lock path ('{}') conflicts with storage.data_dir ('{}')",
+                lock.display(),
+                data_dir.display()
+            ),
+        });
+    }
+
+    let mut search_targets: Vec<(PathBuf, &str, PathBuf)> = vec![(
+        norm_search.to_path_buf(),
+        "storage.search_index_dir",
+        search_index_dir.to_path_buf(),
+    )];
+    if let Some(lock) = search_lock {
+        search_targets.push((lock.clone(), "search_index_dir lock path", lock));
+    }
+
+    let mut protected = sqlite_path_and_sidecars(norm_meta, metadata_db_path);
+    protected.push((
+        norm_derived.to_path_buf(),
+        "storage.derived_dir",
+        derived_dir.to_path_buf(),
+    ));
+    if let Some(lock) = derived_lock {
+        protected.push((lock.clone(), "derived_dir lock path", lock));
+    }
+
+    for (s_norm, s_label, s_raw) in &search_targets {
+        for (p_norm, p_label, p_raw) in &protected {
+            check_bidirectional_path_conflict(s_norm, s_label, s_raw, p_norm, p_label, p_raw)?;
+        }
+    }
+
+    Ok(())
 }
 
 fn validate_storage_path_str(raw: &str, field: &'static str) -> Result<(), ConfigError> {
@@ -1416,6 +1659,31 @@ fn append_path_suffix(base: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn lock_sidecar_if_named(norm_dir: &Path) -> Option<PathBuf> {
+    norm_dir
+        .file_name()
+        .map(|_| append_path_suffix(norm_dir, ".lock"))
+}
+
+fn sqlite_path_and_sidecars(
+    norm_meta: &Path,
+    raw_meta: &Path,
+) -> Vec<(PathBuf, &'static str, PathBuf)> {
+    let mut targets = Vec::with_capacity(4);
+    targets.push((
+        norm_meta.to_path_buf(),
+        "storage.metadata_db_path",
+        raw_meta.to_path_buf(),
+    ));
+    if norm_meta.file_name().is_some() {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = append_path_suffix(norm_meta, suffix);
+            targets.push((sidecar.clone(), "SQLite sidecar path", sidecar));
+        }
+    }
+    targets
+}
+
 fn check_bidirectional_path_conflict(
     a: &Path,
     a_label: &str,
@@ -1441,72 +1709,10 @@ fn validate_cross_subsystem_paths(
     dht: &DhtConfigResolved,
     api: &ApiConfigResolved,
 ) -> Result<(), ConfigError> {
-    let NodePersistenceConfig::Enabled {
-        path: persisted_path,
-        ..
-    } = &dht.node_persistence
-    else {
-        return Ok(());
-    };
-
-    let norm_persisted = lexical_normalize(persisted_path);
-    let norm_data_dir = lexical_normalize(&storage.data_dir);
-    let norm_meta = lexical_normalize(&storage.metadata_db_path);
+    let norm_search = lexical_normalize(&storage.search_index_dir);
+    let search_lock = lock_sidecar_if_named(&norm_search);
     let norm_derived = lexical_normalize(&storage.derived_dir);
-
-    if norm_persisted == norm_data_dir || is_same_or_descendant(&norm_data_dir, &norm_persisted) {
-        return Err(ConfigError::StoragePathConflict {
-            reason: format!(
-                "dht.persisted_nodes_path ('{}') conflicts with storage.data_dir ('{}')",
-                persisted_path.display(),
-                storage.data_dir.display()
-            ),
-        });
-    }
-
-    check_bidirectional_path_conflict(
-        &norm_persisted,
-        "dht.persisted_nodes_path",
-        persisted_path,
-        &norm_meta,
-        "storage.metadata_db_path",
-        &storage.metadata_db_path,
-    )?;
-
-    if norm_meta.file_name().is_some() {
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let sidecar = append_path_suffix(&norm_meta, suffix);
-            check_bidirectional_path_conflict(
-                &norm_persisted,
-                "dht.persisted_nodes_path",
-                persisted_path,
-                &sidecar,
-                "SQLite sidecar path",
-                &sidecar,
-            )?;
-        }
-    }
-
-    check_bidirectional_path_conflict(
-        &norm_persisted,
-        "dht.persisted_nodes_path",
-        persisted_path,
-        &norm_derived,
-        "storage.derived_dir",
-        &storage.derived_dir,
-    )?;
-
-    if norm_derived.file_name().is_some() {
-        let derived_lock = append_path_suffix(&norm_derived, ".lock");
-        check_bidirectional_path_conflict(
-            &norm_persisted,
-            "dht.persisted_nodes_path",
-            persisted_path,
-            &derived_lock,
-            "derived_dir lock path",
-            &derived_lock,
-        )?;
-    }
+    let derived_lock = lock_sidecar_if_named(&norm_derived);
 
     let unix_socket_path = match api {
         ApiConfigResolved::Enabled {
@@ -1519,15 +1725,112 @@ fn validate_cross_subsystem_paths(
             ..
         } => None,
     };
+
     if let Some(unix_path) = unix_socket_path {
         let norm_unix = lexical_normalize(unix_path);
+        check_bidirectional_path_conflict(
+            &norm_search,
+            "storage.search_index_dir",
+            &storage.search_index_dir,
+            &norm_unix,
+            "api.listen_unix",
+            unix_path,
+        )?;
+        if let Some(ref lock) = search_lock {
+            check_bidirectional_path_conflict(
+                lock,
+                "search_index_dir lock path",
+                lock,
+                &norm_unix,
+                "api.listen_unix",
+                unix_path,
+            )?;
+        }
+    }
+
+    let NodePersistenceConfig::Enabled {
+        path: persisted_path,
+        ..
+    } = &dht.node_persistence
+    else {
+        return Ok(());
+    };
+
+    validate_persisted_nodes_conflicts(
+        storage,
+        persisted_path,
+        unix_socket_path,
+        &norm_derived,
+        derived_lock.as_deref(),
+        &norm_search,
+        search_lock.as_deref(),
+    )
+}
+
+fn validate_persisted_nodes_conflicts(
+    storage: &StorageConfigResolved,
+    persisted_path: &Path,
+    unix_socket_path: Option<&Path>,
+    norm_derived: &Path,
+    derived_lock: Option<&Path>,
+    norm_search: &Path,
+    search_lock: Option<&Path>,
+) -> Result<(), ConfigError> {
+    let norm_persisted = lexical_normalize(persisted_path);
+    let norm_data_dir = lexical_normalize(&storage.data_dir);
+    let norm_meta = lexical_normalize(&storage.metadata_db_path);
+
+    if norm_persisted == norm_data_dir || is_same_or_descendant(&norm_data_dir, &norm_persisted) {
+        return Err(ConfigError::StoragePathConflict {
+            reason: format!(
+                "dht.persisted_nodes_path ('{}') conflicts with storage.data_dir ('{}')",
+                persisted_path.display(),
+                storage.data_dir.display()
+            ),
+        });
+    }
+
+    let mut protected = sqlite_path_and_sidecars(&norm_meta, &storage.metadata_db_path);
+    protected.push((
+        norm_derived.to_path_buf(),
+        "storage.derived_dir",
+        storage.derived_dir.clone(),
+    ));
+    if let Some(lock) = derived_lock {
+        protected.push((
+            lock.to_path_buf(),
+            "derived_dir lock path",
+            lock.to_path_buf(),
+        ));
+    }
+    protected.push((
+        norm_search.to_path_buf(),
+        "storage.search_index_dir",
+        storage.search_index_dir.clone(),
+    ));
+    if let Some(lock) = search_lock {
+        protected.push((
+            lock.to_path_buf(),
+            "search_index_dir lock path",
+            lock.to_path_buf(),
+        ));
+    }
+    if let Some(unix_path) = unix_socket_path {
+        protected.push((
+            lexical_normalize(unix_path),
+            "api.listen_unix",
+            unix_path.to_path_buf(),
+        ));
+    }
+
+    for (target_norm, target_label, target_raw) in &protected {
         check_bidirectional_path_conflict(
             &norm_persisted,
             "dht.persisted_nodes_path",
             persisted_path,
-            &norm_unix,
-            "api.listen_unix",
-            unix_path,
+            target_norm,
+            target_label,
+            target_raw,
         )?;
     }
 
@@ -1538,7 +1841,8 @@ fn resolve_storage(
     raw: Option<&proto::StorageConfig>,
     auto: &AutoDefaults,
 ) -> Result<StorageConfigResolved, ConfigError> {
-    let (data_dir, metadata_db_path, derived_dir) = validate_and_resolve_storage_paths(raw)?;
+    let (data_dir, metadata_db_path, derived_dir, search_index_dir) =
+        validate_and_resolve_storage_paths(raw)?;
 
     let raw_sqlite = raw.and_then(|s| s.sqlite.as_ref());
     let sqlite = SqliteConfigResolved {
@@ -1610,6 +1914,7 @@ fn resolve_storage(
         data_dir,
         metadata_db_path,
         derived_dir,
+        search_index_dir,
         sqlite,
         fjall,
         triage_cache,
@@ -2097,6 +2402,208 @@ fn resolve_logging(
     Ok(LoggingConfigResolved { level, json_format })
 }
 
+fn ensure_search_disabled_has_no_tuning_fields(
+    search: &proto::SearchConfig,
+) -> Result<(), ConfigError> {
+    let has_tuning = search.writer_memory_mb.is_some()
+        || search.merge_threads.is_some()
+        || search.commit_batch_size.is_some()
+        || search.commit_interval_secs.is_some()
+        || search.rebuild_commit_batch_size.is_some()
+        || search.max_indexed_name_tokens.is_some()
+        || search.max_indexed_file_tokens.is_some()
+        || search.max_token_bytes.is_some()
+        || search.name_boost.is_some()
+        || search.default_ranked_limit.is_some()
+        || search.max_ranked_limit.is_some()
+        || search.hydration_batch_size.is_some();
+    if has_tuning {
+        return Err(ConfigError::InvalidConstraint(
+            "search.disable_search_index is true, so search tuning fields must not be set"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_search(
+    raw: Option<&proto::SearchConfig>,
+    auto: &AutoDefaults,
+) -> Result<SearchConfigResolved, ConfigError> {
+    if let Some(search) = raw
+        && search.disable_search_index
+    {
+        ensure_search_disabled_has_no_tuning_fields(search)?;
+        return Ok(SearchConfigResolved::Disabled);
+    }
+
+    let writer_memory_raw = bounded_u32_range(
+        raw.and_then(|s| s.writer_memory_mb)
+            .unwrap_or(auto.search_writer_memory_mb),
+        MIN_SEARCH_WRITER_MEMORY_MB,
+        MAX_SEARCH_WRITER_MEMORY_MB,
+        "search.writer_memory_mb",
+    )?;
+    let writer_memory_mb = MemorySizeMb::new(writer_memory_raw, "search.writer_memory_mb")?;
+
+    let merge_threads = bounded_opt_nonzero_usize(
+        raw.and_then(|s| s.merge_threads),
+        auto.search_merge_threads,
+        MIN_SEARCH_MERGE_THREADS,
+        MAX_SEARCH_MERGE_THREADS,
+        "search.merge_threads",
+    )?;
+    let commit_batch_size = bounded_opt_nonzero_usize(
+        raw.and_then(|s| s.commit_batch_size),
+        DEFAULT_SEARCH_COMMIT_BATCH_SIZE,
+        MIN_SEARCH_COMMIT_BATCH_SIZE,
+        MAX_SEARCH_COMMIT_BATCH_SIZE,
+        "search.commit_batch_size",
+    )?;
+    let commit_interval = Duration::from_secs(u64::from(bounded_u32_range(
+        raw.and_then(|s| s.commit_interval_secs)
+            .unwrap_or(DEFAULT_SEARCH_COMMIT_INTERVAL_SECS),
+        MIN_SEARCH_COMMIT_INTERVAL_SECS,
+        MAX_SEARCH_COMMIT_INTERVAL_SECS,
+        "search.commit_interval_secs",
+    )?));
+    let rebuild_commit_batch_size = bounded_opt_nonzero_usize(
+        raw.and_then(|s| s.rebuild_commit_batch_size),
+        DEFAULT_SEARCH_REBUILD_COMMIT_BATCH_SIZE,
+        MIN_SEARCH_REBUILD_COMMIT_BATCH_SIZE,
+        MAX_SEARCH_REBUILD_COMMIT_BATCH_SIZE,
+        "search.rebuild_commit_batch_size",
+    )?;
+    let max_indexed_name_tokens = bounded_opt_nonzero_usize(
+        raw.and_then(|s| s.max_indexed_name_tokens),
+        DEFAULT_SEARCH_MAX_INDEXED_NAME_TOKENS,
+        MIN_SEARCH_INDEXED_TOKENS,
+        MAX_SEARCH_INDEXED_TOKENS,
+        "search.max_indexed_name_tokens",
+    )?;
+    let max_indexed_file_tokens = bounded_opt_nonzero_usize(
+        raw.and_then(|s| s.max_indexed_file_tokens),
+        DEFAULT_SEARCH_MAX_INDEXED_FILE_TOKENS,
+        MIN_SEARCH_INDEXED_TOKENS,
+        MAX_SEARCH_INDEXED_TOKENS,
+        "search.max_indexed_file_tokens",
+    )?;
+    let max_token_bytes = bounded_opt_nonzero_usize(
+        raw.and_then(|s| s.max_token_bytes),
+        DEFAULT_SEARCH_MAX_TOKEN_BYTES,
+        MIN_SEARCH_TOKEN_BYTES,
+        MAX_SEARCH_TOKEN_BYTES,
+        "search.max_token_bytes",
+    )?;
+    let name_boost = resolve_search_name_boost(raw.and_then(|s| s.name_boost))?;
+    let (default_ranked_limit, max_ranked_limit) = resolve_search_ranked_limits(raw)?;
+    let hydration_batch_size = bounded_opt_nonzero_usize(
+        raw.and_then(|s| s.hydration_batch_size),
+        DEFAULT_SEARCH_HYDRATION_BATCH_SIZE,
+        MIN_SEARCH_HYDRATION_BATCH_SIZE,
+        MAX_SEARCH_HYDRATION_BATCH_SIZE,
+        "search.hydration_batch_size",
+    )?;
+
+    Ok(SearchConfigResolved::Enabled(SearchIndexConfigResolved {
+        writer_memory_mb,
+        merge_threads,
+        commit_batch_size,
+        commit_interval,
+        rebuild_commit_batch_size,
+        max_indexed_name_tokens,
+        max_indexed_file_tokens,
+        max_token_bytes,
+        name_boost,
+        default_ranked_limit,
+        max_ranked_limit,
+        hydration_batch_size,
+    }))
+}
+
+fn resolve_search_ranked_limits(
+    raw: Option<&proto::SearchConfig>,
+) -> Result<(NonZeroUsize, NonZeroUsize), ConfigError> {
+    let default_ranked_limit = bounded_opt_nonzero_usize(
+        raw.and_then(|s| s.default_ranked_limit),
+        DEFAULT_SEARCH_RANKED_LIMIT,
+        MIN_SEARCH_RANKED_LIMIT,
+        MAX_SEARCH_RANKED_LIMIT_CAP,
+        "search.default_ranked_limit",
+    )?;
+    let max_ranked_limit = bounded_opt_nonzero_usize(
+        raw.and_then(|s| s.max_ranked_limit),
+        DEFAULT_SEARCH_MAX_RANKED_LIMIT,
+        MIN_SEARCH_RANKED_LIMIT,
+        MAX_SEARCH_RANKED_LIMIT_CAP,
+        "search.max_ranked_limit",
+    )?;
+    if max_ranked_limit < default_ranked_limit {
+        return Err(ConfigError::InvalidConstraint(format!(
+            "search.max_ranked_limit ({max_ranked_limit}) must be >= search.default_ranked_limit ({default_ranked_limit})"
+        )));
+    }
+    Ok((default_ranked_limit, max_ranked_limit))
+}
+
+fn bounded_opt_nonzero_usize(
+    raw: Option<u32>,
+    default: u32,
+    min: usize,
+    max: usize,
+    field: &'static str,
+) -> Result<NonZeroUsize, ConfigError> {
+    bounded_nonzero_usize(raw.unwrap_or(default), min, max, field)
+}
+
+fn resolve_search_name_boost(raw: Option<f64>) -> Result<PositiveF64, ConfigError> {
+    let boost = PositiveF64::new(
+        raw.unwrap_or(DEFAULT_SEARCH_NAME_BOOST),
+        "search.name_boost",
+    )?;
+    if boost.get() > MAX_SEARCH_NAME_BOOST {
+        return Err(ConfigError::InvalidFloatField {
+            field: "search.name_boost",
+            reason: format!(
+                "{} must be finite in (0.0, {MAX_SEARCH_NAME_BOOST}]",
+                boost.get()
+            ),
+        });
+    }
+    Ok(boost)
+}
+
+fn bounded_u32_range(
+    value: u32,
+    min: u32,
+    max: u32,
+    field: &'static str,
+) -> Result<u32, ConfigError> {
+    if !(min..=max).contains(&value) {
+        return Err(ConfigError::InvalidIntegerField {
+            field,
+            reason: format!("{value} must be in [{min}, {max}]"),
+        });
+    }
+    Ok(value)
+}
+
+fn bounded_nonzero_usize(
+    raw: u32,
+    min: usize,
+    max: usize,
+    field: &'static str,
+) -> Result<NonZeroUsize, ConfigError> {
+    let nz = nonzero_usize_from_u32(raw, field)?;
+    if !(min..=max).contains(&nz.get()) {
+        return Err(ConfigError::InvalidIntegerField {
+            field,
+            reason: format!("{} must be in [{min}, {max}]", nz.get()),
+        });
+    }
+    Ok(nz)
+}
+
 fn resolve_rate_limit(
     raw: Option<&proto::RateLimitConfig>,
     default_rps: f64,
@@ -2163,6 +2670,7 @@ mod tests {
             cpu_count: NonZeroUsize::new(4).unwrap(),
             metadata_storage: StorageKind::Hdd,
             derived_storage: StorageKind::Hdd,
+            search_index_storage: StorageKind::Hdd,
             warnings: Vec::new(),
         }
     }
@@ -2173,6 +2681,7 @@ mod tests {
             cpu_count: NonZeroUsize::new(16).unwrap(),
             metadata_storage: StorageKind::Ssd,
             derived_storage: StorageKind::Ssd,
+            search_index_storage: StorageKind::Ssd,
             warnings: Vec::new(),
         }
     }
@@ -2197,6 +2706,10 @@ mod tests {
             Path::new("./data/metadata.db")
         );
         assert_eq!(resolved.storage.derived_dir, Path::new("./data/derived"));
+        assert_eq!(
+            resolved.storage.search_index_dir,
+            Path::new("./data/search_index")
+        );
         assert_eq!(resolved.storage.sqlite.page_size, SqlitePageSize::B32768);
         assert_eq!(resolved.storage.sqlite.synchronous, SqliteSynchronous::Full);
         assert_eq!(resolved.storage.sqlite.persist_batch_size.get(), 1000);
@@ -2278,6 +2791,41 @@ mod tests {
         let reparsed = resolve_with_resources(&resolved.to_proto(), &ssd_host())
             .expect("to_proto round-trip must succeed");
         assert_eq!(reparsed, resolved);
+    }
+
+    #[test]
+    fn search_config_defaults_and_auto_tuning_across_tiers_round_trip() {
+        let resolved = resolve_with_resources(&proto::Config::default(), &hdd_host()).unwrap();
+        assert_eq!(
+            resolved.search,
+            SearchConfigResolved::Enabled(SearchIndexConfigResolved {
+                writer_memory_mb: MemorySizeMb::new(64, "search.writer_memory_mb").unwrap(),
+                merge_threads: NonZeroUsize::new(1).unwrap(),
+                commit_batch_size: NonZeroUsize::new(2_000).unwrap(),
+                commit_interval: Duration::from_secs(60),
+                rebuild_commit_batch_size: NonZeroUsize::new(250_000).unwrap(),
+                max_indexed_name_tokens: NonZeroUsize::new(256).unwrap(),
+                max_indexed_file_tokens: NonZeroUsize::new(2_048).unwrap(),
+                max_token_bytes: NonZeroUsize::new(64).unwrap(),
+                name_boost: PositiveF64::new(2.5, "search.name_boost").unwrap(),
+                default_ranked_limit: NonZeroUsize::new(100).unwrap(),
+                max_ranked_limit: NonZeroUsize::new(10_000).unwrap(),
+                hydration_batch_size: NonZeroUsize::new(256).unwrap(),
+            })
+        );
+
+        let ssd_resolved = resolve_with_resources(&proto::Config::default(), &ssd_host()).unwrap();
+        match &ssd_resolved.search {
+            SearchConfigResolved::Enabled(cfg) => {
+                assert_eq!(cfg.writer_memory_mb.as_mb(), 256);
+                assert_eq!(cfg.merge_threads.get(), 4);
+            }
+            SearchConfigResolved::Disabled => panic!("expected enabled search config"),
+        }
+        assert_eq!(
+            resolve_with_resources(&ssd_resolved.to_proto(), &hdd_host()).unwrap(),
+            ssd_resolved
+        );
     }
 
     #[test]
@@ -2379,6 +2927,13 @@ mod tests {
                         ..Default::default()
                     },
                 ),
+                (
+                    "storage.search_index_dir",
+                    proto::StorageConfig {
+                        search_index_dir: Some(bad.to_owned()),
+                        ..Default::default()
+                    },
+                ),
             ] {
                 let raw = proto::Config {
                     storage: Some(storage),
@@ -2433,13 +2988,15 @@ mod tests {
                 data_dir: Some("./data".to_owned()),
                 metadata_db_path: Some("/mnt/hdd/bt/metadata.db".to_owned()),
                 derived_dir: Some("/mnt/ssd/bt/derived".to_owned()),
+                search_index_dir: Some("/mnt/ssd/bt/search_index".to_owned()),
                 ..Default::default()
             }),
             ..Default::default()
         };
-        let (meta_p, derived_p) = resolve_storage_paths(&ok_raw).unwrap();
+        let (meta_p, derived_p, search_p) = resolve_storage_paths(&ok_raw).unwrap();
         assert_eq!(meta_p, Path::new("/mnt/hdd/bt/metadata.db"));
         assert_eq!(derived_p, Path::new("/mnt/ssd/bt/derived"));
+        assert_eq!(search_p, Path::new("/mnt/ssd/bt/search_index"));
     }
 
     #[test]
@@ -3856,5 +4413,504 @@ mod tests {
             ..Default::default()
         };
         assert!(resolve_with_resources(&disabled_no_conflict, &host).is_ok());
+    }
+
+    struct SearchIntBoundaryCase {
+        label: &'static str,
+        values: &'static [(u32, bool)],
+        make_cfg: fn(u32) -> proto::SearchConfig,
+    }
+
+    #[test]
+    fn search_config_disable_contradictions_fail_fast() {
+        let host = hdd_host();
+
+        let disabled = resolve_with_resources(
+            &proto::Config {
+                search: Some(proto::SearchConfig {
+                    disable_search_index: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &host,
+        )
+        .unwrap();
+        assert_eq!(disabled.search, SearchConfigResolved::Disabled);
+        assert_eq!(
+            resolve_with_resources(&disabled.to_proto(), &ssd_host()).unwrap(),
+            disabled
+        );
+
+        let disabled_contradictions = [
+            proto::SearchConfig {
+                disable_search_index: true,
+                writer_memory_mb: Some(64),
+                ..Default::default()
+            },
+            proto::SearchConfig {
+                disable_search_index: true,
+                merge_threads: Some(1),
+                ..Default::default()
+            },
+            proto::SearchConfig {
+                disable_search_index: true,
+                commit_batch_size: Some(2_000),
+                ..Default::default()
+            },
+            proto::SearchConfig {
+                disable_search_index: true,
+                commit_interval_secs: Some(60),
+                ..Default::default()
+            },
+            proto::SearchConfig {
+                disable_search_index: true,
+                rebuild_commit_batch_size: Some(250_000),
+                ..Default::default()
+            },
+            proto::SearchConfig {
+                disable_search_index: true,
+                max_indexed_name_tokens: Some(256),
+                ..Default::default()
+            },
+            proto::SearchConfig {
+                disable_search_index: true,
+                max_indexed_file_tokens: Some(2_048),
+                ..Default::default()
+            },
+            proto::SearchConfig {
+                disable_search_index: true,
+                max_token_bytes: Some(64),
+                ..Default::default()
+            },
+            proto::SearchConfig {
+                disable_search_index: true,
+                name_boost: Some(2.5),
+                ..Default::default()
+            },
+            proto::SearchConfig {
+                disable_search_index: true,
+                default_ranked_limit: Some(100),
+                ..Default::default()
+            },
+            proto::SearchConfig {
+                disable_search_index: true,
+                max_ranked_limit: Some(10_000),
+                ..Default::default()
+            },
+            proto::SearchConfig {
+                disable_search_index: true,
+                hydration_batch_size: Some(256),
+                ..Default::default()
+            },
+        ];
+        for bad_disabled in disabled_contradictions {
+            assert!(
+                matches!(
+                    resolve_with_resources(
+                        &proto::Config {
+                            search: Some(bad_disabled),
+                            ..Default::default()
+                        },
+                        &host
+                    ),
+                    Err(ConfigError::InvalidConstraint(_))
+                ),
+                "expected InvalidConstraint when tuning field set with disable_search_index: true"
+            );
+        }
+    }
+
+    fn assert_search_int_boundaries(cases: &[SearchIntBoundaryCase], host: &HostResources) {
+        for case in cases {
+            for &(v, ok) in case.values {
+                let res = resolve_with_resources(
+                    &proto::Config {
+                        search: Some((case.make_cfg)(v)),
+                        ..Default::default()
+                    },
+                    host,
+                );
+                assert_eq!(res.is_ok(), ok, "{}={v} -> {res:?}", case.label);
+            }
+        }
+    }
+
+    #[test]
+    fn search_config_indexing_integer_boundaries_validate() {
+        let host = hdd_host();
+        let cases = [
+            SearchIntBoundaryCase {
+                label: "search.writer_memory_mb",
+                values: &[(15, false), (16, true), (4_096, true), (4_097, false)],
+                make_cfg: |v| proto::SearchConfig {
+                    writer_memory_mb: Some(v),
+                    ..Default::default()
+                },
+            },
+            SearchIntBoundaryCase {
+                label: "search.merge_threads",
+                values: &[(0, false), (1, true), (16, true), (17, false)],
+                make_cfg: |v| proto::SearchConfig {
+                    merge_threads: Some(v),
+                    ..Default::default()
+                },
+            },
+            SearchIntBoundaryCase {
+                label: "search.commit_batch_size",
+                values: &[(0, false), (1, true), (1_000_000, true), (1_000_001, false)],
+                make_cfg: |v| proto::SearchConfig {
+                    commit_batch_size: Some(v),
+                    ..Default::default()
+                },
+            },
+            SearchIntBoundaryCase {
+                label: "search.commit_interval_secs",
+                values: &[(0, false), (1, true), (86_400, true), (86_401, false)],
+                make_cfg: |v| proto::SearchConfig {
+                    commit_interval_secs: Some(v),
+                    ..Default::default()
+                },
+            },
+            SearchIntBoundaryCase {
+                label: "search.rebuild_commit_batch_size",
+                values: &[
+                    (999, false),
+                    (1_000, true),
+                    (5_000_000, true),
+                    (5_000_001, false),
+                ],
+                make_cfg: |v| proto::SearchConfig {
+                    rebuild_commit_batch_size: Some(v),
+                    ..Default::default()
+                },
+            },
+        ];
+        assert_search_int_boundaries(&cases, &host);
+    }
+
+    #[test]
+    fn search_config_token_and_limit_integer_boundaries_validate() {
+        let host = hdd_host();
+        let cases = [
+            SearchIntBoundaryCase {
+                label: "search.max_indexed_name_tokens",
+                values: &[(0, false), (1, true), (65_536, true), (65_537, false)],
+                make_cfg: |v| proto::SearchConfig {
+                    max_indexed_name_tokens: Some(v),
+                    ..Default::default()
+                },
+            },
+            SearchIntBoundaryCase {
+                label: "search.max_indexed_file_tokens",
+                values: &[(0, false), (1, true), (65_536, true), (65_537, false)],
+                make_cfg: |v| proto::SearchConfig {
+                    max_indexed_file_tokens: Some(v),
+                    ..Default::default()
+                },
+            },
+            SearchIntBoundaryCase {
+                label: "search.max_token_bytes",
+                values: &[(7, false), (8, true), (1_024, true), (1_025, false)],
+                make_cfg: |v| proto::SearchConfig {
+                    max_token_bytes: Some(v),
+                    ..Default::default()
+                },
+            },
+            SearchIntBoundaryCase {
+                label: "search.default_ranked_limit",
+                values: &[(0, false), (1, true), (10_000, true), (10_001, false)],
+                make_cfg: |v| proto::SearchConfig {
+                    default_ranked_limit: Some(v),
+                    max_ranked_limit: Some(10_000),
+                    ..Default::default()
+                },
+            },
+            SearchIntBoundaryCase {
+                label: "search.max_ranked_limit",
+                values: &[(0, false), (100, true), (100_000, true), (100_001, false)],
+                make_cfg: |v| proto::SearchConfig {
+                    default_ranked_limit: Some(1),
+                    max_ranked_limit: Some(v),
+                    ..Default::default()
+                },
+            },
+            SearchIntBoundaryCase {
+                label: "search.hydration_batch_size",
+                values: &[(0, false), (1, true), (10_000, true), (10_001, false)],
+                make_cfg: |v| proto::SearchConfig {
+                    hydration_batch_size: Some(v),
+                    ..Default::default()
+                },
+            },
+        ];
+        assert_search_int_boundaries(&cases, &host);
+    }
+
+    #[test]
+    fn search_config_ranked_limit_ordering_and_name_boost_validate() {
+        let host = hdd_host();
+
+        assert!(
+            resolve_with_resources(
+                &proto::Config {
+                    search: Some(proto::SearchConfig {
+                        default_ranked_limit: Some(100_000),
+                        max_ranked_limit: Some(100_000),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                &host,
+            )
+            .is_ok()
+        );
+
+        assert!(matches!(
+            resolve_with_resources(
+                &proto::Config {
+                    search: Some(proto::SearchConfig {
+                        default_ranked_limit: Some(101),
+                        max_ranked_limit: Some(100),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                &host,
+            ),
+            Err(ConfigError::InvalidConstraint(_))
+        ));
+
+        for (boost, ok) in [
+            (0.0, false),
+            (-0.0, false),
+            (-1.0, false),
+            (f64::NAN, false),
+            (f64::INFINITY, false),
+            (f64::NEG_INFINITY, false),
+            (0.001, true),
+            (100.0, true),
+            (100.01, false),
+        ] {
+            let res = resolve_with_resources(
+                &proto::Config {
+                    search: Some(proto::SearchConfig {
+                        name_boost: Some(boost),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                &host,
+            );
+            assert_eq!(res.is_ok(), ok, "name_boost={boost} -> {res:?}");
+        }
+    }
+
+    fn assert_search_storage_conflicts(
+        cases: &[(&str, Option<&str>, Option<&str>, &str)],
+        host: &HostResources,
+    ) {
+        for &(data_dir, meta, derived, search) in cases {
+            let raw = proto::Config {
+                storage: Some(proto::StorageConfig {
+                    data_dir: Some(data_dir.to_owned()),
+                    metadata_db_path: meta.map(str::to_owned),
+                    derived_dir: derived.map(str::to_owned),
+                    search_index_dir: Some(search.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_storage_paths(&raw),
+                    Err(ConfigError::StoragePathConflict { .. })
+                ),
+                "expected StoragePathConflict for data={data_dir}, meta={meta:?}, derived={derived:?}, search={search}"
+            );
+            assert!(matches!(
+                resolve_with_resources(&raw, host),
+                Err(ConfigError::StoragePathConflict { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn search_index_dir_and_lock_data_and_meta_conflicts_fail_fast() {
+        let host = hdd_host();
+        assert_search_storage_conflicts(
+            &[
+                ("./data", None, None, "./data"),
+                ("./data/sub", None, None, "./data"),
+                ("./data", None, None, "."),
+                ("./data.lock", None, None, "./data"),
+                ("./data.lock/sub", None, None, "./data"),
+                (
+                    "./data",
+                    Some("./data/metadata.db"),
+                    None,
+                    "./data/metadata.db",
+                ),
+                (
+                    "./data",
+                    Some("./data/metadata.db"),
+                    None,
+                    "./data/metadata.db/sub",
+                ),
+                (
+                    "./data",
+                    Some("./data/search/meta.db"),
+                    None,
+                    "./data/search",
+                ),
+                ("./data", Some("./data/search"), None, "./data/search-wal"),
+                (
+                    "./data",
+                    Some("./data/metadata.db"),
+                    None,
+                    "./data/metadata.db-wal",
+                ),
+                (
+                    "./data",
+                    Some("./data/metadata.db"),
+                    None,
+                    "./data/metadata.db-shm",
+                ),
+                (
+                    "./data",
+                    Some("./data/metadata.db"),
+                    None,
+                    "./data/metadata.db-journal",
+                ),
+                ("./data", Some("./data/search.lock"), None, "./data/search"),
+                (
+                    "./data",
+                    Some("./data/search.lock/meta.db"),
+                    None,
+                    "./data/search",
+                ),
+                (
+                    "./data",
+                    Some("./data/metadata.db"),
+                    None,
+                    "./data/metadata.db-wal/search",
+                ),
+            ],
+            &host,
+        );
+    }
+
+    #[test]
+    fn search_index_dir_and_lock_derived_conflicts_fail_fast() {
+        let host = hdd_host();
+        assert_search_storage_conflicts(
+            &[
+                ("./data", None, Some("./data/derived"), "./data/derived"),
+                ("./data", None, Some("./data/derived"), "./data/derived/sub"),
+                (
+                    "./data",
+                    None,
+                    Some("./data/search/derived"),
+                    "./data/search",
+                ),
+                (
+                    "./data",
+                    None,
+                    Some("./data/derived"),
+                    "./data/derived.lock",
+                ),
+                (
+                    "./data",
+                    None,
+                    Some("./data/derived"),
+                    "./data/derived.lock/sub",
+                ),
+                ("./data", None, Some("./data/search.lock"), "./data/search"),
+                (
+                    "./data",
+                    None,
+                    Some("./data/search.lock/derived"),
+                    "./data/search",
+                ),
+                (
+                    "./data",
+                    None,
+                    Some("./data/search.lock"),
+                    "./data/search.lock",
+                ),
+            ],
+            &host,
+        );
+    }
+
+    #[test]
+    fn search_index_dir_and_lock_cross_subsystem_conflicts_fail_fast() {
+        let host = hdd_host();
+
+        for (search, persisted) in [
+            ("./data/search_index", "./data/search_index"),
+            ("./data/search_index", "./data/search_index/nodes.pb"),
+            ("./data/search_index/sub", "./data/search_index"),
+            ("./data/search_index", "./data/search_index.lock"),
+            ("./data/search_index", "./data/search_index.lock/nodes.pb"),
+            ("./data/search_index.lock/sub", "./data/search_index.lock"),
+        ] {
+            let raw = proto::Config {
+                storage: Some(proto::StorageConfig {
+                    data_dir: Some("./data".to_owned()),
+                    search_index_dir: Some(search.to_owned()),
+                    ..Default::default()
+                }),
+                dht: Some(proto::DhtConfig {
+                    persisted_nodes_path: Some(persisted.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_with_resources(&raw, &host),
+                    Err(ConfigError::StoragePathConflict { .. })
+                ),
+                "expected StoragePathConflict for search={search}, persisted={persisted}"
+            );
+        }
+
+        for (disable_persist, search, listen_unix) in [
+            (false, "./data/search_index", "./data/search_index"),
+            (true, "./data/search_index", "./data/search_index"),
+            (true, "./data/search_index", "./data/search_index/api.sock"),
+            (true, "./data/search_index/sub", "./data/search_index"),
+            (true, "./data/search_index", "./data/search_index.lock"),
+            (
+                true,
+                "./data/search_index",
+                "./data/search_index.lock/api.sock",
+            ),
+        ] {
+            let raw = proto::Config {
+                storage: Some(proto::StorageConfig {
+                    data_dir: Some("./data".to_owned()),
+                    search_index_dir: Some(search.to_owned()),
+                    ..Default::default()
+                }),
+                dht: Some(proto::DhtConfig {
+                    disable_node_persistence: disable_persist,
+                    ..Default::default()
+                }),
+                api: Some(proto::ApiConfig {
+                    listen_unix: Some(listen_unix.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_with_resources(&raw, &host),
+                    Err(ConfigError::StoragePathConflict { .. })
+                ),
+                "expected StoragePathConflict for disable_persist={disable_persist}, search={search}, listen_unix={listen_unix}"
+            );
+        }
     }
 }

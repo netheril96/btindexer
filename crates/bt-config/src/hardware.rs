@@ -31,6 +31,7 @@ pub enum StorageKind {
 pub enum StorageRole {
     Metadata,
     Derived,
+    SearchIndex,
 }
 
 impl fmt::Display for StorageRole {
@@ -38,6 +39,7 @@ impl fmt::Display for StorageRole {
         match self {
             Self::Metadata => f.write_str("metadata"),
             Self::Derived => f.write_str("derived"),
+            Self::SearchIndex => f.write_str("search_index"),
         }
     }
 }
@@ -74,12 +76,18 @@ pub struct HostResources {
     pub cpu_count: NonZeroUsize,
     pub metadata_storage: StorageKind,
     pub derived_storage: StorageKind,
+    pub search_index_storage: StorageKind,
     pub warnings: Vec<ProbeWarning>,
 }
 
-/// Narrow hardware-probing seam supporting independent metadata and derived storage paths.
+/// Narrow hardware-probing seam supporting independent metadata, derived, and search index paths.
 pub trait HostProbe {
-    fn probe(&self, metadata_path: &Path, derived_path: &Path) -> HostResources;
+    fn probe(
+        &self,
+        metadata_path: &Path,
+        derived_path: &Path,
+        search_index_path: &Path,
+    ) -> HostResources;
 }
 
 /// Extracts Linux `(major, minor)` device numbers from a `dev_t` (`st_dev`) value
@@ -338,6 +346,7 @@ impl SysHostProbe {
         &self,
         metadata_path: &Path,
         derived_path: &Path,
+        search_index_path: &Path,
         dev_of: F,
     ) -> HostResources
     where
@@ -346,6 +355,7 @@ impl SysHostProbe {
         self.probe_with_host_fns(
             metadata_path,
             derived_path,
+            search_index_path,
             || std::thread::available_parallelism().ok(),
             dev_of,
         )
@@ -356,6 +366,7 @@ impl SysHostProbe {
         &self,
         metadata_path: &Path,
         derived_path: &Path,
+        search_index_path: &Path,
         cpu_fn: C,
         dev_of: F,
     ) -> HostResources
@@ -399,11 +410,18 @@ impl SysHostProbe {
             warnings.push(w);
         }
 
+        let (search_index_storage, search_warn) =
+            self.probe_storage_with(search_index_path, StorageRole::SearchIndex, &dev_of);
+        if let Some(w) = search_warn {
+            warnings.push(w);
+        }
+
         HostResources {
             total_ram_bytes,
             cpu_count,
             metadata_storage,
             derived_storage,
+            search_index_storage,
             warnings,
         }
     }
@@ -511,17 +529,33 @@ impl SysHostProbe {
 
 impl HostProbe for SysHostProbe {
     #[cfg(target_os = "linux")]
-    fn probe(&self, metadata_path: &Path, derived_path: &Path) -> HostResources {
-        self.probe_with_dev_fn(metadata_path, derived_path, linux_ancestor_dev)
+    fn probe(
+        &self,
+        metadata_path: &Path,
+        derived_path: &Path,
+        search_index_path: &Path,
+    ) -> HostResources {
+        self.probe_with_dev_fn(
+            metadata_path,
+            derived_path,
+            search_index_path,
+            linux_ancestor_dev,
+        )
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn probe(&self, _metadata_path: &Path, _derived_path: &Path) -> HostResources {
+    fn probe(
+        &self,
+        _metadata_path: &Path,
+        _derived_path: &Path,
+        _search_index_path: &Path,
+    ) -> HostResources {
         HostResources {
             total_ram_bytes: DEFAULT_RAM_BYTES,
             cpu_count: DEFAULT_CPU_COUNT,
             metadata_storage: StorageKind::Hdd,
             derived_storage: StorageKind::Hdd,
+            search_index_storage: StorageKind::Hdd,
             warnings: vec![
                 ProbeWarning::RamFallback,
                 ProbeWarning::CpuFallback,
@@ -531,6 +565,10 @@ impl HostProbe for SysHostProbe {
                 },
                 ProbeWarning::StorageFallback {
                     role: StorageRole::Derived,
+                    reason: "non-Linux platform".to_owned(),
+                },
+                ProbeWarning::StorageFallback {
+                    role: StorageRole::SearchIndex,
                     reason: "non-Linux platform".to_owned(),
                 },
             ],
@@ -640,12 +678,16 @@ pub struct AutoDefaults {
     pub fjall_write_buffer_mb: u32,
     pub fjall_compaction_workers: u32,
     pub triage_cache_memory_mb: u32,
+    pub search_writer_memory_mb: u32,
+    pub search_merge_threads: u32,
 }
 
 impl AutoDefaults {
     /// Computes deterministic defaults from probed [`HostResources`].
     #[must_use]
     pub fn compute(host: &HostResources) -> Self {
+        const GIB: u64 = 1024 * MIB;
+
         let (sqlite_page_size, sqlite_persist_batch_size, sqlite_persist_batch_interval_secs) =
             match host.metadata_storage {
                 StorageKind::Hdd => (32_768, 1_000, 30),
@@ -670,6 +712,21 @@ impl AutoDefaults {
 
         let triage_cache_memory_mb = u32::try_from((ram_mb / 16).clamp(64, 2048)).unwrap_or(2048);
 
+        let search_writer_memory_mb = if host.total_ram_bytes < 4 * GIB {
+            64
+        } else if host.total_ram_bytes < 12 * GIB {
+            128
+        } else if host.total_ram_bytes < 24 * GIB {
+            256
+        } else {
+            512
+        };
+
+        let search_merge_threads = match host.search_index_storage {
+            StorageKind::Hdd => 1,
+            StorageKind::Ssd => u32::try_from((host.cpu_count.get() / 2).clamp(1, 4)).unwrap_or(4),
+        };
+
         Self {
             sqlite_page_size,
             sqlite_persist_batch_size,
@@ -678,6 +735,8 @@ impl AutoDefaults {
             fjall_write_buffer_mb,
             fjall_compaction_workers,
             triage_cache_memory_mb,
+            search_writer_memory_mb,
+            search_merge_threads,
         }
     }
 }
@@ -962,8 +1021,9 @@ malformed_no_colons
         let res = probe.probe_with_dev_fn(
             Path::new("/data/metadata.db"),
             Path::new("/ssd/derived"),
+            Path::new("/data/search_index"),
             |p| {
-                if p == Path::new("/data/metadata.db") {
+                if p == Path::new("/data/metadata.db") || p == Path::new("/data/search_index") {
                     Ok((8, 1))
                 } else {
                     Ok((259, 2))
@@ -974,6 +1034,7 @@ malformed_no_colons
         assert_eq!(res.total_ram_bytes, 16_777_216 * 1024);
         assert_eq!(res.metadata_storage, StorageKind::Hdd);
         assert_eq!(res.derived_storage, StorageKind::Ssd);
+        assert_eq!(res.search_index_storage, StorageKind::Hdd);
         assert!(
             res.warnings.is_empty(),
             "unexpected warnings: {:?}",
@@ -994,6 +1055,7 @@ malformed_no_colons
         let res = probe.probe_with_dev_fn(
             Path::new("relative_metadata.db"),
             Path::new("nested/derived_dir"),
+            Path::new("nested/search_index"),
             |p| {
                 if p == Path::new("relative_metadata.db") {
                     Ok((0, 42))
@@ -1006,6 +1068,7 @@ malformed_no_colons
         assert_eq!(res.total_ram_bytes, DEFAULT_RAM_BYTES);
         assert_eq!(res.metadata_storage, StorageKind::Hdd);
         assert_eq!(res.derived_storage, StorageKind::Hdd);
+        assert_eq!(res.search_index_storage, StorageKind::Hdd);
         assert!(res.warnings.contains(&ProbeWarning::RamFallback));
         assert!(res.warnings.iter().any(|w| matches!(
             w,
@@ -1021,6 +1084,14 @@ malformed_no_colons
                 ..
             }
         )));
+        assert!(res.warnings.iter().any(|w| matches!(
+            w,
+            ProbeWarning::StorageFallback {
+                role: StorageRole::SearchIndex,
+                ..
+            }
+        )));
+        assert_eq!(StorageRole::SearchIndex.to_string(), "search_index");
     }
 
     #[cfg(target_os = "linux")]
@@ -1041,7 +1112,8 @@ malformed_no_colons
         let probe = SysHostProbe::with_roots(temp.path().join("proc"), temp.path().join("sys"));
         let nested_meta = temp.path().join("a/b/c/metadata.db");
         let nested_derived = temp.path().join("x/y/derived");
-        let res = probe.probe(&nested_meta, &nested_derived);
+        let nested_search = temp.path().join("z/search_index");
+        let res = probe.probe(&nested_meta, &nested_derived, &nested_search);
         assert_eq!(res.total_ram_bytes, DEFAULT_RAM_BYTES);
         assert!(res.warnings.contains(&ProbeWarning::RamFallback));
     }
@@ -1107,6 +1179,7 @@ malformed_no_colons
         let res_ns = probe.probe_with_host_fns(
             Path::new("/data/meta.db"),
             Path::new("/data/derived"),
+            Path::new("/data/search_index"),
             cpu16,
             |_| Err("skip storage probe".to_owned()),
         );
@@ -1145,6 +1218,7 @@ malformed_no_colons
         let res_hier = probe.probe_with_host_fns(
             Path::new("/data/meta.db"),
             Path::new("/data/derived"),
+            Path::new("/data/search_index"),
             cpu16,
             |_| Err("skip".to_owned()),
         );
@@ -1163,6 +1237,7 @@ malformed_no_colons
         let res_no_inflate = probe.probe_with_host_fns(
             Path::new("/data/meta.db"),
             Path::new("/data/derived"),
+            Path::new("/data/search_index"),
             || NonZeroUsize::new(2),
             |_| Err("skip".to_owned()),
         );
@@ -1187,6 +1262,7 @@ malformed_no_colons
         let res_oversized = probe.probe_with_host_fns(
             Path::new("/data/meta.db"),
             Path::new("/data/derived"),
+            Path::new("/data/search_index"),
             cpu16,
             |_| Err("skip".to_owned()),
         );
@@ -1212,6 +1288,7 @@ malformed_no_colons
         let res_absent = probe.probe_with_host_fns(
             Path::new("/meta"),
             Path::new("/derived"),
+            Path::new("/search_index"),
             || NonZeroUsize::new(8),
             dev_ssd,
         );
@@ -1248,6 +1325,7 @@ malformed_no_colons
         let res_hybrid = probe.probe_with_host_fns(
             Path::new("/meta"),
             Path::new("/derived"),
+            Path::new("/search_index"),
             || NonZeroUsize::new(8),
             dev_ssd,
         );
@@ -1270,6 +1348,7 @@ malformed_no_colons
         let res_comount = probe.probe_with_host_fns(
             Path::new("/meta"),
             Path::new("/derived"),
+            Path::new("/search_index"),
             || NonZeroUsize::new(8),
             dev_ssd,
         );
@@ -1279,25 +1358,36 @@ malformed_no_colons
 
     #[test]
     fn auto_defaults_compute_matrix_covers_ram_cpu_and_hybrid_storage() {
-        let ram_cases: &[(u64, u32, u32, u32, u32)] = &[
-            // (ram_bytes, expected_fjall_cache, wb_hdd, wb_ssd, triage_mb)
-            (512 * MIB, 64, 16, 16, 64),
-            (2 * 1024 * MIB, 128, 64, 64, 128),
-            (16 * 1024 * MIB, 1024, 64, 128, 1024),
-            (128 * 1024 * MIB, 1024, 64, 128, 2048),
+        let ram_cases: &[(u64, u32, u32, u32, u32, u32)] = &[
+            // (ram_bytes, expected_fjall_cache, wb_hdd, wb_ssd, triage_mb, search_writer_mb)
+            (512 * MIB, 64, 16, 16, 64, 64),
+            (2 * 1024 * MIB, 128, 64, 64, 128, 64),
+            (4 * 1024 * MIB, 256, 64, 128, 256, 128),
+            (12 * 1024 * MIB, 768, 64, 128, 768, 256),
+            (16 * 1024 * MIB, 1024, 64, 128, 1024, 256),
+            (24 * 1024 * MIB, 1024, 64, 128, 1536, 512),
+            (128 * 1024 * MIB, 1024, 64, 128, 2048, 512),
         ];
-        let cpu_cases: &[(usize, u32)] = &[
-            // (cpus, expected_ssd_workers)
-            (1, 2),
-            (2, 2),
-            (4, 2),
-            (8, 2),
-            (16, 4),
-            (64, 4),
+        let cpu_cases: &[(usize, u32, u32)] = &[
+            // (cpus, expected_fjall_ssd_workers, expected_search_ssd_merge_threads)
+            (1, 2, 1),
+            (2, 2, 1),
+            (4, 2, 2),
+            (8, 2, 4),
+            (16, 4, 4),
+            (64, 4, 4),
         ];
 
-        for &(ram_bytes, expected_cache, wb_hdd, wb_ssd, expected_triage) in ram_cases {
-            for &(cpus, ssd_workers) in cpu_cases {
+        for &(
+            ram_bytes,
+            expected_cache,
+            wb_hdd,
+            wb_ssd,
+            expected_triage,
+            expected_search_writer_mb,
+        ) in ram_cases
+        {
+            for &(cpus, ssd_workers, ssd_search_threads) in cpu_cases {
                 let cpu_nz = NonZeroUsize::new(cpus).unwrap();
 
                 for &(meta_kind, exp_page, exp_batch, exp_interval) in &[
@@ -1308,21 +1398,29 @@ malformed_no_colons
                         (StorageKind::Hdd, wb_hdd, 1_u32),
                         (StorageKind::Ssd, wb_ssd, ssd_workers),
                     ] {
-                        let host = HostResources {
-                            total_ram_bytes: ram_bytes,
-                            cpu_count: cpu_nz,
-                            metadata_storage: meta_kind,
-                            derived_storage: derived_kind,
-                            warnings: Vec::new(),
-                        };
-                        let defaults = AutoDefaults::compute(&host);
-                        assert_eq!(defaults.sqlite_page_size, exp_page);
-                        assert_eq!(defaults.sqlite_persist_batch_size, exp_batch);
-                        assert_eq!(defaults.sqlite_persist_batch_interval_secs, exp_interval);
-                        assert_eq!(defaults.fjall_cache_mb, expected_cache);
-                        assert_eq!(defaults.fjall_write_buffer_mb, exp_wb);
-                        assert_eq!(defaults.fjall_compaction_workers, exp_workers);
-                        assert_eq!(defaults.triage_cache_memory_mb, expected_triage);
+                        for &(search_kind, exp_search_threads) in &[
+                            (StorageKind::Hdd, 1_u32),
+                            (StorageKind::Ssd, ssd_search_threads),
+                        ] {
+                            let host = HostResources {
+                                total_ram_bytes: ram_bytes,
+                                cpu_count: cpu_nz,
+                                metadata_storage: meta_kind,
+                                derived_storage: derived_kind,
+                                search_index_storage: search_kind,
+                                warnings: Vec::new(),
+                            };
+                            let defaults = AutoDefaults::compute(&host);
+                            assert_eq!(defaults.sqlite_page_size, exp_page);
+                            assert_eq!(defaults.sqlite_persist_batch_size, exp_batch);
+                            assert_eq!(defaults.sqlite_persist_batch_interval_secs, exp_interval);
+                            assert_eq!(defaults.fjall_cache_mb, expected_cache);
+                            assert_eq!(defaults.fjall_write_buffer_mb, exp_wb);
+                            assert_eq!(defaults.fjall_compaction_workers, exp_workers);
+                            assert_eq!(defaults.triage_cache_memory_mb, expected_triage);
+                            assert_eq!(defaults.search_writer_memory_mb, expected_search_writer_mb);
+                            assert_eq!(defaults.search_merge_threads, exp_search_threads);
+                        }
                     }
                 }
             }

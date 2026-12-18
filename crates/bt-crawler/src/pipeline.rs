@@ -2504,6 +2504,7 @@ mod tests {
                 data_dir: root.clone(),
                 metadata_db_path: root.join("metadata.db"),
                 derived_dir: root.join("derived"),
+                search_index_dir: root.join("search_index"),
                 sqlite: SqliteConfigResolved {
                     page_size: SqlitePageSize::B4096,
                     synchronous: SqliteSynchronous::Full,
@@ -2580,6 +2581,7 @@ mod tests {
                 level: LogLevel::Info,
                 json_format: false,
             },
+            search: bt_config::SearchConfigResolved::Disabled,
         }
     }
 

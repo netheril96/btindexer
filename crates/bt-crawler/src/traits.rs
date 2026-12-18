@@ -473,6 +473,7 @@ mod tests {
             data_dir: root.to_path_buf(),
             metadata_db_path: root.join("metadata.db"),
             derived_dir: root.join("derived"),
+            search_index_dir: root.join("search_index"),
             sqlite: SqliteConfigResolved {
                 page_size: SqlitePageSize::B4096,
                 synchronous: SqliteSynchronous::Full,

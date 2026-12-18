@@ -174,6 +174,7 @@ fn resolve_validated_temp_dir(
         &dir,
         &storage_cfg.metadata_db_path,
         &storage_cfg.derived_dir,
+        &storage_cfg.search_index_dir,
     )
     .map_err(|err| ImportError::InvalidTempDir(err.to_string()))?;
     Ok(Some(dir))

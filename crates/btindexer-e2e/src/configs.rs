@@ -221,12 +221,18 @@ mod tests {
     struct FixedProbe;
 
     impl HostProbe for FixedProbe {
-        fn probe(&self, _metadata_path: &Path, _derived_path: &Path) -> HostResources {
+        fn probe(
+            &self,
+            _metadata_path: &Path,
+            _derived_path: &Path,
+            _search_index_path: &Path,
+        ) -> HostResources {
             HostResources {
                 total_ram_bytes: 2 * 1024 * 1024 * 1024,
                 cpu_count: NonZeroUsize::new(4).unwrap(),
                 metadata_storage: StorageKind::Ssd,
                 derived_storage: StorageKind::Ssd,
+                search_index_storage: StorageKind::Ssd,
                 warnings: Vec::new(),
             }
         }
