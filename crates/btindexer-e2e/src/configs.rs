@@ -88,6 +88,10 @@ pub fn render_btindexer_textproto(topology: &ClusterTopology) -> String {
     let _ = writeln!(out, "  listen_addr: \"{BTINDEXER_CONTAINER_TCP_ADDR}\"");
     let _ = writeln!(out, "  listen_unix: \"{BTINDEXER_CONTAINER_UNIX_SOCKET}\"");
     let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "search {{");
+    let _ = writeln!(out, "  commit_interval_secs: 1");
+    let _ = writeln!(out, "}}");
     out
 }
 
@@ -213,7 +217,8 @@ mod tests {
     use bt_config::hardware::{HostProbe, HostResources, StorageKind};
     use bt_config::loader::load_from_str_with_probe;
     use bt_config::resolved::{
-        ApiConfigResolved, ApiListeners, IpFamilies, PeerTransports, UnixSocketMode,
+        ApiConfigResolved, ApiListeners, IpFamilies, PeerTransports, SearchConfigResolved,
+        UnixSocketMode,
     };
 
     use super::*;
@@ -327,6 +332,14 @@ mod tests {
                 other => panic!("expected ApiListeners::Both, got {other:?}"),
             },
             ApiConfigResolved::Disabled => panic!("API must be enabled"),
+        }
+
+        // Search index
+        match cfg.search {
+            SearchConfigResolved::Enabled(ref search) => {
+                assert_eq!(search.commit_interval, Duration::from_secs(1));
+            }
+            SearchConfigResolved::Disabled => panic!("Search index must be enabled"),
         }
     }
 

@@ -3,7 +3,9 @@
 
 use std::fmt::Write as _;
 
-use crate::dto::{CrawlerStatsDto, DhtStatsDto, MetainfoStatsDto, StatsDto, StoreStatsDto};
+use crate::dto::{
+    CrawlerStatsDto, DhtStatsDto, MetainfoStatsDto, SearchIndexStatsDto, StatsDto, StoreStatsDto,
+};
 
 /// Standard Prometheus 0.0.4 text exposition media type.
 pub const CONTENT_TYPE_PROMETHEUS: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -493,12 +495,91 @@ fn render_crawler_metrics(out: &mut String, crawler: CrawlerStatsDto) {
     render_crawler_fetch_and_persist_metrics(out, validated);
 }
 
+fn render_search_index_metrics(out: &mut String, search_index: &SearchIndexStatsDto) {
+    let SearchIndexStatsDto {
+        last_indexed_id,
+        lag_rows,
+        docs,
+        segments,
+        disk_bytes,
+        commits_total,
+        docs_indexed_total,
+        last_commit_duration_ms,
+        catching_up,
+    } = search_index;
+
+    write_scalar_family(
+        out,
+        "btindexer_search_index_last_indexed_id",
+        "Highest torrent ID durably committed in the Tantivy search index.",
+        MetricType::Gauge,
+        *last_indexed_id,
+    );
+    write_scalar_family(
+        out,
+        "btindexer_search_index_lag_rows",
+        "Number of SQLite torrent rows not yet committed to the search index.",
+        MetricType::Gauge,
+        *lag_rows,
+    );
+    write_scalar_family(
+        out,
+        "btindexer_search_index_docs",
+        "Number of documents visible in the active search index reader generation.",
+        MetricType::Gauge,
+        *docs,
+    );
+    write_scalar_family(
+        out,
+        "btindexer_search_index_segments",
+        "Number of active Tantivy segments in the search index.",
+        MetricType::Gauge,
+        *segments,
+    );
+    write_scalar_family(
+        out,
+        "btindexer_search_index_disk_bytes",
+        "Total on-disk size in bytes of files inside search_index_dir.",
+        MetricType::Gauge,
+        *disk_bytes,
+    );
+    write_optional_scalar_family(
+        out,
+        "btindexer_search_index_commits_total",
+        "Cumulative search index commits executed since daemon startup.",
+        MetricType::Counter,
+        *commits_total,
+    );
+    write_optional_scalar_family(
+        out,
+        "btindexer_search_index_docs_indexed_total",
+        "Cumulative torrent documents staged and committed since daemon startup.",
+        MetricType::Counter,
+        *docs_indexed_total,
+    );
+    write_optional_scalar_family(
+        out,
+        "btindexer_search_index_last_commit_duration_ms",
+        "Duration of the most recent search index commit in milliseconds.",
+        MetricType::Gauge,
+        *last_commit_duration_ms,
+    );
+    write_optional_scalar_family(
+        out,
+        "btindexer_search_index_catching_up",
+        "Whether the background search indexer is currently catching up to SQLite (1 = catching up, 0 = steady state).",
+        MetricType::Gauge,
+        catching_up.map(u8::from),
+    );
+}
+
 /// Renders a [`StatsDto`] snapshot into standard Prometheus 0.0.4 text exposition format.
 #[must_use]
 pub fn render_prometheus_metrics(stats: &StatsDto) -> String {
     let StatsDto {
         mode,
         store,
+        search_index,
         dht,
         metainfo,
         crawler,
@@ -515,6 +596,9 @@ pub fn render_prometheus_metrics(stats: &StatsDto) -> String {
     );
     render_store_metrics(&mut out, store);
 
+    if let Some(search_stats) = search_index {
+        render_search_index_metrics(&mut out, search_stats);
+    }
     if let Some(dht_stats) = dht {
         render_dht_metrics(&mut out, *dht_stats);
     }
@@ -776,6 +860,17 @@ mod tests {
                 triage_cache_len: Some(8),
                 in_flight_count: Some(9),
             },
+            search_index: Some(SearchIndexStatsDto {
+                last_indexed_id: 64,
+                lag_rows: 65,
+                docs: 66,
+                segments: 67,
+                disk_bytes: 68,
+                commits_total: Some(69),
+                docs_indexed_total: Some(70),
+                last_commit_duration_ms: Some(71),
+                catching_up: Some(true),
+            }),
             dht: Some(DhtStatsDto {
                 packets_sent: 10,
                 packets_received: 11,
@@ -1105,34 +1200,49 @@ mod tests {
         ("btindexer_crawler_stats_flushed_total", &[], "61"),
     ];
 
+    const EXPECTED_SEARCH_INDEX_SERIES: &[ExpectedSeries] = &[
+        ("btindexer_search_index_last_indexed_id", &[], "64"),
+        ("btindexer_search_index_lag_rows", &[], "65"),
+        ("btindexer_search_index_docs", &[], "66"),
+        ("btindexer_search_index_segments", &[], "67"),
+        ("btindexer_search_index_disk_bytes", &[], "68"),
+        ("btindexer_search_index_commits_total", &[], "69"),
+        ("btindexer_search_index_docs_indexed_total", &[], "70"),
+        ("btindexer_search_index_last_commit_duration_ms", &[], "71"),
+        ("btindexer_search_index_catching_up", &[], "1"),
+    ];
+
     #[test]
-    fn daemon_mode_emits_all_64_series_across_37_families_without_transposition() {
+    fn daemon_mode_emits_all_73_series_across_46_families_without_transposition() {
         let stats = distinct_daemon_stats(true, Some(5));
         let rendered = render_prometheus_metrics(&stats);
         let parsed = parse_and_validate_prometheus(&rendered);
 
-        // 1 mode + 9 store + 6 dht + 5 metainfo + 16 crawler = 37 families; 64 total series.
-        assert_eq!(parsed.family_types.len(), 37);
-        assert_eq!(parsed.series.len(), 64);
+        // 1 mode + 9 store + 9 search_index + 6 dht + 5 metainfo + 16 crawler = 46 families; 73 total series.
+        assert_eq!(parsed.family_types.len(), 46);
+        assert_eq!(parsed.series.len(), 73);
 
         let expected: Vec<ExpectedSeries> = EXPECTED_STORE_DHT_METAINFO_SERIES
             .iter()
             .chain(EXPECTED_CRAWLER_SERIES.iter())
+            .chain(EXPECTED_SEARCH_INDEX_SERIES.iter())
             .copied()
             .collect();
-        assert_eq!(expected.len(), 64);
+        assert_eq!(expected.len(), 73);
 
         let distinct_numeric: BTreeSet<&str> = expected
             .iter()
             .filter(|(name, _, _)| {
-                *name != "btindexer_mode_info" && *name != "btindexer_store_derived_locked"
+                *name != "btindexer_mode_info"
+                    && *name != "btindexer_store_derived_locked"
+                    && *name != "btindexer_search_index_catching_up"
             })
             .map(|(_, _, val)| *val)
             .collect();
         assert_eq!(
             distinct_numeric.len(),
-            62,
-            "all 62 numeric fields must use distinct test values to catch transpositions"
+            70,
+            "all 70 non-boolean numeric fields must use distinct test values to catch transpositions"
         );
 
         for (name, labels, expected_val) in expected {
@@ -1150,8 +1260,8 @@ mod tests {
         let rendered = render_prometheus_metrics(&unlocked_without_watermark);
         let parsed = parse_and_validate_prometheus(&rendered);
 
-        assert_eq!(parsed.family_types.len(), 36);
-        assert_eq!(parsed.series.len(), 63);
+        assert_eq!(parsed.family_types.len(), 45);
+        assert_eq!(parsed.series.len(), 72);
         assert_eq!(
             series_val(&parsed, "btindexer_store_derived_locked", &[]),
             "0"
@@ -1160,7 +1270,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_values_are_emitted_and_max_integers_format_as_exact_decimal() {
+    fn zero_values_are_emitted_as_exact_zeros() {
         let all_zeros = StatsDto {
             mode: ServerMode::Daemon,
             store: StoreStatsDto {
@@ -1174,14 +1284,25 @@ mod tests {
                 triage_cache_len: Some(0),
                 in_flight_count: Some(0),
             },
+            search_index: Some(SearchIndexStatsDto {
+                last_indexed_id: 0,
+                lag_rows: 0,
+                docs: 0,
+                segments: 0,
+                disk_bytes: 0,
+                commits_total: Some(0),
+                docs_indexed_total: Some(0),
+                last_commit_duration_ms: Some(0),
+                catching_up: Some(false),
+            }),
             dht: Some(DhtStatsDto::default()),
             metainfo: Some(MetainfoStatsDto::default()),
             crawler: Some(CrawlerStatsDto::default()),
         };
         let zero_rendered = render_prometheus_metrics(&all_zeros);
         let zero_parsed = parse_and_validate_prometheus(&zero_rendered);
-        assert_eq!(zero_parsed.family_types.len(), 37);
-        assert_eq!(zero_parsed.series.len(), 64);
+        assert_eq!(zero_parsed.family_types.len(), 46);
+        assert_eq!(zero_parsed.series.len(), 73);
         for ((name, _), val) in &zero_parsed.series {
             let expected = if name == "btindexer_mode_info" {
                 "1"
@@ -1190,7 +1311,10 @@ mod tests {
             };
             assert_eq!(val, expected, "expected {expected} for zeroed {name}");
         }
+    }
 
+    #[test]
+    fn max_integers_format_as_exact_decimal() {
         let max_stats = StatsDto {
             mode: ServerMode::Daemon,
             store: StoreStatsDto {
@@ -1204,6 +1328,17 @@ mod tests {
                 triage_cache_len: Some(usize::MAX),
                 in_flight_count: Some(usize::MAX),
             },
+            search_index: Some(SearchIndexStatsDto {
+                last_indexed_id: u64::MAX,
+                lag_rows: u64::MAX,
+                docs: u64::MAX,
+                segments: u64::MAX,
+                disk_bytes: u64::MAX,
+                commits_total: Some(u64::MAX),
+                docs_indexed_total: Some(u64::MAX),
+                last_commit_duration_ms: Some(u64::MAX),
+                catching_up: Some(false),
+            }),
             dht: Some(DhtStatsDto {
                 packets_sent: u64::MAX,
                 bep42_rekeys: u64::MAX,
@@ -1277,6 +1412,7 @@ mod tests {
                 triage_cache_len: None,
                 in_flight_count: None,
             },
+            search_index: None,
             dht: None,
             metainfo: None,
             crawler: None,
@@ -1307,6 +1443,7 @@ mod tests {
             "btindexer_store_dropped_stats_updates_total",
             "btindexer_store_triage_cache_entries",
             "btindexer_store_in_flight_hashes",
+            "btindexer_search_index_",
             "btindexer_dht_",
             "btindexer_metainfo_",
             "btindexer_crawler_",
@@ -1314,6 +1451,45 @@ mod tests {
             assert!(
                 !rendered.contains(forbidden_prefix),
                 "search_only output must omit {forbidden_prefix}"
+            );
+        }
+
+        // search_only with an active read-only search_index omits daemon-only search_index fields.
+        let search_only_with_index = StatsDto {
+            search_index: Some(SearchIndexStatsDto {
+                last_indexed_id: 42,
+                lag_rows: 0,
+                docs: 40,
+                segments: 2,
+                disk_bytes: 8_192,
+                commits_total: None,
+                docs_indexed_total: None,
+                last_commit_duration_ms: None,
+                catching_up: None,
+            }),
+            ..stats
+        };
+        let rendered_with_idx = render_prometheus_metrics(&search_only_with_index);
+        let parsed_with_idx = parse_and_validate_prometheus(&rendered_with_idx);
+        assert_eq!(parsed_with_idx.family_types.len(), 10);
+        assert_eq!(parsed_with_idx.series.len(), 10);
+        assert_eq!(
+            series_val(&parsed_with_idx, "btindexer_search_index_docs", &[]),
+            "40"
+        );
+        assert_eq!(
+            series_val(&parsed_with_idx, "btindexer_search_index_disk_bytes", &[]),
+            "8192"
+        );
+        for forbidden_daemon in [
+            "btindexer_search_index_commits_total",
+            "btindexer_search_index_docs_indexed_total",
+            "btindexer_search_index_last_commit_duration_ms",
+            "btindexer_search_index_catching_up",
+        ] {
+            assert!(
+                !rendered_with_idx.contains(forbidden_daemon),
+                "search_only output must omit daemon-only metric {forbidden_daemon}"
             );
         }
     }

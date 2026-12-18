@@ -131,11 +131,26 @@ pub struct CrawlerStatsDto {
     pub wal_checkpoint_errors: u64,
 }
 
+/// Deserialized Tantivy search index metrics (mirrors Plan 19 `SearchIndexStatsDto`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct SearchIndexStatsDto {
+    pub last_indexed_id: u64,
+    pub lag_rows: u64,
+    pub docs: u64,
+    pub segments: u64,
+    pub disk_bytes: u64,
+    pub commits_total: Option<u64>,
+    pub docs_indexed_total: Option<u64>,
+    pub last_commit_duration_ms: Option<u64>,
+    pub catching_up: Option<bool>,
+}
+
 /// Deserialized `GET /v1/stats` response payload.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct StatsDto {
     pub mode: String,
     pub store: StoreStatsDto,
+    pub search_index: Option<SearchIndexStatsDto>,
     pub dht: Option<DhtStatsDto>,
     pub metainfo: Option<MetainfoStatsDto>,
     pub crawler: Option<CrawlerStatsDto>,
@@ -580,6 +595,7 @@ mod tests {
                 let body = r#"{
                     "mode":"daemon",
                     "store":{"max_id":7,"torrent_count":7,"db_size_bytes":65536,"last_indexed_id":7,"derived_locked":false,"dirty_stats_entries":0,"dropped_stats_updates":0,"triage_cache_len":7,"in_flight_count":0},
+                    "search_index":{"last_indexed_id":7,"lag_rows":0,"docs":7,"segments":1,"disk_bytes":4096,"commits_total":1,"docs_indexed_total":7,"last_commit_duration_ms":5,"catching_up":false},
                     "dht":{"packets_sent":100,"packets_received":90,"malformed_dropped":0,"rate_limited_dropped":0,"passive_announces_emitted":2,"passive_announces_dropped":0,"outbound_timeouts":1,"bep42_rekeys":2},
                     "metainfo":{"tcp_attempts":6,"utp_attempts":2,"tcp_success":6,"utp_success":1,"rate_limited":0,"timeouts":0,"peer_rejects":0,"hash_mismatches":0,"invalid_metainfo":0}
                 }"#;
@@ -631,6 +647,10 @@ mod tests {
         let stats = client.stats().await.unwrap();
         assert_eq!(stats.mode, "daemon");
         assert_eq!(stats.store.torrent_count, 7);
+        let search_index = stats.search_index.expect("search_index stats");
+        assert_eq!(search_index.last_indexed_id, 7);
+        assert_eq!(search_index.lag_rows, 0);
+        assert_eq!(search_index.docs, 7);
         let dht = stats.dht.expect("dht stats");
         assert_eq!(dht.bep42_rekeys, 2);
         assert_eq!(dht.passive_announces_emitted, 2);

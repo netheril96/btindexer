@@ -100,6 +100,7 @@ pub fn percent_encode_query_value(input: &str) -> String {
 mod unix_impl {
     use std::io;
 
+    use bt_search::SearchMode;
     use http::header::{CONNECTION, CONTENT_TYPE, HOST};
     use http::{HeaderMap, Method, Request, Response, StatusCode};
     use http_body_util::{BodyExt as _, Empty, Limited};
@@ -184,13 +185,19 @@ mod unix_impl {
             raw_query: &str,
             include_files: bool,
             limit: Option<NonZeroUsize>,
+            mode: SearchMode,
             mut on_hit: F,
         ) -> Result<(), AppError>
         where
             F: FnMut(TorrentDto) -> Result<(), AppError>,
         {
+            let mode_str = match mode {
+                SearchMode::IndexedStream => "stream",
+                SearchMode::IndexedRanked => "ranked",
+                SearchMode::LinearScan => "linear",
+            };
             let mut uri = format!(
-                "/v1/search?q={}&include_files={include_files}",
+                "/v1/search?q={}&include_files={include_files}&mode={mode_str}",
                 percent_encode_query_value(raw_query)
             );
             if let Some(limit_val) = limit {
@@ -473,6 +480,7 @@ mod non_unix_impl {
             _raw_query: &str,
             _include_files: bool,
             _limit: Option<NonZeroUsize>,
+            _mode: bt_search::SearchMode,
             _on_hit: F,
         ) -> Result<(), AppError>
         where
@@ -510,7 +518,8 @@ mod tests {
         use bt_protocol::infohash::{InfoHash, InfoHashV1, InfoHashV2};
         use bt_protocol::metainfo::TorrentFile;
         use bt_search::{
-            SEARCH_CHANNEL_CAPACITY, SearchEngine, SearchFuture, SearchHit, SearchRequest,
+            SEARCH_CHANNEL_CAPACITY, SearchEngine, SearchFuture, SearchHit, SearchMode,
+            SearchRequest,
         };
         use bt_store::{StoredTorrent, SwarmStats, TorrentFlags, TorrentId, TorrentWithStats};
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -643,6 +652,7 @@ mod tests {
                             triage_cache_len: None,
                             in_flight_count: None,
                         },
+                        search_index: None,
                         dht: None,
                         metainfo: None,
                         crawler: None,
@@ -774,10 +784,16 @@ mod tests {
 
             let mut hits = Vec::new();
             client
-                .search_stream("ubuntu \"lts\" +1", true, NonZeroUsize::new(2), |dto| {
-                    hits.push(dto);
-                    Ok(())
-                })
+                .search_stream(
+                    "ubuntu \"lts\" +1",
+                    true,
+                    NonZeroUsize::new(2),
+                    SearchMode::IndexedRanked,
+                    |dto| {
+                        hits.push(dto);
+                        Ok(())
+                    },
+                )
                 .await
                 .expect("search stream");
             assert_eq!(hits.len(), 1);
@@ -789,6 +805,7 @@ mod tests {
                 assert_eq!(recorded.len(), 1);
                 assert!(recorded[0].include_files);
                 assert_eq!(recorded[0].limit, NonZeroUsize::new(2));
+                assert_eq!(recorded[0].mode, SearchMode::IndexedRanked);
             }
 
             server.shutdown().await;
@@ -905,7 +922,7 @@ mod tests {
 
             let mut collected = Vec::new();
             UdsClient::new(sock_path)
-                .search_stream("ubuntu", true, None, |dto| {
+                .search_stream("ubuntu", true, None, SearchMode::IndexedStream, |dto| {
                     collected.push(dto);
                     Ok(())
                 })
@@ -944,7 +961,7 @@ mod tests {
             });
             let mut count = 0usize;
             UdsClient::new(sock1)
-                .search_stream("a", true, None, |_| {
+                .search_stream("a", true, None, SearchMode::IndexedStream, |_| {
                     count += 1;
                     Ok(())
                 })
@@ -975,7 +992,7 @@ mod tests {
                 })
             });
             let err = UdsClient::new(sock2)
-                .search_stream("x", false, None, |_| Ok(()))
+                .search_stream("x", false, None, SearchMode::IndexedStream, |_| Ok(()))
                 .await
                 .expect_err("oversized single NDJSON line must fail");
             assert!(
@@ -998,7 +1015,7 @@ mod tests {
                 })
             });
             let err1 = UdsClient::new(sock1)
-                .search_stream("q", false, None, |_| Ok(()))
+                .search_stream("q", false, None, SearchMode::IndexedStream, |_| Ok(()))
                 .await
                 .expect_err("wrong content-type");
             assert!(matches!(err1, AppError::UdsClient(ref m) if m.contains("Content-Type")));
@@ -1026,7 +1043,7 @@ mod tests {
             });
             let mut seen = 0usize;
             let err2 = UdsClient::new(sock2)
-                .search_stream("q", false, None, |_| {
+                .search_stream("q", false, None, SearchMode::IndexedStream, |_| {
                     seen += 1;
                     Ok(())
                 })
@@ -1065,7 +1082,9 @@ mod tests {
                 })
             });
             let err3 = UdsClient::new(sock3)
-                .search_stream("q", false, None, |_| Err(AppError::BrokenPipe))
+                .search_stream("q", false, None, SearchMode::IndexedStream, |_| {
+                    Err(AppError::BrokenPipe)
+                })
                 .await
                 .expect_err("broken pipe");
             assert!(matches!(err3, AppError::BrokenPipe));

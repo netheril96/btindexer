@@ -8,7 +8,7 @@ use bt_dht::DhtMetricsSnapshot;
 use bt_metainfo::MetainfoMetricsSnapshot;
 use bt_protocol::infohash::InfoHash;
 use bt_protocol::metainfo::TorrentFile;
-use bt_search::SearchHit;
+use bt_search::{SearchHit, SearchIndexMetricsSnapshot, SearchIndexStatsSnapshot};
 use bt_store::{StoreStats, SwarmStats, TorrentFlags, TorrentId, TorrentWithStats};
 use serde::{Deserialize, Serialize};
 
@@ -245,13 +245,65 @@ pub struct CrawlerStatsDto {
     pub wal_checkpoint_errors: u64,
 }
 
-/// Combined store, DHT, metainfo, and crawler statistics response.
+/// Point-in-time Tantivy search index metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SearchIndexStatsDto {
+    /// Highest torrent ID durably committed in the search index (`0` when empty).
+    pub last_indexed_id: u64,
+    /// Number of SQLite rows not yet committed to the search index (`max_id - last_indexed_id`).
+    pub lag_rows: u64,
+    /// Number of documents visible in the current search index reader generation.
+    pub docs: u64,
+    /// Number of active Tantivy segments in the current reader generation.
+    pub segments: u64,
+    /// Total on-disk size of files in `search_index_dir` in bytes.
+    pub disk_bytes: u64,
+    /// Cumulative search index commits executed since daemon startup (daemon mode only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commits_total: Option<u64>,
+    /// Cumulative documents staged and committed since daemon startup (daemon mode only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docs_indexed_total: Option<u64>,
+    /// Duration of the most recent search index commit in milliseconds (daemon mode only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_commit_duration_ms: Option<u64>,
+    /// Whether the background search indexer is currently catching up to SQLite (daemon mode only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catching_up: Option<bool>,
+}
+
+impl SearchIndexStatsDto {
+    /// Builds a [`SearchIndexStatsDto`] from disk/reader snapshot and optional daemon metrics.
+    #[must_use]
+    pub fn from_snapshots(
+        sqlite_max_id: u64,
+        index: SearchIndexStatsSnapshot,
+        metrics: Option<SearchIndexMetricsSnapshot>,
+    ) -> Self {
+        Self {
+            last_indexed_id: index.last_indexed_id,
+            lag_rows: sqlite_max_id.saturating_sub(index.last_indexed_id),
+            docs: index.docs,
+            segments: index.segments,
+            disk_bytes: index.disk_bytes,
+            commits_total: metrics.map(|m| m.commits_total),
+            docs_indexed_total: metrics.map(|m| m.docs_indexed_total),
+            last_commit_duration_ms: metrics.map(|m| m.last_commit_duration_ms),
+            catching_up: metrics.map(|m| m.catching_up),
+        }
+    }
+}
+
+/// Combined store, search index, DHT, metainfo, and crawler statistics response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatsDto {
     /// Active server or inspection mode.
     pub mode: ServerMode,
     /// Permanent SQLite and derived Fjall store metrics.
     pub store: StoreStatsDto,
+    /// Tantivy search index metrics (omitted when disabled or unavailable).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_index: Option<SearchIndexStatsDto>,
     /// Live DHT metrics (daemon mode only; omitted when `None`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dht: Option<DhtStatsDto>,
@@ -693,6 +745,23 @@ fn write_crawler_stats(out: &mut String, crawler: CrawlerStatsDto) {
     );
 }
 
+fn write_search_index_stats(out: &mut String, search_index: SearchIndexStatsDto) {
+    let _ = writeln!(out, "Search Index:");
+    let _ = writeln!(out, "  last_indexed_id: {}", search_index.last_indexed_id);
+    let _ = writeln!(out, "  lag_rows: {}", search_index.lag_rows);
+    let _ = writeln!(out, "  docs: {}", search_index.docs);
+    let _ = writeln!(out, "  segments: {}", search_index.segments);
+    let _ = writeln!(out, "  disk_bytes: {}", search_index.disk_bytes);
+    write_opt_metric(out, "commits_total", search_index.commits_total);
+    write_opt_metric(out, "docs_indexed_total", search_index.docs_indexed_total);
+    write_opt_metric(
+        out,
+        "last_commit_duration_ms",
+        search_index.last_commit_duration_ms,
+    );
+    write_opt_metric(out, "catching_up", search_index.catching_up);
+}
+
 /// Formats a [`StatsDto`] into a deterministic human-readable text report.
 #[must_use]
 pub fn format_stats_text(stats: &StatsDto) -> String {
@@ -700,6 +769,9 @@ pub fn format_stats_text(stats: &StatsDto) -> String {
     let _ = writeln!(out, "Mode: {}", stats.mode.as_str());
     write_store_stats(&mut out, &stats.store);
 
+    if let Some(search_index) = stats.search_index {
+        write_search_index_stats(&mut out, search_index);
+    }
     if let Some(dht) = stats.dht {
         write_dht_stats(&mut out, dht);
     }
@@ -813,6 +885,7 @@ mod tests {
                 in_flight_count: None,
             },
             dht: None,
+            search_index: None,
             metainfo: None,
             crawler: None,
         };
@@ -821,6 +894,7 @@ mod tests {
         assert_eq!(obj["mode"], "search_only");
         assert_eq!(obj["store"]["derived_locked"], true);
         assert!(obj["store"]["last_indexed_id"].is_null());
+        assert!(!obj.contains_key("search_index"));
         assert!(!obj.contains_key("dht"));
         assert!(!obj.contains_key("metainfo"));
         assert!(!obj.contains_key("crawler"));
@@ -838,6 +912,17 @@ mod tests {
                 triage_cache_len: Some(50),
                 in_flight_count: Some(4),
             },
+            search_index: Some(SearchIndexStatsDto {
+                last_indexed_id: 98,
+                lag_rows: 2,
+                docs: 94,
+                segments: 3,
+                disk_bytes: 12_345,
+                commits_total: Some(4),
+                docs_indexed_total: Some(94),
+                last_commit_duration_ms: Some(17),
+                catching_up: Some(false),
+            }),
             dht: Some(DhtStatsDto {
                 packets_sent: 10,
                 ..DhtStatsDto::default()
@@ -853,6 +938,9 @@ mod tests {
         };
         let daemon_value = serde_json::to_value(&daemon).expect("serialize daemon stats");
         assert_eq!(daemon_value["mode"], "daemon");
+        assert_eq!(daemon_value["search_index"]["last_indexed_id"], 98);
+        assert_eq!(daemon_value["search_index"]["lag_rows"], 2);
+        assert_eq!(daemon_value["search_index"]["commits_total"], 4);
         assert_eq!(daemon_value["dht"]["packets_sent"], 10);
         assert_eq!(daemon_value["metainfo"]["tcp_success"], 7);
         assert_eq!(daemon_value["crawler"]["torrents_persisted"], 95);
@@ -900,11 +988,22 @@ mod tests {
                 triage_cache_len: None,
                 in_flight_count: None,
             },
+            search_index: Some(SearchIndexStatsDto::from_snapshots(
+                10,
+                SearchIndexStatsSnapshot {
+                    last_indexed_id: 9,
+                    docs: 8,
+                    segments: 2,
+                    disk_bytes: 2048,
+                },
+                None,
+            )),
             dht: None,
             metainfo: None,
             crawler: None,
         };
         let so_json = serde_json::to_string(&search_only_stats).expect("serialize search-only");
+        assert!(!so_json.contains("commits_total"));
         assert_eq!(
             serde_json::from_str::<StatsDto>(&so_json).expect("deserialize search-only"),
             search_only_stats
@@ -923,6 +1022,21 @@ mod tests {
                 triage_cache_len: Some(50),
                 in_flight_count: Some(4),
             },
+            search_index: Some(SearchIndexStatsDto::from_snapshots(
+                100,
+                SearchIndexStatsSnapshot {
+                    last_indexed_id: 100,
+                    docs: 95,
+                    segments: 4,
+                    disk_bytes: 8192,
+                },
+                Some(SearchIndexMetricsSnapshot {
+                    commits_total: 2,
+                    docs_indexed_total: 95,
+                    last_commit_duration_ms: 12,
+                    catching_up: false,
+                }),
+            )),
             dht: Some(DhtStatsDto {
                 packets_sent: 10,
                 ..DhtStatsDto::default()
@@ -1027,6 +1141,7 @@ mod tests {
                 triage_cache_len: None,
                 in_flight_count: None,
             },
+            search_index: None,
             dht: None,
             metainfo: None,
             crawler: None,
@@ -1034,6 +1149,7 @@ mod tests {
         let search_only_text = format_stats_text(&search_only);
         assert!(search_only_text.contains("Mode: search_only"));
         assert!(search_only_text.contains("last_indexed_id: unavailable"));
+        assert!(!search_only_text.contains("Search Index:"));
         assert!(!search_only_text.contains("DHT:"));
 
         let daemon = StatsDto {
@@ -1049,6 +1165,17 @@ mod tests {
                 triage_cache_len: Some(20),
                 in_flight_count: Some(1),
             },
+            search_index: Some(SearchIndexStatsDto {
+                last_indexed_id: 9,
+                lag_rows: 1,
+                docs: 9,
+                segments: 2,
+                disk_bytes: 4096,
+                commits_total: Some(1),
+                docs_indexed_total: Some(9),
+                last_commit_duration_ms: Some(15),
+                catching_up: Some(false),
+            }),
             dht: Some(DhtStatsDto::default()),
             metainfo: Some(MetainfoStatsDto::default()),
             crawler: Some(CrawlerStatsDto::default()),
@@ -1057,6 +1184,10 @@ mod tests {
         assert!(daemon_text.contains("Mode: daemon"));
         assert!(daemon_text.contains("last_indexed_id: 10"));
         assert!(daemon_text.contains("dirty_stats_entries: 2"));
+        assert!(daemon_text.contains("Search Index:"));
+        assert!(daemon_text.contains("lag_rows: 1"));
+        assert!(daemon_text.contains("commits_total: 1"));
+        assert!(daemon_text.contains("catching_up: false"));
         assert!(daemon_text.contains("DHT:"));
         assert!(daemon_text.contains("routing_nodes_v4: 0"));
         assert!(daemon_text.contains("routing_nodes_v6: 0"));

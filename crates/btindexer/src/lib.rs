@@ -14,16 +14,18 @@ pub mod uds;
 pub mod uds_client;
 
 pub use api::{
-    ApiState, HealthService, LookupService, SearchQueryParams, ServiceFuture, StatsService,
-    build_router,
+    ApiSearchMode, ApiState, HealthService, LookupService, SearchQueryParams, ServiceFuture,
+    StatsService, build_router,
 };
 pub use app::{evaluate_shutdown_report, run_cli};
 pub use cli::{
-    Cli, Command, ConfigCommand, LookupHash, OutputFormat, SearchFormat, parse_lookup_hash,
+    Cli, Command, ConfigCommand, LookupHash, OutputFormat, SearchFormat, SearchModeArg,
+    parse_lookup_hash,
 };
 pub use dto::{
-    ApiErrorDto, CrawlerStatsDto, DhtStatsDto, FileDto, HealthDto, MetainfoStatsDto, ServerMode,
-    StatsDto, StoreStatsDto, SwarmStatsDto, TorrentDto, format_stats_text, format_torrent_text,
+    ApiErrorDto, CrawlerStatsDto, DhtStatsDto, FileDto, HealthDto, MetainfoStatsDto,
+    SearchIndexStatsDto, ServerMode, StatsDto, StoreStatsDto, SwarmStatsDto, TorrentDto,
+    format_stats_text, format_torrent_text,
 };
 pub use error::{ApiError, AppError, LookupError, ParseHashError};
 pub use logging::init_logging;

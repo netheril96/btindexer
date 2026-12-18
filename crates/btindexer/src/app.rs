@@ -11,7 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bt_config::{
     ApiConfigResolved, ApiListeners, ConfigSource, DEFAULT_MAX_CONCURRENT_SEARCHES,
     DEFAULT_SCAN_CHUNK_SIZE, DhtConfigResolved, HostResources, LoadOutcome, NodePersistenceConfig,
-    ResolvedConfig, StorageConfigResolved, SysHostProbe,
+    ResolvedConfig, SearchConfigResolved, SearchIndexConfigResolved, StorageConfigResolved,
+    SysHostProbe,
 };
 use bt_crawler::{
     Crawler, CrawlerMetrics, CrawlerShutdownReport, LiveCrawlerDht, LiveCrawlerFetcher,
@@ -23,8 +24,10 @@ use bt_dht::{
 };
 use bt_metainfo::{LiveMetadataFetcher, MetainfoMetrics};
 use bt_search::{
-    LinearScanEngine, LiveStatsLookup, NoStatsLookup, ParsedQuery, SearchEngine, SearchMode,
-    SearchRequest, SqliteSourceFactory, StatsLookup,
+    CompositeSearchEngine, LinearScanEngine, LiveStatsLookup, NoStatsLookup, ParsedQuery,
+    RebuildSearchMode, RebuildSearchStats, SearchEngine, SearchError, SearchIndexMetrics,
+    SearchIndexReader, SearchIndexWriter, SearchIndexerHandle, SearchIndexerTask, SearchMode,
+    SearchRequest, SqliteSourceFactory, StatsLookup, TantivySearchEngine, rebuild_search_index,
 };
 use bt_store::{
     BackfillCancellation, BackfillOutcome, ReadOnlyLookupStore, RebuildStats, SqliteMetadataReader,
@@ -35,11 +38,12 @@ use tokio::sync::watch;
 
 use crate::api::{ApiState, HealthService, LookupService, ServiceFuture, StatsService};
 use crate::cli::{
-    Cli, Command, ConfigCommand, LookupHash, OutputFormat, SearchFormat, parse_lookup_hash,
+    Cli, Command, ConfigCommand, LookupHash, OutputFormat, SearchFormat, SearchModeArg,
+    parse_lookup_hash,
 };
 use crate::dto::{
-    CrawlerStatsDto, DhtStatsDto, MetainfoStatsDto, ServerMode, StatsDto, StoreStatsDto,
-    TorrentDto, format_stats_text, format_torrent_text,
+    CrawlerStatsDto, DhtStatsDto, MetainfoStatsDto, SearchIndexStatsDto, ServerMode, StatsDto,
+    StoreStatsDto, TorrentDto, format_stats_text, format_torrent_text,
 };
 use crate::error::{ApiError, AppError, LookupError};
 use crate::logging::init_logging;
@@ -168,7 +172,10 @@ fn log_config_source(source: &ConfigSource, info: bool) {
     }
 }
 
-fn collect_readonly_stats(storage: &StorageConfigResolved) -> Result<StatsDto, StoreError> {
+fn collect_readonly_stats(
+    storage: &StorageConfigResolved,
+    search: &SearchConfigResolved,
+) -> Result<StatsDto, StoreError> {
     let reader = SqliteMetadataReader::open_readonly(&storage.metadata_db_path)?;
     let meta = reader.stats()?;
 
@@ -179,6 +186,29 @@ fn collect_readonly_stats(storage: &StorageConfigResolved) -> Result<StatsDto, S
         Err(err) => {
             tracing::warn!(error = %err, "failed to inspect derived watermark during stats");
             (None, false)
+        }
+    };
+
+    let search_index = match search {
+        SearchConfigResolved::Disabled => None,
+        SearchConfigResolved::Enabled(search_cfg) => {
+            match SearchIndexReader::open_existing(
+                &storage.search_index_dir,
+                search_cfg,
+                meta.max_id,
+            )
+            .and_then(|idx| idx.stats_snapshot())
+            {
+                Ok(snap) => Some(SearchIndexStatsDto::from_snapshots(meta.max_id, snap, None)),
+                Err(err) => {
+                    tracing::warn!(
+                        search_index_dir = %storage.search_index_dir.display(),
+                        error = %err,
+                        "failed to inspect search index during offline stats"
+                    );
+                    None
+                }
+            }
         }
     };
 
@@ -195,6 +225,7 @@ fn collect_readonly_stats(storage: &StorageConfigResolved) -> Result<StatsDto, S
             triage_cache_len: None,
             in_flight_count: None,
         },
+        search_index,
         dht: None,
         metainfo: None,
         crawler: None,
@@ -298,15 +329,35 @@ impl LookupService for LiveLookupService {
 
 struct ReadOnlyDerivedStatsService {
     store: Arc<ReadOnlyLookupStore>,
+    search_reader: Option<SearchIndexReader>,
 }
 
 impl StatsService for ReadOnlyDerivedStatsService {
     fn snapshot(&self) -> ServiceFuture<'_, Result<StatsDto, ApiError>> {
         let store = Arc::clone(&self.store);
+        let search_reader = self.search_reader.clone();
         Box::pin(async move {
-            let (meta, last_indexed_id) = tokio::task::spawn_blocking(move || store.stats())
-                .await
-                .map_err(|err| ApiError::Internal(format!("stats task failed: {err}")))??;
+            let (meta, last_indexed_id, search_index) = tokio::task::spawn_blocking(move || {
+                let (meta, last_indexed_id) = store.stats()?;
+                let search_index = match search_reader {
+                    Some(reader) => match reader.stats_snapshot() {
+                        Ok(snap) => {
+                            Some(SearchIndexStatsDto::from_snapshots(meta.max_id, snap, None))
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to collect search index stats snapshot"
+                            );
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                Ok::<_, ApiError>((meta, last_indexed_id, search_index))
+            })
+            .await
+            .map_err(|err| ApiError::Internal(format!("stats task failed: {err}")))??;
 
             Ok(StatsDto {
                 mode: ServerMode::SearchOnly,
@@ -321,6 +372,7 @@ impl StatsService for ReadOnlyDerivedStatsService {
                     triage_cache_len: None,
                     in_flight_count: None,
                 },
+                search_index,
                 dht: None,
                 metainfo: None,
                 crawler: None,
@@ -332,6 +384,7 @@ impl StatsService for ReadOnlyDerivedStatsService {
 /// Holds ONLY lightweight metrics/store handles (never `CrawlerHandle` or `DhtService`).
 struct LiveStatsService {
     store: Arc<TorrentStore>,
+    search_index: Option<(SearchIndexReader, Arc<SearchIndexMetrics>)>,
     dht_metrics: Arc<DhtMetrics>,
     metainfo_metrics: Arc<MetainfoMetrics>,
     crawler_metrics: Arc<CrawlerMetrics>,
@@ -340,17 +393,36 @@ struct LiveStatsService {
 impl StatsService for LiveStatsService {
     fn snapshot(&self) -> ServiceFuture<'_, Result<StatsDto, ApiError>> {
         let store = Arc::clone(&self.store);
+        let search_index = self.search_index.clone();
         let dht_metrics = Arc::clone(&self.dht_metrics);
         let metainfo_metrics = Arc::clone(&self.metainfo_metrics);
         let crawler_metrics = Arc::clone(&self.crawler_metrics);
         Box::pin(async move {
-            let store_stats = tokio::task::spawn_blocking(move || store.stats())
-                .await
-                .map_err(|err| ApiError::Internal(format!("stats task failed: {err}")))??;
+            let (store_stats, search_dto) = tokio::task::spawn_blocking(move || {
+                let store_stats = store.stats()?;
+                let search_dto = match search_index {
+                    Some((reader, metrics)) => match reader.stats_snapshot() {
+                        Ok(snap) => Some(SearchIndexStatsDto::from_snapshots(
+                            store_stats.metadata.max_id,
+                            snap,
+                            Some(metrics.snapshot()),
+                        )),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to collect search index stats snapshot");
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                Ok::<_, ApiError>((store_stats, search_dto))
+            })
+            .await
+            .map_err(|err| ApiError::Internal(format!("stats task failed: {err}")))??;
 
             Ok(StatsDto {
                 mode: ServerMode::Daemon,
                 store: StoreStatsDto::from(store_stats),
+                search_index: search_dto,
                 dht: Some(DhtStatsDto::from(dht_metrics.snapshot())),
                 metainfo: Some(MetainfoStatsDto::from(metainfo_metrics.snapshot())),
                 crawler: Some(CrawlerStatsDto::from(crawler_metrics.snapshot())),
@@ -493,6 +565,7 @@ pub(crate) async fn run_cli_with_env<W: Write>(
             include_files,
             limit,
             format,
+            mode,
             offline,
             socket,
         } => {
@@ -503,6 +576,7 @@ pub(crate) async fn run_cli_with_env<W: Write>(
                 include_files,
                 limit,
                 format,
+                mode,
                 offline,
                 socket.as_deref(),
                 out,
@@ -521,6 +595,7 @@ pub(crate) async fn run_cli_with_env<W: Write>(
             socket,
         } => run_stats(&cfg, env, format, offline, socket.as_deref(), out).await,
         Command::RebuildDerived => run_rebuild_derived(&cfg, out).await,
+        Command::RebuildSearch { resume } => run_rebuild_search(&cfg, resume, out).await,
         Command::Serve { search_only } => run_serve(cfg, &host, &config_source, search_only).await,
     }
 }
@@ -631,6 +706,85 @@ fn write_stats_output<W: Write>(
     }
 }
 
+async fn start_offline_search(
+    cfg: &ResolvedConfig,
+    parsed_query: ParsedQuery,
+    include_files: bool,
+    limit: Option<NonZeroUsize>,
+    search_mode: SearchMode,
+) -> Result<bt_search::SearchStream, AppError> {
+    let (scan_chunk_size, max_concurrent_searches) = match &cfg.api {
+        ApiConfigResolved::Enabled {
+            scan_chunk_size,
+            max_concurrent_searches,
+            ..
+        } => (*scan_chunk_size, *max_concurrent_searches),
+        ApiConfigResolved::Disabled => (DEFAULT_SCAN_CHUNK_SIZE, DEFAULT_MAX_CONCURRENT_SEARCHES),
+    };
+
+    let req = SearchRequest {
+        query: parsed_query,
+        include_files,
+        limit,
+        mode: search_mode,
+    };
+
+    match search_mode {
+        SearchMode::LinearScan => {
+            let engine = LinearScanEngine::new(
+                Arc::new(SqliteSourceFactory::new(&cfg.storage.metadata_db_path)),
+                Arc::new(NoStatsLookup),
+                scan_chunk_size,
+                max_concurrent_searches,
+            )?;
+            Ok(engine.search(req).await?)
+        }
+        SearchMode::IndexedStream | SearchMode::IndexedRanked => {
+            let SearchConfigResolved::Enabled(ref search_cfg) = cfg.search else {
+                return Err(AppError::Search(SearchError::SearchIndexDisabled));
+            };
+
+            let db_path = cfg.storage.metadata_db_path.clone();
+            let index_dir = cfg.storage.search_index_dir.clone();
+            let search_cfg_cloned = search_cfg.clone();
+            let reader_res =
+                tokio::task::spawn_blocking(move || -> Result<SearchIndexReader, AppError> {
+                    let sqlite = SqliteMetadataReader::open_readonly(&db_path)?;
+                    let sqlite_max_id = sqlite.max_id()?;
+                    let reader = SearchIndexReader::open_existing(
+                        &index_dir,
+                        &search_cfg_cloned,
+                        sqlite_max_id,
+                    )?;
+                    Ok(reader)
+                })
+                .await
+                .map_err(|err| AppError::Io(io::Error::other(err)))?;
+
+            let reader = match reader_res {
+                Ok(reader) => reader,
+                Err(AppError::Search(SearchError::IndexMissing(path))) => {
+                    tracing::error!(
+                        search_index_dir = %path.display(),
+                        "search index directory is missing or uninitialized; run `btindexer rebuild-search` or pass `--mode linear`"
+                    );
+                    return Err(AppError::Search(SearchError::IndexMissing(path)));
+                }
+                Err(err) => return Err(err),
+            };
+
+            let engine = TantivySearchEngine::new(
+                reader,
+                Arc::new(SqliteSourceFactory::new(&cfg.storage.metadata_db_path)),
+                Arc::new(NoStatsLookup),
+                search_cfg,
+                max_concurrent_searches,
+            )?;
+            Ok(engine.search(req).await?)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_search<W: Write>(
     cfg: &ResolvedConfig,
@@ -639,6 +793,7 @@ async fn run_search<W: Write>(
     include_files: bool,
     limit: Option<NonZeroUsize>,
     format: SearchFormat,
+    mode: SearchModeArg,
     offline: bool,
     socket: Option<&Path>,
     out: &mut W,
@@ -653,41 +808,19 @@ async fn run_search<W: Write>(
         ));
     }
 
+    let search_mode = SearchMode::from(mode);
     if !offline {
         let socket_path =
             resolve_uds_socket_path(socket, &cfg.api, env.xdg_runtime_dir.as_deref())?;
         let mut first_text_record = true;
         return UdsClient::new(socket_path)
-            .search_stream(raw_query, include_files, limit, |dto| {
+            .search_stream(raw_query, include_files, limit, search_mode, |dto| {
                 write_search_hit(&dto, format, &mut first_text_record, out)
             })
             .await;
     }
 
-    let (scan_chunk_size, max_concurrent_searches) = match &cfg.api {
-        ApiConfigResolved::Enabled {
-            scan_chunk_size,
-            max_concurrent_searches,
-            ..
-        } => (*scan_chunk_size, *max_concurrent_searches),
-        ApiConfigResolved::Disabled => (DEFAULT_SCAN_CHUNK_SIZE, DEFAULT_MAX_CONCURRENT_SEARCHES),
-    };
-
-    let engine = LinearScanEngine::new(
-        Arc::new(SqliteSourceFactory::new(&cfg.storage.metadata_db_path)),
-        Arc::new(NoStatsLookup),
-        scan_chunk_size,
-        max_concurrent_searches,
-    )?;
-
-    let mut rx = engine
-        .search(SearchRequest {
-            query: parsed_query,
-            include_files,
-            limit,
-            mode: SearchMode::LinearScan,
-        })
-        .await?;
+    let mut rx = start_offline_search(cfg, parsed_query, include_files, limit, search_mode).await?;
 
     let mut first_text_record = true;
     while let Some(item) = rx.recv().await {
@@ -773,7 +906,8 @@ async fn run_stats<W: Write>(
 
     let stats = if offline {
         let storage = cfg.storage.clone();
-        tokio::task::spawn_blocking(move || collect_readonly_stats(&storage))
+        let search = cfg.search.clone();
+        tokio::task::spawn_blocking(move || collect_readonly_stats(&storage, &search))
             .await
             .map_err(|err| AppError::Io(io::Error::other(err)))??
     } else {
@@ -819,6 +953,95 @@ async fn run_rebuild_derived<W: Write>(cfg: &ResolvedConfig, out: &mut W) -> Res
     let summary = format!(
         "scanned_rows: {}\nindexed_hashes: {}\nlast_indexed_id: {}\n",
         stats.scanned_rows, stats.indexed_hashes, stats.last_indexed_id
+    );
+    write_and_flush(out, summary.as_bytes())
+}
+
+async fn run_rebuild_search<W: Write>(
+    cfg: &ResolvedConfig,
+    resume: bool,
+    out: &mut W,
+) -> Result<(), AppError> {
+    let SearchConfigResolved::Enabled(ref search_cfg) = cfg.search else {
+        return Err(AppError::Usage(
+            "cannot rebuild search index while search.disable_search_index is true".to_owned(),
+        ));
+    };
+
+    let mut signals = ShutdownSignal::register()?;
+    let cancel = BackfillCancellation::new();
+    let sig_cancel = cancel.clone();
+    let sig_task = tokio::spawn(async move {
+        let sig = signals.wait_next().await;
+        tracing::warn!(
+            signal = sig,
+            "shutdown signal received during rebuild-search; committing staged documents cleanly"
+        );
+        sig_cancel.cancel();
+    });
+
+    let res = run_rebuild_search_with_cancel(cfg, search_cfg, resume, cancel, out).await;
+    sig_task.abort();
+    res
+}
+
+async fn run_rebuild_search_with_cancel<W: Write>(
+    cfg: &ResolvedConfig,
+    search_cfg: &SearchIndexConfigResolved,
+    resume: bool,
+    cancel: BackfillCancellation,
+    out: &mut W,
+) -> Result<(), AppError> {
+    let mode = if resume {
+        RebuildSearchMode::Resume
+    } else {
+        RebuildSearchMode::Fresh
+    };
+    tracing::info!(
+        metadata_db = %cfg.storage.metadata_db_path.display(),
+        search_index_dir = %cfg.storage.search_index_dir.display(),
+        ?mode,
+        "starting Tantivy search index rebuild"
+    );
+
+    let storage = cfg.storage.clone();
+    let search_cfg = search_cfg.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        rebuild_search_index(&storage, &search_cfg, mode, &cancel)
+    })
+    .await
+    .map_err(|err| AppError::Io(io::Error::other(err)))?;
+
+    let stats: RebuildSearchStats = match res {
+        Ok(stats) => stats,
+        Err(SearchError::IndexLocked(path)) => {
+            tracing::error!(
+                lock_path = %path.display(),
+                "search index lock is held by another running btindexer instance; stop `btindexer serve` or query its HTTP API instead"
+            );
+            return Err(AppError::Search(SearchError::IndexLocked(path)));
+        }
+        Err(SearchError::IndexMissing(path)) => {
+            tracing::error!(
+                search_index_dir = %path.display(),
+                "search index directory is missing or uninitialized; run `btindexer rebuild-search` (without `--resume`) to initialize it"
+            );
+            return Err(AppError::Search(SearchError::IndexMissing(path)));
+        }
+        Err(err) => return Err(AppError::Search(err)),
+    };
+
+    tracing::info!(
+        scanned_rows = stats.scanned_rows,
+        committed_batches = stats.committed_batches,
+        last_indexed_id = stats.last_indexed_id,
+        cancelled = stats.cancelled,
+        "finished Tantivy search index rebuild"
+    );
+
+    let summary = format!(
+        "scanned_rows: {}\ncommitted_batches: {}\nlast_indexed_id: {}\ncancelled: {}\n",
+        stats.scanned_rows, stats.committed_batches, stats.last_indexed_id, stats.cancelled
     );
     write_and_flush(out, summary.as_bytes())
 }
@@ -944,7 +1167,45 @@ async fn run_serve_search_only_with_shutdown<F: Future<Output = &'static str>>(
         Err(err) => return Err(AppError::Store(err)),
     };
 
-    let search = Arc::new(LinearScanEngine::new(
+    let (search_reader, indexed_parts) = match &cfg.search {
+        SearchConfigResolved::Disabled => (None, None),
+        SearchConfigResolved::Enabled(search_cfg) => {
+            let store_for_stats = Arc::clone(&store);
+            let index_dir = cfg.storage.search_index_dir.clone();
+            let search_cfg_cloned = search_cfg.clone();
+            let open_res =
+                tokio::task::spawn_blocking(move || -> Result<SearchIndexReader, AppError> {
+                    let (meta, _) = store_for_stats.stats()?;
+                    Ok(SearchIndexReader::open_existing(
+                        &index_dir,
+                        &search_cfg_cloned,
+                        meta.max_id,
+                    )?)
+                })
+                .await
+                .map_err(|err| AppError::Io(io::Error::other(err)))?;
+
+            let reader = match open_res {
+                Ok(reader) => reader,
+                Err(AppError::Search(SearchError::IndexMissing(path))) => {
+                    tracing::error!(
+                        search_index_dir = %path.display(),
+                        "search index directory is missing or uninitialized; run `btindexer rebuild-search` before starting `btindexer serve --search-only`"
+                    );
+                    return Err(AppError::Search(SearchError::IndexMissing(path)));
+                }
+                Err(err) => return Err(err),
+            };
+            let batch_factory = Arc::new(SqliteSourceFactory::new(&cfg.storage.metadata_db_path));
+            (
+                Some(reader.clone()),
+                Some((reader, batch_factory, search_cfg)),
+            )
+        }
+    };
+
+    let search = Arc::new(CompositeSearchEngine::new(
+        indexed_parts,
         Arc::new(SqliteSourceFactory::new(&cfg.storage.metadata_db_path)),
         Arc::new(ReadOnlyStatsLookup(Arc::clone(&store))),
         scan_chunk_size,
@@ -961,6 +1222,7 @@ async fn run_serve_search_only_with_shutdown<F: Future<Output = &'static str>>(
         }),
         stats: Arc::new(ReadOnlyDerivedStatsService {
             store: Arc::clone(&store),
+            search_reader,
         }),
         health: Arc::new(ReadOnlyHealthService { store }),
         shutdown_rx,
@@ -1100,10 +1362,63 @@ async fn run_serve_daemon(
     .await
 }
 
+type DaemonSearchEngine =
+    CompositeSearchEngine<SqliteSourceFactory, SqliteSourceFactory, LiveStatsLookup>;
+
+struct DaemonSearchHandles {
+    writer: SearchIndexWriter,
+    reader: SearchIndexReader,
+    metrics: Arc<SearchIndexMetrics>,
+    search_cfg: SearchIndexConfigResolved,
+}
+
+async fn open_daemon_search_writer(
+    storage_cfg: &StorageConfigResolved,
+    search_cfg: &SearchConfigResolved,
+    sqlite_max_id: u64,
+) -> Result<Option<DaemonSearchHandles>, AppError> {
+    let SearchConfigResolved::Enabled(search_cfg) = search_cfg else {
+        return Ok(None);
+    };
+    let index_dir = storage_cfg.search_index_dir.clone();
+    let cfg_cloned = search_cfg.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        SearchIndexWriter::open_or_create(&index_dir, &cfg_cloned, sqlite_max_id)
+    })
+    .await
+    .map_err(|err| AppError::Io(io::Error::other(err)))?;
+
+    let writer = match res {
+        Ok(writer) => writer,
+        Err(SearchError::IndexLocked(path)) => {
+            tracing::error!(
+                lock_path = %path.display(),
+                "search index lock is held by another running btindexer instance"
+            );
+            return Err(AppError::Search(SearchError::IndexLocked(path)));
+        }
+        Err(err) => return Err(AppError::Search(err)),
+    };
+    let reader = writer.reader();
+    let metrics = Arc::new(SearchIndexMetrics::default());
+    tracing::info!(
+        search_index_dir = %storage_cfg.search_index_dir.display(),
+        last_indexed_id = writer.committed_last_id(),
+        "opened Tantivy search index writer"
+    );
+    Ok(Some(DaemonSearchHandles {
+        writer,
+        reader,
+        metrics,
+        search_cfg: search_cfg.clone(),
+    }))
+}
+
 fn start_daemon_api(
     bound_listeners: Option<BoundApiListeners>,
-    daemon_search: Option<Arc<LinearScanEngine<SqliteSourceFactory, LiveStatsLookup>>>,
+    daemon_search: Option<Arc<DaemonSearchEngine>>,
     store: &Arc<TorrentStore>,
+    search_stats: Option<(SearchIndexReader, Arc<SearchIndexMetrics>)>,
     dht_metrics: Arc<DhtMetrics>,
     metainfo_metrics: Arc<MetainfoMetrics>,
     crawler_metrics: Arc<CrawlerMetrics>,
@@ -1119,6 +1434,7 @@ fn start_daemon_api(
         }),
         stats: Arc::new(LiveStatsService {
             store: Arc::clone(store),
+            search_index: search_stats,
             dht_metrics,
             metainfo_metrics,
             crawler_metrics,
@@ -1156,6 +1472,104 @@ fn spawn_torrent_count_backfill(
     )
 }
 
+fn build_daemon_search_engine(
+    cfg: &ResolvedConfig,
+    bound_listeners: Option<&BoundApiListeners>,
+    store: &Arc<TorrentStore>,
+    search_handles: Option<&DaemonSearchHandles>,
+) -> Result<Option<Arc<DaemonSearchEngine>>, AppError> {
+    let (
+        Some(_),
+        ApiConfigResolved::Enabled {
+            scan_chunk_size,
+            max_concurrent_searches,
+            ..
+        },
+    ) = (bound_listeners, &cfg.api)
+    else {
+        return Ok(None);
+    };
+
+    let indexed_parts = search_handles.map(|h| {
+        (
+            h.reader.clone(),
+            Arc::new(SqliteSourceFactory::new(&cfg.storage.metadata_db_path)),
+            &h.search_cfg,
+        )
+    });
+    Ok(Some(Arc::new(CompositeSearchEngine::new(
+        indexed_parts,
+        Arc::new(SqliteSourceFactory::new(&cfg.storage.metadata_db_path)),
+        Arc::new(LiveStatsLookup::new(Arc::clone(store))),
+        *scan_chunk_size,
+        *max_concurrent_searches,
+    )?)))
+}
+
+struct StartedDaemonPipeline {
+    dht: Arc<DhtService>,
+    dht_metrics: Arc<DhtMetrics>,
+    metainfo_metrics: Arc<MetainfoMetrics>,
+    crawler: bt_crawler::CrawlerHandle,
+    crawler_metrics: Arc<CrawlerMetrics>,
+}
+
+async fn start_daemon_dht_and_crawler(
+    cfg: &ResolvedConfig,
+    store: &Arc<TorrentStore>,
+) -> Result<StartedDaemonPipeline, AppError> {
+    // Load persisted DHT contacts (fail-open) BEFORE binding DhtService.
+    let initial_seeds = load_persisted_dht_seeds(&cfg.dht).await;
+
+    let (dht, passive_rx) = DhtService::bind(&cfg.dht, cfg.crawler.channel_capacity)?;
+    let passive_get_peers_rx = dht.take_passive_get_peers_rx();
+    let dht = Arc::new(dht);
+    let dht_metrics = dht.metrics_handle();
+
+    let fetcher = match LiveMetadataFetcher::from_config(cfg) {
+        Ok(fetcher) => fetcher,
+        Err(err) => {
+            dht.shutdown().await;
+            return Err(AppError::from(err));
+        }
+    };
+    let metainfo_metrics = fetcher.metrics_handle();
+
+    let crawler_dht = Arc::new(
+        LiveCrawlerDht::new(
+            Arc::clone(&dht),
+            cfg.dht.bootstrap_nodes.clone(),
+            cfg.dht.ip_families,
+        )
+        .with_seed_nodes(initial_seeds),
+    );
+    let crawler = match Crawler::start_with_passive_inputs(
+        cfg,
+        crawler_dht,
+        PassiveInputs {
+            announces: passive_rx,
+            get_peers: passive_get_peers_rx,
+        },
+        Arc::new(LiveCrawlerFetcher(fetcher)),
+        Arc::new(LiveCrawlerStore(Arc::clone(store))),
+        Arc::new(SystemClock),
+    ) {
+        Ok(handle) => handle,
+        Err(err) => {
+            dht.shutdown().await;
+            return Err(AppError::from(err));
+        }
+    };
+    let crawler_metrics = crawler.metrics_handle();
+    Ok(StartedDaemonPipeline {
+        dht,
+        dht_metrics,
+        metainfo_metrics,
+        crawler,
+        crawler_metrics,
+    })
+}
+
 async fn run_serve_daemon_with_shutdown<F: Future<Output = &'static str>>(
     cfg: ResolvedConfig,
     bound_listeners: Option<BoundApiListeners>,
@@ -1174,77 +1588,44 @@ async fn run_serve_daemon_with_shutdown<F: Future<Output = &'static str>>(
         "opened torrent store"
     );
 
+    // Open/validate SearchIndexWriter BEFORE binding DhtService or starting Crawler
+    // (even when api.disable_api is true) so corrupt/locked/incompatible index fails fast.
+    let search_handles =
+        open_daemon_search_writer(&cfg.storage, &cfg.search, open_report.sqlite_max_id).await?;
+
     // Construct fallible search engine before binding DhtService or starting Crawler
     // so invalid concurrency never leaves orphaned live background tasks.
-    let daemon_search = match (&bound_listeners, &cfg.api) {
-        (
-            Some(_),
-            ApiConfigResolved::Enabled {
-                scan_chunk_size,
-                max_concurrent_searches,
-                ..
-            },
-        ) => Some(Arc::new(LinearScanEngine::new(
-            Arc::new(SqliteSourceFactory::new(&cfg.storage.metadata_db_path)),
-            Arc::new(LiveStatsLookup::new(Arc::clone(&store))),
-            *scan_chunk_size,
-            *max_concurrent_searches,
-        )?)),
-        _ => None,
-    };
-
-    // Load persisted DHT contacts (fail-open) BEFORE binding DhtService.
-    let initial_seeds = load_persisted_dht_seeds(&cfg.dht).await;
-
-    let (dht, passive_rx) = DhtService::bind(&cfg.dht, cfg.crawler.channel_capacity)?;
-    let passive_get_peers_rx = dht.take_passive_get_peers_rx();
-    let dht = Arc::new(dht);
-    let dht_metrics = dht.metrics_handle();
-
-    let fetcher = match LiveMetadataFetcher::from_config(&cfg) {
-        Ok(fetcher) => fetcher,
-        Err(err) => {
-            dht.shutdown().await;
-            return Err(AppError::from(err));
-        }
-    };
-    let metainfo_metrics = fetcher.metrics_handle();
-
-    let crawler_dht = Arc::new(
-        LiveCrawlerDht::new(
-            Arc::clone(&dht),
-            cfg.dht.bootstrap_nodes.clone(),
-            cfg.dht.ip_families,
-        )
-        .with_seed_nodes(initial_seeds),
-    );
-    let crawler = match Crawler::start_with_passive_inputs(
+    let daemon_search = build_daemon_search_engine(
         &cfg,
-        crawler_dht,
-        PassiveInputs {
-            announces: passive_rx,
-            get_peers: passive_get_peers_rx,
-        },
-        Arc::new(LiveCrawlerFetcher(fetcher)),
-        Arc::new(LiveCrawlerStore(Arc::clone(&store))),
-        Arc::new(SystemClock),
-    ) {
-        Ok(handle) => handle,
-        Err(err) => {
-            dht.shutdown().await;
-            return Err(AppError::from(err));
-        }
-    };
-    let crawler_metrics = crawler.metrics_handle();
+        bound_listeners.as_ref(),
+        &store,
+        search_handles.as_ref(),
+    )?;
 
+    let pipeline = start_daemon_dht_and_crawler(&cfg, &store).await?;
+
+    let api_search_stats = search_handles
+        .as_ref()
+        .map(|h| (h.reader.clone(), Arc::clone(&h.metrics)));
     let api_handle = start_daemon_api(
         bound_listeners,
         daemon_search,
         &store,
-        dht_metrics,
-        metainfo_metrics,
-        crawler_metrics,
+        api_search_stats,
+        pipeline.dht_metrics,
+        pipeline.metainfo_metrics,
+        pipeline.crawler_metrics,
     );
+
+    let search_indexer_handle: Option<SearchIndexerHandle> = search_handles.map(|h| {
+        SearchIndexerTask::new(
+            SqliteSourceFactory::new(&cfg.storage.metadata_db_path),
+            h.writer,
+            &h.search_cfg,
+            h.metrics,
+        )
+        .spawn()
+    });
 
     let backfill_cancel = BackfillCancellation::new();
     let backfill_handle = spawn_torrent_count_backfill(Arc::clone(&store), backfill_cancel.clone());
@@ -1256,9 +1637,12 @@ async fn run_serve_daemon_with_shutdown<F: Future<Output = &'static str>>(
         "shutdown signal received; starting ordered graceful shutdown"
     );
 
-    // 1. Stop HTTP API & cancel background torrent_count backfill (releases SQLite WAL readers).
+    // 1. Stop HTTP API, flush search indexer (NoMergePolicy, fail-open), and cancel backfill (releases SQLite WAL readers).
     backfill_cancel.cancel();
     if let Some(handle) = api_handle {
+        handle.shutdown().await;
+    }
+    if let Some(handle) = search_indexer_handle {
         handle.shutdown().await;
     }
     if let Err(err) = backfill_handle.await {
@@ -1266,13 +1650,13 @@ async fn run_serve_daemon_with_shutdown<F: Future<Output = &'static str>>(
     }
 
     // 2. Bounded 4-phase crawler shutdown + final durability flush/checkpoint/sync.
-    let report = crawler.shutdown().await;
+    let report = pipeline.crawler.shutdown().await;
 
     // 3. Snapshot live DHT routing tables and persist atomically before stopping DHT actors.
-    persist_dht_nodes_on_shutdown(&dht, &cfg.dht).await;
+    persist_dht_nodes_on_shutdown(&pipeline.dht, &cfg.dht).await;
 
     // 4. Idempotent DHT shutdown (always runs unconditionally).
-    dht.shutdown().await;
+    pipeline.dht.shutdown().await;
 
     evaluate_shutdown_report(&report)
 }
@@ -1427,6 +1811,7 @@ mod tests {
                 include_files: false,
                 limit: None,
                 format: SearchFormat::Ndjson,
+                mode: SearchModeArg::Stream,
                 offline: true,
                 socket: None,
             },
@@ -1497,11 +1882,22 @@ mod tests {
             Command::Config {
                 command: ConfigCommand::Dump,
             },
+            Command::RebuildSearch { resume: false },
             Command::Search {
                 query: "ubuntu".to_owned(),
                 include_files: false,
                 limit: None,
                 format: SearchFormat::Ndjson,
+                mode: SearchModeArg::Stream,
+                offline: true,
+                socket: None,
+            },
+            Command::Search {
+                query: "ubuntu".to_owned(),
+                include_files: false,
+                limit: None,
+                format: SearchFormat::Ndjson,
+                mode: SearchModeArg::Linear,
                 offline: true,
                 socket: None,
             },
@@ -2001,6 +2397,16 @@ mod tests {
         );
         std::fs::write(&cfg_path, content).expect("write config");
         let _ = populate_single_torrent(&cfg_path);
+        run_cli_with_env(
+            Cli {
+                config: Some(cfg_path.clone()),
+                command: Command::RebuildSearch { resume: false },
+            },
+            &CliEnv::empty(),
+            &mut Vec::new(),
+        )
+        .await
+        .expect("rebuild-search succeeds");
 
         let persisted_path = data_dir.join("dht_nodes.pb");
         let sentinel = b"search-only-untouched-sentinel";
@@ -2118,11 +2524,13 @@ mod tests {
         ro_health.check().await.expect("ro health ok");
         let ro_stats = ReadOnlyDerivedStatsService {
             store: Arc::clone(&ro_store),
+            search_reader: None,
         };
         let snap = ro_stats.snapshot().await.expect("ro stats ok");
         assert_eq!(snap.mode, ServerMode::SearchOnly);
         assert_eq!(snap.store.last_indexed_id, Some(1));
         assert!(!snap.store.derived_locked);
+        assert!(snap.search_index.is_none());
         assert!(
             ReadOnlyStatsLookup(Arc::clone(&ro_store))
                 .get_live_stats(TorrentId::try_from_u64(1).expect("id"), 1_700_000_005)
@@ -2225,7 +2633,7 @@ mod tests {
         .expect("config")
         .config;
 
-        run_serve_daemon_with_shutdown(daemon_cfg, None, async { "SIGTERM" })
+        run_serve_daemon_with_shutdown(daemon_cfg.clone(), None, async { "SIGTERM" })
             .await
             .expect("clean daemon shutdown");
         drop(silent_boot);
@@ -2235,6 +2643,24 @@ mod tests {
         let final_stats = reader.stats().expect("final stats");
         assert_eq!(final_stats.max_id, 1);
         assert_eq!(final_stats.torrent_count, 1);
+
+        // Daemon initialized search_index/ with valid commit payload and released its lock cleanly.
+        let SearchConfigResolved::Enabled(ref search_cfg) = daemon_cfg.search else {
+            panic!("expected enabled search config");
+        };
+        let _idx_reader = SearchIndexReader::open_existing(
+            &daemon_cfg.storage.search_index_dir,
+            search_cfg,
+            final_stats.max_id,
+        )
+        .expect("daemon initialized valid search index");
+        // Re-acquiring writer succeeds immediately (lock was released on shutdown).
+        SearchIndexWriter::open_or_create(
+            &daemon_cfg.storage.search_index_dir,
+            search_cfg,
+            final_stats.max_id,
+        )
+        .expect("search index writer lock released after daemon shutdown");
     }
 
     fn write_data_dir_cfg(path: &Path, data_dir: &Path) {
@@ -2505,6 +2931,7 @@ mod tests {
                 include_files: false,
                 limit: None,
                 format: SearchFormat::Text,
+                mode: SearchModeArg::Stream,
                 offline: false,
                 socket: None,
             },
@@ -2565,6 +2992,7 @@ mod tests {
                 include_files: false,
                 limit: None,
                 format: search_fmt,
+                mode: SearchModeArg::Stream,
                 offline: false,
                 socket: None,
             },
@@ -2602,6 +3030,20 @@ mod tests {
         )
         .expect("write cfg");
         let v1 = populate_single_torrent(&cfg_path);
+        let mut rebuild_out = Vec::new();
+        run_cli_with_env(
+            Cli {
+                config: Some(cfg_path.clone()),
+                command: Command::RebuildSearch { resume: false },
+            },
+            &CliEnv::empty(),
+            &mut rebuild_out,
+        )
+        .await
+        .expect("rebuild-search succeeds");
+        let rebuild_str = String::from_utf8(rebuild_out).expect("utf8");
+        assert!(rebuild_str.contains("scanned_rows: 1"));
+        assert!(rebuild_str.contains("last_indexed_id: 1"));
 
         let cfg = bt_config::load_from_file(&cfg_path)
             .expect("load cfg")
@@ -2629,6 +3071,13 @@ mod tests {
             serde_json::from_slice(&run_with_empty_env(&cfg_path, stats_cmd).await)
                 .expect("stats json");
         assert_eq!(stats_dto.store.torrent_count, 1);
+        let si = stats_dto
+            .search_index
+            .expect("search_only should report read-only search_index stats");
+        assert_eq!(si.last_indexed_id, 1);
+        assert_eq!(si.lag_rows, 0);
+        assert_eq!(si.docs, 1);
+        assert!(si.commits_total.is_none());
 
         let looked: TorrentDto =
             serde_json::from_slice(&run_with_empty_env(&cfg_path, lookup_cmd).await)
@@ -2655,5 +3104,335 @@ mod tests {
             .await
             .expect("join")
             .expect("clean server shutdown");
+    }
+
+    async fn run_offline_search_text(
+        cfg_path: &Path,
+        query: &str,
+        mode: SearchModeArg,
+    ) -> Result<String, AppError> {
+        let mut out = Vec::new();
+        run_cli_with_env(
+            Cli {
+                config: Some(cfg_path.to_path_buf()),
+                command: Command::Search {
+                    query: query.to_owned(),
+                    include_files: false,
+                    limit: None,
+                    format: SearchFormat::Ndjson,
+                    mode,
+                    offline: true,
+                    socket: None,
+                },
+            },
+            &CliEnv::empty(),
+            &mut out,
+        )
+        .await?;
+        Ok(String::from_utf8(out).expect("utf8"))
+    }
+
+    async fn run_offline_stats_dto(cfg_path: &Path) -> StatsDto {
+        let mut out = Vec::new();
+        run_cli_with_env(
+            Cli {
+                config: Some(cfg_path.to_path_buf()),
+                command: Command::Stats {
+                    format: OutputFormat::Json,
+                    offline: true,
+                    socket: None,
+                },
+            },
+            &CliEnv::empty(),
+            &mut out,
+        )
+        .await
+        .expect("offline stats succeeds");
+        serde_json::from_slice(&out).expect("stats json")
+    }
+
+    #[tokio::test]
+    async fn offline_search_and_rebuild_when_search_index_disabled() {
+        let dir = TempDir::new().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let disabled_cfg = dir.path().join("disabled.textproto");
+        std::fs::write(
+            &disabled_cfg,
+            format!(
+                "storage {{\n  data_dir: \"{}\"\n}}\napi {{\n  disable_api: true\n}}\nsearch {{\n  disable_search_index: true\n}}\n",
+                data_dir.display(),
+            ),
+        )
+        .expect("write disabled cfg");
+        let _v1 = populate_single_torrent(&disabled_cfg);
+
+        let rebuild_err = run_cli_with_env(
+            Cli {
+                config: Some(disabled_cfg.clone()),
+                command: Command::RebuildSearch { resume: false },
+            },
+            &CliEnv::empty(),
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("rebuild-search when disabled must return Usage (exit 2)");
+        assert!(matches!(rebuild_err, AppError::Usage(_)));
+        assert_eq!(rebuild_err.exit_code_u8(), 2);
+
+        for mode in [SearchModeArg::Stream, SearchModeArg::Ranked] {
+            let err = run_offline_search_text(&disabled_cfg, "ubuntu", mode)
+                .await
+                .expect_err("indexed search when disabled must fail fast");
+            assert!(matches!(
+                err,
+                AppError::Search(SearchError::SearchIndexDisabled)
+            ));
+            assert_eq!(err.exit_code_u8(), 1);
+        }
+
+        let linear_out = run_offline_search_text(&disabled_cfg, "ubuntu", SearchModeArg::Linear)
+            .await
+            .expect("linear search works even with disabled search index");
+        assert!(linear_out.contains("Ubuntu 24.04"));
+        assert!(
+            run_offline_stats_dto(&disabled_cfg)
+                .await
+                .search_index
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_search_missing_index_fails_while_stats_fails_open() {
+        let dir = TempDir::new().expect("tempdir");
+        let enabled_cfg = write_test_config(&dir, true);
+        let _v1 = populate_single_torrent(&enabled_cfg);
+
+        let capture = LogCaptureWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let missing_err = run_offline_search_text(&enabled_cfg, "ubuntu", SearchModeArg::Stream)
+            .await
+            .expect_err("missing search_index/ must fail offline stream");
+        assert!(matches!(
+            missing_err,
+            AppError::Search(SearchError::IndexMissing(_))
+        ));
+
+        let stats_before = run_offline_stats_dto(&enabled_cfg).await;
+        assert!(stats_before.search_index.is_none());
+
+        // Calling collect_readonly_stats directly on this thread confirms WARN log capture.
+        let resolved_cfg = bt_config::load_from_file(&enabled_cfg)
+            .expect("load cfg")
+            .config;
+        let direct_stats = collect_readonly_stats(&resolved_cfg.storage, &resolved_cfg.search)
+            .expect("collect_readonly_stats fails open");
+        assert!(direct_stats.search_index.is_none());
+        assert!(
+            String::from_utf8_lossy(&capture.0.lock().unwrap())
+                .contains("failed to inspect search index during offline stats")
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_search_modes_concurrent_reader_and_rebuild_resume() {
+        use bt_protocol::infohash::InfoHashV2;
+
+        let dir = TempDir::new().expect("tempdir");
+        let enabled_cfg = write_test_config(&dir, true);
+        let _v1 = populate_single_torrent(&enabled_cfg);
+
+        run_cli_with_env(
+            Cli {
+                config: Some(enabled_cfg.clone()),
+                command: Command::RebuildSearch { resume: false },
+            },
+            &CliEnv::empty(),
+            &mut Vec::new(),
+        )
+        .await
+        .expect("rebuild-search succeeds");
+
+        let unindexable_err = run_offline_search_text(&enabled_cfg, "---", SearchModeArg::Stream)
+            .await
+            .expect_err("unindexable query must return exit 2 offline");
+        assert_eq!(unindexable_err.exit_code_u8(), 2);
+
+        let resolved = bt_config::load_from_file(&enabled_cfg)
+            .expect("load cfg")
+            .config;
+        let (store, _) = TorrentStore::open(&resolved.storage).expect("open store");
+        let v2: InfoHashV2 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+            .parse()
+            .expect("v2");
+        let rec2 = NewTorrentRecord::new(
+            InfoHash::V2(v2),
+            "Debian Bookworm Live".to_owned(),
+            20_000,
+            StoredFilesLayout::SingleFile,
+            false,
+            None,
+            1_700_000_010,
+            2,
+        )
+        .expect("record 2");
+        store.persist_batch(&[rec2]).expect("persist 2");
+        store.sync().expect("sync 2");
+        drop(store);
+
+        let SearchConfigResolved::Enabled(ref search_cfg) = resolved.search else {
+            panic!("expected enabled search config");
+        };
+        let held_writer =
+            SearchIndexWriter::open_or_create(&resolved.storage.search_index_dir, search_cfg, 2)
+                .expect("open writer");
+
+        let concurrent_out = run_offline_search_text(&enabled_cfg, "ubuntu", SearchModeArg::Ranked)
+            .await
+            .expect("offline ranked search succeeds while writer holds lock");
+        assert!(concurrent_out.contains("Ubuntu 24.04"));
+
+        let locked_rebuild = run_cli_with_env(
+            Cli {
+                config: Some(enabled_cfg.clone()),
+                command: Command::RebuildSearch { resume: false },
+            },
+            &CliEnv::empty(),
+            &mut Vec::new(),
+        )
+        .await
+        .expect_err("rebuild-search while locked must fail fast");
+        assert!(matches!(
+            locked_rebuild,
+            AppError::Search(SearchError::IndexLocked(_))
+        ));
+        drop(held_writer);
+
+        let mut resume_out = Vec::new();
+        run_cli_with_env(
+            Cli {
+                config: Some(enabled_cfg.clone()),
+                command: Command::RebuildSearch { resume: true },
+            },
+            &CliEnv::empty(),
+            &mut resume_out,
+        )
+        .await
+        .expect("rebuild-search --resume succeeds");
+        let resume_text = String::from_utf8(resume_out).expect("utf8");
+        assert!(resume_text.contains("scanned_rows: 1\n"));
+        assert!(resume_text.contains("last_indexed_id: 2\n"));
+
+        let si = run_offline_stats_dto(&enabled_cfg)
+            .await
+            .search_index
+            .expect("search_index present");
+        assert_eq!(si.last_indexed_id, 2);
+        assert_eq!(si.lag_rows, 0);
+        assert_eq!(si.docs, 2);
+        assert!(si.commits_total.is_none());
+    }
+
+    #[tokio::test]
+    async fn daemon_with_disabled_api_fails_fast_when_search_index_locked_and_indexes_with_api() {
+        let dir = TempDir::new().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let cfg_path = dir.path().join("btindexer.textproto");
+
+        let silent_boot = std::net::UdpSocket::bind("127.0.0.1:0").expect("silent boot");
+        let boot_addr = silent_boot.local_addr().expect("boot addr");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "storage {{\n  data_dir: \"{}\"\n}}\ndht {{\n  disable_ipv6: true\n  listen_ipv4: \"127.0.0.1:{}\"\n  disable_default_bootstrap_nodes: true\n  bootstrap_nodes: [\"{}\"]\n  disable_node_persistence: true\n}}\nsearch {{\n  commit_interval_secs: 1\n}}\napi {{\n  listen_addr: \"127.0.0.1:0\"\n}}\n",
+                data_dir.display(),
+                alloc_free_v4_port(),
+                boot_addr,
+            ),
+        )
+        .expect("write cfg");
+        let _ = populate_single_torrent(&cfg_path);
+
+        let cfg = bt_config::load_from_file(&cfg_path)
+            .expect("load cfg")
+            .config;
+        let SearchConfigResolved::Enabled(ref search_cfg) = cfg.search else {
+            panic!("expected enabled search");
+        };
+
+        // 1. Even with api.disable_api == true, daemon open_or_create fails fast on locked search index
+        //    BEFORE binding DHT sockets.
+        let held_lock =
+            SearchIndexWriter::open_or_create(&cfg.storage.search_index_dir, search_cfg, 1)
+                .expect("acquire search lock");
+        let mut no_api_cfg = cfg.clone();
+        no_api_cfg.api = ApiConfigResolved::Disabled;
+        let lock_err = run_serve_daemon_with_shutdown(no_api_cfg, None, async { "SIGTERM" })
+            .await
+            .expect_err("daemon must fail fast on locked search index even when API is disabled");
+        assert!(matches!(
+            lock_err,
+            AppError::Search(SearchError::IndexLocked(_))
+        ));
+        drop(held_lock);
+
+        // 2. Live daemon with API catches up pre-existing SQLite row, serves /v1/stats, and releases
+        //    search index writer lock cleanly on shutdown.
+        let ApiConfigResolved::Enabled { ref listeners, .. } = cfg.api else {
+            panic!("expected enabled API");
+        };
+        let bound = ApiServer::bind(listeners).await.expect("bind TCP");
+        let tcp_addr = bound.tcp_addr().expect("tcp addr");
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let daemon_handle = tokio::spawn(run_serve_daemon_with_shutdown(
+            cfg.clone(),
+            Some(bound),
+            async move {
+                let _ = stop_rx.await;
+                "SIGTERM"
+            },
+        ));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(mut stream) = tokio::net::TcpStream::connect(tcp_addr).await {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let _ = stream
+                    .write_all(
+                        b"GET /v1/stats HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let mut raw = String::new();
+                if stream.read_to_string(&mut raw).await.is_ok()
+                    && let Some((_, body)) = raw.split_once("\r\n\r\n")
+                    && let Ok(dto) = serde_json::from_str::<StatsDto>(body)
+                    && let Some(si) = dto.search_index
+                    && si.last_indexed_id == 1
+                    && si.lag_rows == 0
+                    && si.docs == 1
+                    && si.commits_total.is_some_and(|c| c >= 1)
+                {
+                    break;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for daemon SearchIndexerTask to index row 1"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let _ = stop_tx.send(());
+        daemon_handle
+            .await
+            .expect("join daemon")
+            .expect("clean daemon shutdown");
+        drop(silent_boot);
     }
 }

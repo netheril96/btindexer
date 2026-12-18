@@ -4,6 +4,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use bt_protocol::infohash::{InfoHashV1, InfoHashV2};
+use bt_search::SearchMode;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::error::ParseHashError;
@@ -21,15 +22,24 @@ pub struct Cli {
     pub command: Command,
 }
 
-const SEARCH_AFTER_HELP: &str = r#"Query syntax:
-  Matching:    Case-insensitive literal substring match across torrent name
-               and stored file paths. No regex or wildcards; punctuation
-               (-, *, :, .) is literal.
+const SEARCH_AFTER_HELP: &str = r#"Search modes:
+  --mode stream  Unranked streaming match over the Tantivy search index (default).
+  --mode ranked  BM25-ranked top-K over the Tantivy index (name field boosted).
+  --mode linear  Case-insensitive literal substring scan directly over metadata.db.
+
+Query syntax:
+  Matching:    Indexed modes (`stream`, `ranked`) normalize Unicode (NFKC_Casefold),
+               fold Traditional/Simplified Han, strip Latin diacritics, and tokenize
+               scripts (with bigrams for unspaced CJK/Hangul/SE Asian runs). Punctuation
+               terms (e.g. "---") or exact literal substrings inside words require
+               `--mode linear`.
+               Linear mode performs case-insensitive literal substring matching across
+               torrent name and stored file paths (no regex or wildcards).
   Terms:       Whitespace separates terms with implicit AND.
   Operators:   Uppercase AND, OR, NOT and (...) grouping.
                Precedence: (...) > NOT > AND / space > OR.
                Lowercase and, or, not are matched as literal terms.
-  Quotes:      "..." matches literal spaces, parentheses, or operator keywords.
+  Quotes:      "..." matches adjacent phrases (indexed) or literal strings (linear).
                Must start after start/whitespace/( and end before
                end/whitespace/). Only \" and \\ escapes are allowed inside
                quotes; "" is rejected.
@@ -39,7 +49,8 @@ const SEARCH_AFTER_HELP: &str = r#"Query syntax:
 
 Examples:
   btindexer search 'ubuntu 24.04 NOT beta'
-  btindexer search '"Ubuntu 24.04" (iso OR sha256sums)'
+  btindexer search --mode ranked 'ubuntu 24.04' --limit 20
+  btindexer search --mode linear '"Ubuntu 24.04" (iso OR sha256sums)'
   btindexer search 'dungeons and dragons NOT "a \"sample\""' --limit 20"#;
 
 /// Top-level `btindexer` subcommands.
@@ -65,7 +76,10 @@ pub enum Command {
         /// Output format (`text` or `ndjson`).
         #[arg(long, value_enum, default_value_t = SearchFormat::Text)]
         format: SearchFormat,
-        /// Read `metadata.db` directly from disk instead of connecting over the Unix domain socket.
+        /// Search execution mode (`stream`, `ranked`, or `linear`).
+        #[arg(long, value_enum, default_value_t = SearchModeArg::Stream)]
+        mode: SearchModeArg,
+        /// Read `metadata.db` / `search_index/` directly from disk instead of connecting over the Unix domain socket.
         #[arg(long, conflicts_with = "socket")]
         offline: bool,
         /// Override the Unix domain socket path for online mode.
@@ -88,6 +102,12 @@ pub enum Command {
     },
     /// Rebuild the derived Fjall index from permanent `metadata.db`.
     RebuildDerived,
+    /// Rebuild (or resume building) the Tantivy search index from permanent `metadata.db`.
+    RebuildSearch {
+        /// Resume an interrupted rebuild from the existing `search_index/` watermark instead of wiping and starting fresh.
+        #[arg(long)]
+        resume: bool,
+    },
     /// Print server, storage, and index statistics (online UDS by default, or `--offline`).
     Stats {
         /// Output format (`text` or `json`).
@@ -122,6 +142,28 @@ pub enum SearchFormat {
     Text,
     /// Newline-delimited JSON (`TorrentDto` per line).
     Ndjson,
+}
+
+/// Search execution strategy for `btindexer search`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum SearchModeArg {
+    /// Unranked streaming lookup using the Tantivy inverted index (default).
+    #[default]
+    Stream,
+    /// BM25-ranked top-K lookup using the Tantivy inverted index (`name` field boosted).
+    Ranked,
+    /// Case-insensitive literal substring scan directly over `metadata.db`.
+    Linear,
+}
+
+impl From<SearchModeArg> for SearchMode {
+    fn from(mode: SearchModeArg) -> Self {
+        match mode {
+            SearchModeArg::Stream => Self::IndexedStream,
+            SearchModeArg::Ranked => Self::IndexedRanked,
+            SearchModeArg::Linear => Self::LinearScan,
+        }
+    }
 }
 
 /// Output format for single-object commands (`lookup`, `stats`).
@@ -197,6 +239,7 @@ mod tests {
                 include_files: false,
                 limit: None,
                 format: SearchFormat::Text,
+                mode: SearchModeArg::Stream,
                 offline: false,
                 socket: None,
             }
@@ -211,6 +254,8 @@ mod tests {
             "25",
             "--format",
             "ndjson",
+            "--mode",
+            "ranked",
             "--offline",
         ])
         .expect("search with flags");
@@ -221,10 +266,30 @@ mod tests {
                 include_files: true,
                 limit: Some(NonZeroUsize::new(25).expect("non-zero")),
                 format: SearchFormat::Ndjson,
+                mode: SearchModeArg::Ranked,
                 offline: true,
                 socket: None,
             }
         );
+
+        let linear = Cli::try_parse_from(["btindexer", "search", "--mode", "linear", "--", "---"])
+            .expect("search --mode linear");
+        assert_eq!(
+            linear.command,
+            Command::Search {
+                query: "---".to_owned(),
+                include_files: false,
+                limit: None,
+                format: SearchFormat::Text,
+                mode: SearchModeArg::Linear,
+                offline: false,
+                socket: None,
+            }
+        );
+
+        let bad_mode = Cli::try_parse_from(["btindexer", "search", "ubuntu", "--mode", "bogus"])
+            .expect_err("invalid --mode must be rejected");
+        assert_eq!(bad_mode.kind(), clap::error::ErrorKind::InvalidValue);
     }
 
     #[test]
@@ -271,6 +336,21 @@ mod tests {
 
         let rebuild = Cli::try_parse_from(["btindexer", "rebuild-derived"]).expect("rebuild");
         assert_eq!(rebuild.command, Command::RebuildDerived);
+
+        let rebuild_search =
+            Cli::try_parse_from(["btindexer", "rebuild-search"]).expect("rebuild-search");
+        assert_eq!(
+            rebuild_search.command,
+            Command::RebuildSearch { resume: false }
+        );
+
+        let rebuild_search_resume =
+            Cli::try_parse_from(["btindexer", "rebuild-search", "--resume"])
+                .expect("rebuild-search --resume");
+        assert_eq!(
+            rebuild_search_resume.command,
+            Command::RebuildSearch { resume: true }
+        );
 
         let stats_default = Cli::try_parse_from(["btindexer", "stats"]).expect("stats default");
         assert_eq!(
@@ -431,10 +511,14 @@ mod tests {
 
         let help = err.to_string();
         for expected in [
+            "Search modes:",
+            "--mode stream",
+            "--mode ranked",
+            "--mode linear",
             "Query syntax:",
-            "Case-insensitive literal substring match",
+            "NFKC_Casefold",
+            "case-insensitive literal substring matching",
             "stored file paths",
-            "No regex or wildcards",
             "implicit AND",
             "Uppercase AND, OR, NOT",
             "(...) > NOT > AND / space > OR",
@@ -449,7 +533,8 @@ mod tests {
             "max terms: 64",
             "Examples:",
             "btindexer search 'ubuntu 24.04 NOT beta'",
-            r#"btindexer search '"Ubuntu 24.04" (iso OR sha256sums)'"#,
+            "btindexer search --mode ranked 'ubuntu 24.04' --limit 20",
+            r#"btindexer search --mode linear '"Ubuntu 24.04" (iso OR sha256sums)'"#,
             r#"btindexer search 'dungeons and dragons NOT "a \"sample\""' --limit 20"#,
         ] {
             assert!(help.contains(expected), "missing {expected:?} in:\n{help}");
@@ -462,7 +547,7 @@ mod tests {
             .map(str::trim)
             .filter(|line| line.starts_with("btindexer search "))
             .collect();
-        assert_eq!(example_lines.len(), 3);
+        assert_eq!(example_lines.len(), 4);
 
         let expected_commands = [
             Command::Search {
@@ -470,6 +555,16 @@ mod tests {
                 include_files: false,
                 limit: None,
                 format: SearchFormat::Text,
+                mode: SearchModeArg::Stream,
+                offline: false,
+                socket: None,
+            },
+            Command::Search {
+                query: "ubuntu 24.04".to_owned(),
+                include_files: false,
+                limit: Some(NonZeroUsize::new(20).expect("non-zero")),
+                format: SearchFormat::Text,
+                mode: SearchModeArg::Ranked,
                 offline: false,
                 socket: None,
             },
@@ -478,6 +573,7 @@ mod tests {
                 include_files: false,
                 limit: None,
                 format: SearchFormat::Text,
+                mode: SearchModeArg::Linear,
                 offline: false,
                 socket: None,
             },
@@ -486,6 +582,7 @@ mod tests {
                 include_files: false,
                 limit: Some(NonZeroUsize::new(20).expect("non-zero")),
                 format: SearchFormat::Text,
+                mode: SearchModeArg::Stream,
                 offline: false,
                 socket: None,
             },
@@ -520,6 +617,7 @@ mod tests {
                 include_files: false,
                 limit: None,
                 format: SearchFormat::Text,
+                mode: SearchModeArg::Stream,
                 offline: false,
                 socket: Some(PathBuf::from("/tmp/a.sock")),
             }

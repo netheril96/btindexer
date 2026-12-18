@@ -188,6 +188,8 @@ fn assert_offline_search_text(cfg_str: &str) {
             cfg_str,
             "search",
             "--offline",
+            "--mode",
+            "linear",
             "ubuntu NOT beta",
         ])
         .output()
@@ -200,66 +202,11 @@ fn assert_offline_search_text(cfg_str: &str) {
     );
 }
 
-#[test]
-fn bin_populated_store_search_lookup_stats_and_rebuild_with_lock_contention() {
-    let dir = temp_dir_with_spaces("btindexer bin store ");
-    let data_dir = dir.path().join("data with spaces");
-    let cfg_path = write_config(dir.path(), &data_dir, None, None, true);
-    let cfg_str = cfg_path.to_str().expect("utf8 cfg");
-
-    // Hold `<derived_dir>.lock` live while running concurrent search & stats!
-    let live_store = populate_store(&cfg_path);
-
-    // 1. Concurrent `search --offline "ubuntu NOT beta" --format ndjson` & default text
-    let hit = run_btindexer_json(&[
-        "--config",
-        cfg_str,
-        "search",
-        "--offline",
-        "ubuntu NOT beta",
-        "--include-files",
-        "--format",
-        "ndjson",
-    ]);
-    assert_eq!(hit["name"], "Ubuntu 24.04 LTS");
-    assert_eq!(hit["files"].as_array().expect("files").len(), 2);
-    assert_offline_search_text(cfg_str);
-
-    // 2. Concurrent `stats --offline --format json` reports derived_locked=true
-    let stats_json = run_btindexer_json(&[
-        "--config",
-        cfg_str,
-        "stats",
-        "--offline",
-        "--format",
-        "json",
-    ]);
-    assert_eq!(stats_json["mode"], "search_only");
-    assert_eq!(stats_json["store"]["torrent_count"], 2);
-    assert_eq!(stats_json["store"]["derived_locked"], true);
-
-    // 3. `rebuild-derived` and `lookup --offline` fail with exit 1 while live_store holds lock
-    let rebuild_locked = btindexer_cmd()
-        .args(["--config", cfg_str, "rebuild-derived"])
-        .output()
-        .expect("run rebuild locked");
-    assert_eq!(rebuild_locked.status.code(), Some(1));
-    assert_eq!(rebuild_locked.stdout, [] as [u8; 0]);
-    assert!(String::from_utf8_lossy(&rebuild_locked.stderr).contains("store lock"));
-
+fn assert_unlocked_offline_lookups_and_rebuilds(cfg_str: &str) {
     let v1_str = sample_v1().to_string();
     let v2_str = sample_v2().to_string();
-    let lookup_locked = btindexer_cmd()
-        .args(["--config", cfg_str, "lookup", "--offline", &v1_str])
-        .output()
-        .expect("run lookup locked");
-    assert_eq!(lookup_locked.status.code(), Some(1));
-    assert_eq!(lookup_locked.stdout, [] as [u8; 0]);
-    assert!(String::from_utf8_lossy(&lookup_locked.stderr).contains("GET /v1/torrents/"));
 
-    drop(live_store);
-
-    // 4. `lookup --offline` v1, v2, and missing hash
+    // `lookup --offline` v1, v2, and missing hash
     let v1_json = run_btindexer_json(&[
         "--config",
         cfg_str,
@@ -296,7 +243,7 @@ fn bin_populated_store_search_lookup_stats_and_rebuild_with_lock_contention() {
     assert_eq!(missing_out.stdout, [] as [u8; 0]);
     assert_ne!(missing_out.stderr, [] as [u8; 0]);
 
-    // 5. Offline `rebuild-derived` succeeds
+    // Offline `rebuild-derived` and `rebuild-search` succeed
     let rebuild_ok = btindexer_cmd()
         .args(["--config", cfg_str, "rebuild-derived"])
         .output()
@@ -305,6 +252,97 @@ fn bin_populated_store_search_lookup_stats_and_rebuild_with_lock_contention() {
     let rebuild_stdout = String::from_utf8(rebuild_ok.stdout).expect("utf8");
     assert!(rebuild_stdout.contains("scanned_rows: 2"));
     assert!(rebuild_stdout.contains("indexed_hashes: 2"));
+
+    let rebuild_search_ok = btindexer_cmd()
+        .args(["--config", cfg_str, "rebuild-search"])
+        .output()
+        .expect("run rebuild-search ok");
+    assert_eq!(rebuild_search_ok.status.code(), Some(0));
+    let rebuild_search_stdout = String::from_utf8(rebuild_search_ok.stdout).expect("utf8");
+    assert!(rebuild_search_stdout.contains("scanned_rows: 2"));
+    assert!(rebuild_search_stdout.contains("last_indexed_id: 2"));
+    assert!(rebuild_search_stdout.contains("cancelled: false"));
+
+    let indexed_hit = run_btindexer_json(&[
+        "--config",
+        cfg_str,
+        "search",
+        "--offline",
+        "ubuntu NOT beta",
+        "--format",
+        "ndjson",
+    ]);
+    assert_eq!(indexed_hit["name"], "Ubuntu 24.04 LTS");
+}
+
+#[test]
+fn bin_populated_store_search_lookup_stats_and_rebuild_with_lock_contention() {
+    let dir = temp_dir_with_spaces("btindexer bin store ");
+    let data_dir = dir.path().join("data with spaces");
+    let cfg_path = write_config(dir.path(), &data_dir, None, None, true);
+    let cfg_str = cfg_path.to_str().expect("utf8 cfg");
+
+    // Hold `<derived_dir>.lock` live while running concurrent search & stats!
+    let live_store = populate_store(&cfg_path);
+
+    // 1. Concurrent `search --offline --mode linear "ubuntu NOT beta" --format ndjson` & default text
+    let hit = run_btindexer_json(&[
+        "--config",
+        cfg_str,
+        "search",
+        "--offline",
+        "--mode",
+        "linear",
+        "ubuntu NOT beta",
+        "--include-files",
+        "--format",
+        "ndjson",
+    ]);
+    assert_eq!(hit["name"], "Ubuntu 24.04 LTS");
+    assert_eq!(hit["files"].as_array().expect("files").len(), 2);
+    assert_offline_search_text(cfg_str);
+
+    // Default indexed mode fails cleanly before `rebuild-search` has initialized `search_index/`.
+    let missing_search_idx = btindexer_cmd()
+        .args(["--config", cfg_str, "search", "--offline", "ubuntu"])
+        .output()
+        .expect("run uninitialized indexed search");
+    assert_eq!(missing_search_idx.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing_search_idx.stderr).contains("rebuild-search"));
+
+    // 2. Concurrent `stats --offline --format json` reports derived_locked=true
+    let stats_json = run_btindexer_json(&[
+        "--config",
+        cfg_str,
+        "stats",
+        "--offline",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(stats_json["mode"], "search_only");
+    assert_eq!(stats_json["store"]["torrent_count"], 2);
+    assert_eq!(stats_json["store"]["derived_locked"], true);
+
+    // 3. `rebuild-derived` and `lookup --offline` fail with exit 1 while live_store holds lock
+    let rebuild_locked = btindexer_cmd()
+        .args(["--config", cfg_str, "rebuild-derived"])
+        .output()
+        .expect("run rebuild locked");
+    assert_eq!(rebuild_locked.status.code(), Some(1));
+    assert_eq!(rebuild_locked.stdout, [] as [u8; 0]);
+    assert!(String::from_utf8_lossy(&rebuild_locked.stderr).contains("store lock"));
+
+    let v1_str = sample_v1().to_string();
+    let lookup_locked = btindexer_cmd()
+        .args(["--config", cfg_str, "lookup", "--offline", &v1_str])
+        .output()
+        .expect("run lookup locked");
+    assert_eq!(lookup_locked.status.code(), Some(1));
+    assert_eq!(lookup_locked.stdout, [] as [u8; 0]);
+    assert!(String::from_utf8_lossy(&lookup_locked.stderr).contains("GET /v1/torrents/"));
+
+    drop(live_store);
+    assert_unlocked_offline_lookups_and_rebuilds(cfg_str);
 }
 
 #[test]
@@ -440,7 +478,23 @@ fn assert_uds_search_only_metrics(uds_path: &Path) {
         metrics_body.contains("btindexer_store_torrents 2"),
         "missing store_torrents in:\n{metrics_body}"
     );
+    assert!(
+        metrics_body.contains("btindexer_search_index_docs 2"),
+        "missing search_index_docs in:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("btindexer_search_index_last_indexed_id 2"),
+        "missing search_index_last_indexed_id in:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.contains("btindexer_search_index_lag_rows 0"),
+        "missing search_index_lag_rows in:\n{metrics_body}"
+    );
     for forbidden in [
+        "btindexer_search_index_commits_total",
+        "btindexer_search_index_docs_indexed_total",
+        "btindexer_search_index_last_commit_duration_ms",
+        "btindexer_search_index_catching_up",
         "btindexer_dht_",
         "btindexer_metainfo_",
         "btindexer_crawler_",
@@ -450,6 +504,50 @@ fn assert_uds_search_only_metrics(uds_path: &Path) {
             "search-only /metrics must omit {forbidden}:\n{metrics_body}"
         );
     }
+}
+
+#[cfg(unix)]
+fn assert_uds_search_only_lookups_and_stats(uds_path: &Path) {
+    let health_body = uds_get_body(uds_path, "/healthz", "HTTP/1.1 200 OK");
+    assert!(health_body.contains(r#"{"status":"ok"}"#));
+
+    let stats_body = uds_get_body(uds_path, "/v1/stats", "HTTP/1.1 200 OK");
+    let stats_json: serde_json::Value = serde_json::from_str(&stats_body).expect("UDS stats json");
+    assert_eq!(stats_json["mode"], "search_only");
+    assert_eq!(stats_json["store"]["torrent_count"], 2);
+    assert_eq!(stats_json["store"]["max_id"], 2);
+    assert_eq!(stats_json["store"]["derived_locked"], false);
+    assert_eq!(stats_json["search_index"]["last_indexed_id"], 2);
+    assert_eq!(stats_json["search_index"]["lag_rows"], 0);
+    assert_eq!(stats_json["search_index"]["docs"], 2);
+
+    assert_uds_search_only_metrics(uds_path);
+
+    let v1_body = uds_get_body(
+        uds_path,
+        &format!("/v1/torrents/{}", sample_v1()),
+        "HTTP/1.1 200 OK",
+    );
+    let v1_json: serde_json::Value = serde_json::from_str(&v1_body).expect("v1 lookup json");
+    assert_eq!(v1_json["name"], "Ubuntu 24.04 LTS");
+    assert_eq!(v1_json["stats"]["discovery_peers"], 12);
+    assert_eq!(v1_json["files"].as_array().expect("files").len(), 2);
+
+    let v2_body = uds_get_body(
+        uds_path,
+        &format!("/v1/torrents/{}", sample_v2()),
+        "HTTP/1.1 200 OK",
+    );
+    let v2_json: serde_json::Value = serde_json::from_str(&v2_body).expect("v2 lookup json");
+    assert_eq!(v2_json["name"], "Ubuntu 24.10 beta");
+    assert_eq!(v2_json["stats"]["discovery_peers"], 3);
+
+    let missing_body = uds_get_body(
+        uds_path,
+        &format!("/v1/torrents/{}", missing_v1()),
+        "HTTP/1.1 404 Not Found",
+    );
+    assert!(missing_body.contains("not_found"));
 }
 
 #[cfg(unix)]
@@ -480,6 +578,15 @@ fn bin_live_serve_search_only_tcp_and_uds_handles_sigterm_cleanly() {
     );
     let live_store = populate_store(&cfg_path);
     drop(live_store);
+    let rebuild_search = btindexer_cmd()
+        .args([
+            "--config",
+            cfg_path.to_str().expect("utf8 cfg"),
+            "rebuild-search",
+        ])
+        .output()
+        .expect("run rebuild-search");
+    assert_eq!(rebuild_search.status.code(), Some(0));
 
     let child = btindexer_cmd()
         .args([
@@ -522,46 +629,7 @@ fn bin_live_serve_search_only_tcp_and_uds_handles_sigterm_cleanly() {
     assert!(search_resp.contains("Ubuntu 24.04 LTS"));
     assert!(!search_resp.contains("Ubuntu 24.10 beta"));
 
-    // Query /healthz and /v1/stats over UDS against v2 store.
-    let health_body = uds_get_body(&uds_path, "/healthz", "HTTP/1.1 200 OK");
-    assert!(health_body.contains(r#"{"status":"ok"}"#));
-
-    let stats_body = uds_get_body(&uds_path, "/v1/stats", "HTTP/1.1 200 OK");
-    let stats_json: serde_json::Value = serde_json::from_str(&stats_body).expect("UDS stats json");
-    assert_eq!(stats_json["mode"], "search_only");
-    assert_eq!(stats_json["store"]["torrent_count"], 2);
-    assert_eq!(stats_json["store"]["max_id"], 2);
-    assert_eq!(stats_json["store"]["derived_locked"], false);
-
-    // Query /metrics over UDS and verify Prometheus exposition format, headers, and search-only omission.
-    assert_uds_search_only_metrics(&uds_path);
-
-    // Query /v1/torrents/{v1}, /v1/torrents/{v2}, and missing hash over UDS.
-    let v1_body = uds_get_body(
-        &uds_path,
-        &format!("/v1/torrents/{}", sample_v1()),
-        "HTTP/1.1 200 OK",
-    );
-    let v1_json: serde_json::Value = serde_json::from_str(&v1_body).expect("v1 lookup json");
-    assert_eq!(v1_json["name"], "Ubuntu 24.04 LTS");
-    assert_eq!(v1_json["stats"]["discovery_peers"], 12);
-    assert_eq!(v1_json["files"].as_array().expect("files").len(), 2);
-
-    let v2_body = uds_get_body(
-        &uds_path,
-        &format!("/v1/torrents/{}", sample_v2()),
-        "HTTP/1.1 200 OK",
-    );
-    let v2_json: serde_json::Value = serde_json::from_str(&v2_body).expect("v2 lookup json");
-    assert_eq!(v2_json["name"], "Ubuntu 24.10 beta");
-    assert_eq!(v2_json["stats"]["discovery_peers"], 3);
-
-    let missing_body = uds_get_body(
-        &uds_path,
-        &format!("/v1/torrents/{}", missing_v1()),
-        "HTTP/1.1 404 Not Found",
-    );
-    assert!(missing_body.contains("not_found"));
+    assert_uds_search_only_lookups_and_stats(&uds_path);
 
     // Send real SIGTERM without unsafe code.
     let pid_str = child_guard.id().to_string();
@@ -668,6 +736,15 @@ fn bin_online_uds_search_stats_lookup_socket_override_and_zero_flag_discovery() 
     .expect("write xdg cfg");
     let live = populate_store(&cfg_path);
     drop(live);
+    let rebuild_search = btindexer_cmd()
+        .args([
+            "--config",
+            cfg_path.to_str().expect("utf8 cfg"),
+            "rebuild-search",
+        ])
+        .output()
+        .expect("run rebuild-search");
+    assert_eq!(rebuild_search.status.code(), Some(0));
 
     let child = btindexer_cmd()
         .args([
@@ -760,6 +837,15 @@ fn bin_online_uds_xdg_runtime_dir_fallback_and_fail_fast_errors() {
     let cfg_path = write_config(dir.path(), &data_dir, None, Some(&sock_path), false);
     let live = populate_store(&cfg_path);
     drop(live);
+    let rebuild_search = btindexer_cmd()
+        .args([
+            "--config",
+            cfg_path.to_str().expect("utf8 cfg"),
+            "rebuild-search",
+        ])
+        .output()
+        .expect("run rebuild-search");
+    assert_eq!(rebuild_search.status.code(), Some(0));
 
     let child = btindexer_cmd()
         .args([
@@ -854,8 +940,13 @@ fn bin_search_help_renders_query_syntax_cheat_sheet() {
     let stdout = String::from_utf8(output.stdout).expect("utf8 help stdout");
     for expected in [
         "Usage: btindexer search",
+        "Search modes:",
+        "--mode stream",
+        "--mode ranked",
+        "--mode linear",
         "Query syntax:",
-        "Case-insensitive literal substring match",
+        "NFKC_Casefold",
+        "case-insensitive literal substring matching",
         "stored file paths",
         "implicit AND",
         "(...) > NOT > AND / space > OR",
@@ -869,7 +960,8 @@ fn bin_search_help_renders_query_syntax_cheat_sheet() {
         "terms: 64",
         "Examples:",
         "btindexer search 'ubuntu 24.04 NOT beta'",
-        r#"btindexer search '"Ubuntu 24.04" (iso OR sha256sums)'"#,
+        "btindexer search --mode ranked 'ubuntu 24.04' --limit 20",
+        r#"btindexer search --mode linear '"Ubuntu 24.04" (iso OR sha256sums)'"#,
         r#"btindexer search 'dungeons and dragons NOT "a \"sample\""' --limit 20"#,
     ] {
         assert!(
@@ -1478,4 +1570,397 @@ fn bin_config_dump_fails_fast_on_missing_env_malformed_xdg_and_dangling_symlink(
         assert_eq!(symlink_out.status.code(), Some(2));
         assert_eq!(symlink_out.stdout, [] as [u8; 0]);
     }
+}
+
+#[cfg(unix)]
+fn populate_multilingual_corpus(cfg_path: &Path) {
+    let outcome = bt_config::load_from_file(cfg_path).expect("load config");
+    let (store, _) = TorrentStore::open(&outcome.config.storage).expect("open store");
+    let recs = vec![
+        NewTorrentRecord::new(
+            InfoHash::V1(
+                "1111111111111111111111111111111111111111"
+                    .parse()
+                    .expect("v1"),
+            ),
+            "進撃の巨人 論壇 影 1080p".to_owned(),
+            4_000_000,
+            StoredFilesLayout::MultiFile {
+                total_files: NonZeroU64::new(1).expect("nz"),
+                top_files: vec![TorrentFile {
+                    path: "Café/Pokémon-24.04/readme.txt".to_owned(),
+                    size: 4_000_000,
+                }],
+            },
+            false,
+            None,
+            1_700_000_010,
+            1,
+        )
+        .expect("rec 1"),
+        NewTorrentRecord::new(
+            InfoHash::V1(
+                "2222222222222222222222222222222222222222"
+                    .parse()
+                    .expect("v1"),
+            ),
+            "Media Pack Alpha".to_owned(),
+            5_000_000,
+            StoredFilesLayout::MultiFile {
+                total_files: NonZeroU64::new(1).expect("nz"),
+                top_files: vec![TorrentFile {
+                    path: "影の伝説/進撃の巨人.mkv".to_owned(),
+                    size: 5_000_000,
+                }],
+            },
+            false,
+            None,
+            1_700_000_020,
+            2,
+        )
+        .expect("rec 2"),
+        NewTorrentRecord::new(
+            InfoHash::V1(
+                "3333333333333333333333333333333333333333"
+                    .parse()
+                    .expect("v1"),
+            ),
+            "影子 2018".to_owned(),
+            3_000_000,
+            StoredFilesLayout::MultiFile {
+                total_files: NonZeroU64::new(1).expect("nz"),
+                top_files: vec![TorrentFile {
+                    path: "other/---.txt".to_owned(),
+                    size: 3_000_000,
+                }],
+            },
+            false,
+            None,
+            1_700_000_030,
+            1,
+        )
+        .expect("rec 3"),
+    ];
+    store.persist_batch(&recs).expect("persist 3");
+    store.sync().expect("sync 3");
+}
+
+#[cfg(unix)]
+fn append_fourth_multilingual_torrent(cfg_path: &Path) {
+    let outcome = bt_config::load_from_file(cfg_path).expect("load config");
+    let (store, _) = TorrentStore::open(&outcome.config.storage).expect("open store");
+    let rec4 = NewTorrentRecord::new(
+        InfoHash::V1(
+            "4444444444444444444444444444444444444444"
+                .parse()
+                .expect("v1"),
+        ),
+        "社区 论坛 İstanbul".to_owned(),
+        2_500_000,
+        StoredFilesLayout::SingleFile,
+        false,
+        None,
+        1_700_000_040,
+        1,
+    )
+    .expect("rec 4");
+    store.persist_batch(&[rec4]).expect("persist 4");
+    store.sync().expect("sync 4");
+}
+
+#[cfg(unix)]
+fn run_ndjson_ids(args: &[&str]) -> Vec<u64> {
+    let out = btindexer_cmd().args(args).output().expect("run btindexer");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "expected exit 0 for {:?}, stderr: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .expect("utf8 stdout")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(l).expect("json")["id"]
+                .as_u64()
+                .expect("id")
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn assert_live_daemon_multilingual_search(cfg_str: &str) {
+    assert_eq!(
+        run_ndjson_ids(&["--config", cfg_str, "search", "--format", "ndjson", "论坛"]),
+        vec![1, 4]
+    );
+    assert_eq!(
+        run_ndjson_ids(&["--config", cfg_str, "search", "--format", "ndjson", "影"]),
+        vec![1]
+    );
+    assert_eq!(
+        run_ndjson_ids(&[
+            "--config",
+            cfg_str,
+            "search",
+            "--format",
+            "ndjson",
+            "影の伝説"
+        ]),
+        vec![2]
+    );
+    assert_eq!(
+        run_ndjson_ids(&[
+            "--config",
+            cfg_str,
+            "search",
+            "--format",
+            "ndjson",
+            "pokemon cafe"
+        ]),
+        vec![1]
+    );
+    assert_eq!(
+        run_ndjson_ids(&[
+            "--config",
+            cfg_str,
+            "search",
+            "--format",
+            "ndjson",
+            "--mode",
+            "ranked",
+            "進撃の巨人"
+        ]),
+        vec![1, 2]
+    );
+    assert_eq!(
+        run_ndjson_ids(&[
+            "--config", cfg_str, "search", "--format", "ndjson", "--mode", "linear", "--", "---"
+        ]),
+        vec![3]
+    );
+
+    assert_eq!(
+        run_ndjson_ids(&[
+            "--config",
+            cfg_str,
+            "search",
+            "--offline",
+            "--format",
+            "ndjson",
+            "istanbul"
+        ]),
+        vec![4]
+    );
+}
+
+#[cfg(unix)]
+fn assert_live_daemon_multilingual_search_stats_and_metrics(cfg_str: &str, uds_path: &Path) {
+    assert_live_daemon_multilingual_search(cfg_str);
+
+    let locked_rebuild = btindexer_cmd()
+        .args(["--config", cfg_str, "rebuild-search"])
+        .output()
+        .expect("locked rebuild-search");
+    assert_eq!(locked_rebuild.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&locked_rebuild.stderr).contains("lock"));
+
+    for extra in [&[][..], &["--offline"][..]] {
+        let mut args = vec!["--config", cfg_str, "search"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--", "---"]);
+        let out = btindexer_cmd().args(&args).output().expect("unindexable");
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+    }
+    let bad_term_body = uds_get_body(uds_path, "/v1/search?q=---", "HTTP/1.1 400 Bad Request");
+    assert!(bad_term_body.contains("unindexable_query"));
+    let limit_body = uds_get_body(
+        uds_path,
+        "/v1/search?q=istanbul&mode=ranked&limit=51",
+        "HTTP/1.1 400 Bad Request",
+    );
+    assert!(limit_body.contains("invalid_query_params"));
+
+    let stats_body = uds_get_body(uds_path, "/v1/stats", "HTTP/1.1 200 OK");
+    let stats_json: serde_json::Value = serde_json::from_str(&stats_body).expect("stats json");
+    assert_eq!(stats_json["search_index"]["last_indexed_id"], 4);
+    assert_eq!(stats_json["search_index"]["lag_rows"], 0);
+    assert_eq!(stats_json["search_index"]["docs"], 4);
+    assert!(stats_json["search_index"]["commits_total"].is_u64());
+    assert!(stats_json["search_index"]["catching_up"].is_boolean());
+
+    let metrics_body = uds_get_body(uds_path, "/metrics", "HTTP/1.1 200 OK");
+    for metric_name in [
+        "btindexer_search_index_last_indexed_id 4",
+        "btindexer_search_index_lag_rows 0",
+        "btindexer_search_index_docs 4",
+        "btindexer_search_index_segments ",
+        "btindexer_search_index_disk_bytes ",
+        "btindexer_search_index_commits_total ",
+        "btindexer_search_index_docs_indexed_total ",
+        "btindexer_search_index_last_commit_duration_ms ",
+        "btindexer_search_index_catching_up ",
+    ] {
+        assert!(
+            metrics_body.contains(metric_name),
+            "missing {metric_name:?} in daemon /metrics:\n{metrics_body}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn bin_rebuild_search_resume_multilingual_modes_daemon_and_http_errors() {
+    let dir = temp_dir_with_spaces("btindexer bin search modes ");
+    let data_dir = dir.path().join("data");
+    let uds_dir = tempfile::Builder::new()
+        .prefix("bti_ms_")
+        .tempdir_in("/tmp")
+        .expect("short /tmp dir");
+    let uds_path = uds_dir.path().join("api.sock");
+
+    let silent_boot = std::net::UdpSocket::bind("127.0.0.1:0").expect("silent boot");
+    let boot_addr = silent_boot.local_addr().expect("boot addr");
+    let dht_probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("dht port");
+    let dht_port = dht_probe.local_addr().expect("dht addr").port();
+    drop(dht_probe);
+
+    let cfg_path = dir.path().join("btindexer.textproto");
+    fs::write(
+        &cfg_path,
+        format!(
+            "storage {{\n  data_dir: \"{}\"\n}}\ndht {{\n  disable_ipv6: true\n  listen_ipv4: \"127.0.0.1:{}\"\n  disable_default_bootstrap_nodes: true\n  bootstrap_nodes: [\"{}\"]\n  disable_node_persistence: true\n}}\nsearch {{\n  commit_interval_secs: 1\n  default_ranked_limit: 10\n  max_ranked_limit: 50\n}}\napi {{\n  listen_unix: \"{}\"\n}}\n",
+            data_dir.display(),
+            dht_port,
+            boot_addr,
+            uds_path.display(),
+        ),
+    )
+    .expect("write cfg");
+    let cfg_str = cfg_path.to_str().expect("utf8 cfg");
+
+    populate_multilingual_corpus(&cfg_path);
+    let fresh_out = btindexer_cmd()
+        .args(["--config", cfg_str, "rebuild-search"])
+        .output()
+        .expect("rebuild-search fresh");
+    assert_eq!(fresh_out.status.code(), Some(0));
+    let fresh_stdout = String::from_utf8(fresh_out.stdout).expect("utf8");
+    assert!(fresh_stdout.contains("scanned_rows: 3\n"));
+    assert!(fresh_stdout.contains("last_indexed_id: 3\n"));
+
+    append_fourth_multilingual_torrent(&cfg_path);
+    let resume_out = btindexer_cmd()
+        .args(["--config", cfg_str, "rebuild-search", "--resume"])
+        .output()
+        .expect("rebuild-search --resume");
+    assert_eq!(resume_out.status.code(), Some(0));
+    let resume_stdout = String::from_utf8(resume_out.stdout).expect("utf8");
+    assert!(resume_stdout.contains("scanned_rows: 1\n"));
+    assert!(resume_stdout.contains("last_indexed_id: 4\n"));
+
+    let child = btindexer_cmd()
+        .args(["--config", cfg_str, "serve"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn daemon serve");
+    let mut child_guard = ChildGuard::new(child);
+    wait_for_uds_healthz(&uds_path);
+
+    assert_live_daemon_multilingual_search_stats_and_metrics(cfg_str, &uds_path);
+
+    let pid_str = child_guard.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid_str])
+            .status()
+            .expect("kill")
+            .success()
+    );
+    assert_eq!(child_guard.wait_status().code(), Some(0));
+    drop(silent_boot);
+}
+
+#[cfg(unix)]
+#[test]
+fn bin_search_index_disabled_returns_503_and_allows_linear_fallback() {
+    let dir = temp_dir_with_spaces("btindexer bin disabled search ");
+    let data_dir = dir.path().join("data");
+    let uds_dir = tempfile::Builder::new()
+        .prefix("bti_dis_")
+        .tempdir_in("/tmp")
+        .expect("short /tmp dir");
+    let uds_path = uds_dir.path().join("api.sock");
+    let cfg_path = dir.path().join("btindexer.textproto");
+    fs::write(
+        &cfg_path,
+        format!(
+            "storage {{\n  data_dir: \"{}\"\n}}\napi {{\n  listen_unix: \"{}\"\n}}\nsearch {{\n  disable_search_index: true\n}}\n",
+            data_dir.display(),
+            uds_path.display(),
+        ),
+    )
+    .expect("write cfg");
+    let live = populate_store(&cfg_path);
+    drop(live);
+
+    // `rebuild-search` fails with exit 2 when search index is disabled.
+    let rebuild_disabled = btindexer_cmd()
+        .args([
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+            "rebuild-search",
+        ])
+        .output()
+        .expect("rebuild-search disabled");
+    assert_eq!(rebuild_disabled.status.code(), Some(2));
+
+    let child = btindexer_cmd()
+        .args([
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+            "serve",
+            "--search-only",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve --search-only");
+    let mut child_guard = ChildGuard::new(child);
+    wait_for_uds_healthz(&uds_path);
+
+    for target in ["/v1/search?q=ubuntu", "/v1/search?q=ubuntu&mode=ranked"] {
+        let body = uds_get_body(&uds_path, target, "HTTP/1.1 503 Service Unavailable");
+        assert!(
+            body.contains("search_index_disabled"),
+            "expected search_index_disabled for {target}, got:\n{body}"
+        );
+    }
+
+    let linear_body = uds_get_body(
+        &uds_path,
+        "/v1/search?q=ubuntu&mode=linear",
+        "HTTP/1.1 200 OK",
+    );
+    assert!(linear_body.contains("Ubuntu 24.04 LTS"));
+
+    let stats_body = uds_get_body(&uds_path, "/v1/stats", "HTTP/1.1 200 OK");
+    let stats_json: serde_json::Value = serde_json::from_str(&stats_body).expect("stats json");
+    assert!(stats_json.get("search_index").is_none());
+
+    let metrics_body = uds_get_body(&uds_path, "/metrics", "HTTP/1.1 200 OK");
+    assert!(!metrics_body.contains("btindexer_search_index_"));
+
+    let pid_str = child_guard.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid_str])
+            .status()
+            .expect("kill")
+            .success()
+    );
+    assert_eq!(child_guard.wait_status().code(), Some(0));
 }

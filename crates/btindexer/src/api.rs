@@ -59,7 +59,7 @@ pub trait HealthService: Send + Sync + 'static {
 /// Shared application state injected into the `axum` router.
 #[derive(Clone)]
 pub struct ApiState {
-    /// Streaming boolean search engine (`LinearScanEngine` in production).
+    /// Streaming boolean search engine (`CompositeSearchEngine` in production).
     pub search: Arc<dyn SearchEngine>,
     /// Point-lookup service (`O(1)` derived-index lookup in both daemon and `--search-only` modes).
     pub lookup: Arc<dyn LookupService>,
@@ -71,16 +71,42 @@ pub struct ApiState {
     pub shutdown_rx: watch::Receiver<bool>,
 }
 
+/// Search execution strategy query parameter for `GET /v1/search`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiSearchMode {
+    /// Unranked streaming lookup using the Tantivy inverted index (default).
+    #[default]
+    Stream,
+    /// BM25-ranked top-K lookup using the Tantivy inverted index.
+    Ranked,
+    /// Case-insensitive literal substring scan directly over `metadata.db`.
+    Linear,
+}
+
+impl From<ApiSearchMode> for SearchMode {
+    fn from(mode: ApiSearchMode) -> Self {
+        match mode {
+            ApiSearchMode::Stream => Self::IndexedStream,
+            ApiSearchMode::Ranked => Self::IndexedRanked,
+            ApiSearchMode::Linear => Self::LinearScan,
+        }
+    }
+}
+
 /// Query parameters for `GET /v1/search`.
 #[derive(Debug, Deserialize)]
 pub struct SearchQueryParams {
-    /// Raw boolean substring query string.
+    /// Raw boolean search query string.
     pub q: String,
     /// Whether to include decompressed file listings in emitted torrent records.
     #[serde(default)]
     pub include_files: bool,
     /// Optional non-zero result limit.
     pub limit: Option<NonZeroUsize>,
+    /// Search execution mode (`stream` default, `ranked`, or `linear`).
+    #[serde(default)]
+    pub mode: ApiSearchMode,
 }
 
 /// Custom `Query` extractor that returns `400 Bad Request` JSON (`ApiErrorDto`) instead of `text/plain`.
@@ -217,11 +243,39 @@ async fn search_handler(
         query,
         include_files: params.include_files,
         limit: params.limit,
-        mode: SearchMode::LinearScan,
+        mode: params.mode.into(),
     };
 
     let rx = match state.search.search(req).await {
         Ok(rx) => rx,
+        Err(err @ SearchError::UnindexableQueryTerm { .. }) => {
+            return api_error_response(
+                StatusCode::BAD_REQUEST,
+                err.to_string(),
+                "unindexable_query",
+            );
+        }
+        Err(err @ SearchError::QueryTooComplex { .. }) => {
+            return api_error_response(
+                StatusCode::BAD_REQUEST,
+                err.to_string(),
+                "query_too_complex",
+            );
+        }
+        Err(err @ SearchError::RankedLimitExceeded { .. }) => {
+            return api_error_response(
+                StatusCode::BAD_REQUEST,
+                err.to_string(),
+                "invalid_query_params",
+            );
+        }
+        Err(err @ SearchError::SearchIndexDisabled) => {
+            return api_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                err.to_string(),
+                "search_index_disabled",
+            );
+        }
         Err(SearchError::TooManyConcurrentSearches) => {
             return api_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -523,6 +577,7 @@ mod tests {
                 triage_cache_len: None,
                 in_flight_count: None,
             },
+            search_index: None,
             dht: None,
             metainfo: None,
             crawler: None,
@@ -606,7 +661,7 @@ mod tests {
         );
         let resp = send_get(
             build_router(state),
-            "/v1/search?q=ubuntu&include_files=true&limit=2",
+            "/v1/search?q=ubuntu&include_files=true&limit=2&mode=ranked",
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -630,18 +685,42 @@ mod tests {
             assert_eq!(recorded.len(), 1);
             assert!(recorded[0].include_files);
             assert_eq!(recorded[0].limit, Some(NonZeroUsize::new(2).expect("nz")));
+            assert_eq!(recorded[0].mode, SearchMode::IndexedRanked);
         }
 
-        // Zero matches returns empty 200 NDJSON body.
+        // Default `mode` maps to IndexedStream, and `mode=linear` maps to LinearScan.
+        let linear_search = Arc::new(FakeSearch::with_hits(Vec::new()));
+        let (state_linear, _tx_lin) = test_state(
+            linear_search.clone(),
+            Arc::new(FakeLookup::new(Ok(None))),
+            Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
+            Arc::new(FakeHealth { healthy: true }),
+        );
+        let linear_resp = send_get(
+            build_router(state_linear),
+            "/v1/search?q=ubuntu&mode=linear",
+        )
+        .await;
+        assert_eq!(linear_resp.status(), StatusCode::OK);
+        assert_eq!(
+            linear_search.recorded_requests.lock().expect("lock")[0].mode,
+            SearchMode::LinearScan
+        );
+
+        // Zero matches + default mode returns empty 200 NDJSON body.
         let empty_search = Arc::new(FakeSearch::with_hits(Vec::new()));
         let (state2, _tx2) = test_state(
-            empty_search,
+            empty_search.clone(),
             Arc::new(FakeLookup::new(Ok(None))),
             Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
             Arc::new(FakeHealth { healthy: true }),
         );
         let empty_resp = send_get(build_router(state2), "/v1/search?q=missing").await;
         assert_eq!(empty_resp.status(), StatusCode::OK);
+        assert_eq!(
+            empty_search.recorded_requests.lock().expect("lock")[0].mode,
+            SearchMode::IndexedStream
+        );
         assert_eq!(
             empty_resp
                 .headers()
@@ -661,6 +740,7 @@ mod tests {
             "/v1/search?q=ubuntu&include_files=maybe",
             "/v1/search?q=ubuntu&limit=abc",
             "/v1/search?q=ubuntu&limit=0",
+            "/v1/search?q=ubuntu&mode=bogus",
             "/v1/search?q=%22unclosed",
         ] {
             let (state, _tx) = test_state(
@@ -701,6 +781,52 @@ mod tests {
         let json_503: serde_json::Value =
             serde_json::from_str(&response_text(resp_503).await).expect("json 503");
         assert_eq!(json_503["code"], "service_unavailable");
+
+        // Pre-stream 400 and 503 SearchError mappings for indexed modes
+        for (err, expected_status, expected_code) in [
+            (
+                SearchError::UnindexableQueryTerm {
+                    term: "---".to_owned(),
+                    reason: "tokenized to 0 tokens",
+                },
+                StatusCode::BAD_REQUEST,
+                "unindexable_query",
+            ),
+            (
+                SearchError::QueryTooComplex {
+                    clauses: 1026,
+                    max: 1024,
+                },
+                StatusCode::BAD_REQUEST,
+                "query_too_complex",
+            ),
+            (
+                SearchError::RankedLimitExceeded {
+                    requested: 20_000,
+                    max: 10_000,
+                },
+                StatusCode::BAD_REQUEST,
+                "invalid_query_params",
+            ),
+            (
+                SearchError::SearchIndexDisabled,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "search_index_disabled",
+            ),
+        ] {
+            let (state_mode_err, _tx_m) = test_state(
+                Arc::new(FakeSearch::with_err(err)),
+                Arc::new(FakeLookup::new(Ok(None))),
+                Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
+                Arc::new(FakeHealth { healthy: true }),
+            );
+            let resp = send_get(build_router(state_mode_err), "/v1/search?q=ubuntu").await;
+            assert_eq!(resp.status(), expected_status);
+            assert_security_headers(&resp);
+            let json: serde_json::Value =
+                serde_json::from_str(&response_text(resp).await).expect("json error");
+            assert_eq!(json["code"], expected_code);
+        }
 
         // Sanitized 500 on start error (internal path MUST NOT leak)
         let (state_500, _tx2) = test_state(

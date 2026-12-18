@@ -664,13 +664,18 @@ async fn seed_phase_b_and_wait_convergence(
     wait_qbt_seeding(podman, &qbt_dual_name, 5, timeouts.ready).await?;
 
     wait_for(
-        "btindexer full crawl convergence (>=7 torrents, tcp+utp, passive announce)",
+        "btindexer full crawl + search_index convergence (>=7 torrents, tcp+utp, passive announce, lag_rows == 0)",
         timeouts.crawl,
         POLL_INTERVAL,
         || async {
             let stats = client.stats().await?;
             let converged = stats.mode == "daemon"
                 && stats.store.torrent_count >= 7
+                && stats.search_index.is_some_and(|si| {
+                    si.lag_rows == 0
+                        && si.last_indexed_id >= stats.store.max_id
+                        && si.docs >= stats.store.torrent_count
+                })
                 && stats
                     .dht
                     .is_some_and(|d| d.bep42_rekeys >= 2 && d.passive_announces_emitted >= 1)
@@ -868,6 +873,11 @@ fn verify_live_cli_and_offline_durability(
     )?;
     let live_stats: StatsDto = serde_json::from_str(&live_stats_out).expect("valid CLI stats JSON");
     assert!(live_stats.store.torrent_count >= 7);
+    assert!(
+        live_stats
+            .search_index
+            .is_some_and(|si| si.lag_rows == 0 && si.docs >= 7)
+    );
 
     // 11. Graceful SIGTERM durability & offline lookup / rebuild-derived.
     podman.stop_container(bt_container, 20)?;

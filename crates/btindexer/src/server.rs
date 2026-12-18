@@ -288,6 +288,7 @@ mod tests {
                         triage_cache_len: None,
                         in_flight_count: None,
                     },
+                    search_index: None,
                     dht: None,
                     metainfo: None,
                     crawler: None,

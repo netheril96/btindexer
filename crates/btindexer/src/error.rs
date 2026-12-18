@@ -107,7 +107,15 @@ impl AppError {
         match self {
             Self::BrokenPipe => 0,
             Self::Io(err) if err.kind() == io::ErrorKind::BrokenPipe => 0,
-            Self::Config(_) | Self::ParseHash(_) | Self::InvalidQuery(_) | Self::Usage(_) => 2,
+            Self::Config(_)
+            | Self::ParseHash(_)
+            | Self::InvalidQuery(_)
+            | Self::Usage(_)
+            | Self::Search(
+                SearchError::UnindexableQueryTerm { .. }
+                | SearchError::QueryTooComplex { .. }
+                | SearchError::RankedLimitExceeded { .. },
+            ) => 2,
             Self::NotFound(_)
             | Self::SerializeJson(_)
             | Self::SerializeTextproto(_)
@@ -249,6 +257,24 @@ mod tests {
             format!("{:?}", usage_err.exit_code()),
             format!("{:?}", ExitCode::from(2))
         );
+
+        let unindexable = AppError::Search(SearchError::UnindexableQueryTerm {
+            term: "---".to_owned(),
+            reason: "no tokens",
+        });
+        assert_eq!(unindexable.exit_code_u8(), 2);
+
+        let too_complex = AppError::Search(SearchError::QueryTooComplex {
+            clauses: 1026,
+            max: 1024,
+        });
+        assert_eq!(too_complex.exit_code_u8(), 2);
+
+        let ranked_limit = AppError::Search(SearchError::RankedLimitExceeded {
+            requested: 20_000,
+            max: 10_000,
+        });
+        assert_eq!(ranked_limit.exit_code_u8(), 2);
     }
 
     #[test]
@@ -273,6 +299,12 @@ mod tests {
 
         let uds_err = AppError::UdsClient("connection refused".to_owned());
         assert_eq!(uds_err.exit_code_u8(), 1);
+
+        let disabled_search = AppError::Search(SearchError::SearchIndexDisabled);
+        assert_eq!(disabled_search.exit_code_u8(), 1);
+
+        let busy_search = AppError::Search(SearchError::TooManyConcurrentSearches);
+        assert_eq!(busy_search.exit_code_u8(), 1);
 
         assert!(matches!(
             LookupError::from(StoreError::Cancelled),
