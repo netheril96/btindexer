@@ -4,11 +4,16 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use btindexer::uds_client::percent_encode_query_value;
-use http::header::{CACHE_CONTROL, CONNECTION, CONTENT_TYPE, HOST, X_CONTENT_TYPE_OPTIONS};
+use http::header::{
+    CACHE_CONTROL, CONNECTION, CONTENT_TYPE, HOST, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+};
 use http::{HeaderMap, HeaderName, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt as _, Empty, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 use tokio::net::UnixStream;
 use tokio::task::JoinHandle;
 
@@ -59,8 +64,7 @@ impl UdsApiClient {
                 String::from_utf8_lossy(&body)
             )));
         }
-        serde_json::from_slice(&body)
-            .map_err(|err| E2eError::Http(format!("invalid /healthz JSON: {err}")))
+        deserialize_strict_dto(&body, "/healthz")
     }
 
     /// Queries `GET /v1/stats`, verifying `200 OK` and mandatory security headers.
@@ -78,8 +82,7 @@ impl UdsApiClient {
                 String::from_utf8_lossy(&body)
             )));
         }
-        serde_json::from_slice(&body)
-            .map_err(|err| E2eError::Http(format!("invalid /v1/stats JSON: {err}")))
+        deserialize_strict_dto(&body, "/v1/stats")
     }
 
     /// Queries `GET /v1/torrents/{hash}`, returning `Ok(Some(...))` on `200`, `Ok(None)` on `404`,
@@ -93,13 +96,9 @@ impl UdsApiClient {
         let (status, headers, body) = self.get_raw(&path).await?;
         verify_security_headers(&headers)?;
         match status {
-            StatusCode::OK => serde_json::from_slice(&body)
-                .map(Some)
-                .map_err(|err| E2eError::Http(format!("invalid torrent JSON from {path}: {err}"))),
+            StatusCode::OK => deserialize_strict_dto(&body, &path).map(Some),
             StatusCode::NOT_FOUND => {
-                let _: ApiErrorDto = serde_json::from_slice(&body).map_err(|err| {
-                    E2eError::Http(format!("invalid 404 error JSON from {path}: {err}"))
-                })?;
+                let _: ApiErrorDto = deserialize_strict_dto(&body, &format!("404 error from {path}"))?;
                 Ok(None)
             }
             other => Err(E2eError::Http(format!(
@@ -294,12 +293,13 @@ fn consume_ndjson_chunk(
     Ok(())
 }
 
-/// Verifies that `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` are present
-/// and unambiguous (rejecting missing, wrong, or conflicting duplicate headers).
+/// Verifies that `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, and
+/// `Referrer-Policy: no-referrer` are present and unambiguous (rejecting missing, wrong,
+/// or conflicting duplicate headers).
 ///
 /// # Errors
 ///
-/// Returns [`E2eError::Http`] if either security header is missing or has an unexpected value.
+/// Returns [`E2eError::Http`] if any required security header is missing or has an unexpected value.
 pub fn verify_security_headers(headers: &HeaderMap) -> Result<(), E2eError> {
     verify_single_expected_header(
         headers,
@@ -308,6 +308,7 @@ pub fn verify_security_headers(headers: &HeaderMap) -> Result<(), E2eError> {
         "nosniff",
     )?;
     verify_single_expected_header(headers, &CACHE_CONTROL, "Cache-Control", "no-store")?;
+    verify_single_expected_header(headers, &REFERRER_POLICY, "Referrer-Policy", "no-referrer")?;
     Ok(())
 }
 
@@ -354,20 +355,83 @@ fn validate_request_target(target: &str) -> Result<(), E2eError> {
     Ok(())
 }
 
+fn deserialize_strict_dto<T>(bytes: &[u8], context: &str) -> Result<T, E2eError>
+where
+    T: Serialize + DeserializeOwned,
+{
+    let raw: Value = serde_json::from_slice(bytes)
+        .map_err(|err| E2eError::Http(format!("invalid {context} JSON: {err}")))?;
+    let dto: T = serde_json::from_value(raw.clone())
+        .map_err(|err| E2eError::Http(format!("invalid {context} DTO: {err}")))?;
+    let canonical = serde_json::to_value(&dto).map_err(|err| {
+        E2eError::Http(format!("failed to re-serialize {context} DTO: {err}"))
+    })?;
+    assert_no_unknown_json_fields(&raw, &canonical, "")
+        .map_err(|err| E2eError::Http(format!("{context} schema mismatch: {err}")))?;
+    Ok(dto)
+}
+
+fn assert_no_unknown_json_fields(
+    raw: &Value,
+    canonical: &Value,
+    path: &str,
+) -> Result<(), String> {
+    match (raw, canonical) {
+        (Value::Object(raw_map), Value::Object(canonical_map)) => {
+            for (key, raw_val) in raw_map {
+                let field_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                match canonical_map.get(key) {
+                    Some(canonical_val) => {
+                        assert_no_unknown_json_fields(raw_val, canonical_val, &field_path)?;
+                    }
+                    // `btindexer::dto` marks several optional fields with
+                    // `#[serde(skip_serializing_if = "Option::is_none")]`, so an explicit
+                    // `null` in `raw` is omitted from `canonical` after round-trip.
+                    None if raw_val.is_null() => {}
+                    None => {
+                        return Err(format!("unexpected JSON field '{field_path}'"));
+                    }
+                }
+            }
+            Ok(())
+        }
+        (Value::Array(raw_items), Value::Array(canonical_items)) => {
+            if raw_items.len() != canonical_items.len() {
+                return Err(format!(
+                    "JSON array length mismatch at '{path}': raw {} vs canonical {}",
+                    raw_items.len(),
+                    canonical_items.len()
+                ));
+            }
+            for (idx, (raw_item, canonical_item)) in
+                raw_items.iter().zip(canonical_items.iter()).enumerate()
+            {
+                let item_path = format!("{path}[{idx}]");
+                assert_no_unknown_json_fields(raw_item, canonical_item, &item_path)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn parse_ndjson_line(line: &[u8]) -> Result<TorrentDto, E2eError> {
-    match serde_json::from_slice::<TorrentDto>(line) {
+    match deserialize_strict_dto::<TorrentDto>(line, "NDJSON torrent line") {
         Ok(dto) => Ok(dto),
         Err(err) => {
-            if let Ok(api_err) = serde_json::from_slice::<ApiErrorDto>(line) {
+            if let Ok(api_err) =
+                deserialize_strict_dto::<ApiErrorDto>(line, "NDJSON stream error")
+            {
                 return Err(E2eError::Http(format!(
                     "NDJSON stream emitted error '{}': {}",
                     api_err.code, api_err.error
                 )));
             }
-            Err(E2eError::Http(format!(
-                "invalid NDJSON torrent line ({err}): {}",
-                String::from_utf8_lossy(line)
-            )))
+            Err(err)
         }
     }
 }
@@ -424,7 +488,7 @@ mod tests {
                 assert_eq!(target, "/healthz");
                 let body = r#"{"status":"ok"}"#;
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
                 );
                 s.write_all(resp.as_bytes()).await.unwrap();
@@ -443,7 +507,7 @@ mod tests {
                     "metainfo":{"tcp_attempts":6,"utp_attempts":2,"tcp_success":6,"utp_success":1,"v4_attempts":8,"v4_success":7,"v6_attempts":0,"v6_success":0,"rate_limited":0,"timeouts":0,"connect_errors":0,"handshake_errors":0,"missing_metadata":0,"protocol_errors":0,"peer_rejects":0,"hash_mismatches":0,"invalid_metainfo":0}
                 }"#;
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
                 );
                 s.write_all(resp.as_bytes()).await.unwrap();
@@ -459,7 +523,7 @@ mod tests {
                 );
                 let body = sample_torrent_json(1, "alpha-v1-multi", true);
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
                 );
                 s.write_all(resp.as_bytes()).await.unwrap();
@@ -475,7 +539,7 @@ mod tests {
                 );
                 let body = r#"{"error":"torrent not found","code":"not_found"}"#;
                 let resp = format!(
-                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n{body}",
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
                 );
                 s.write_all(resp.as_bytes()).await.unwrap();
@@ -531,7 +595,7 @@ mod tests {
                 target,
                 "/v1/search?q=%E6%B5%8B%E8%AF%95%20AND%20NOT%20missing&include_files=true&limit=10"
             );
-            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nTransfer-Encoding: chunked\r\n\r\n";
             s.write_all(header.as_bytes()).await.unwrap();
 
             let ndjson = format!(
@@ -611,7 +675,7 @@ mod tests {
                 let _ = read_http_request_target(&mut s).await;
                 let body = r#"{"status":"ok"}"#;
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCache-Control: public\r\nContent-Length: {}\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCache-Control: public\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
                 );
                 s.write_all(resp.as_bytes()).await.unwrap();
@@ -623,13 +687,39 @@ mod tests {
                 let _ = read_http_request_target(&mut s).await;
                 let body = r#"{"status":"ok"}"#;
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nCache-Control: public\r\nContent-Length: {}\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nCache-Control: public\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+            }
+
+            // 4. Missing Referrer-Policy header
+            {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let _ = read_http_request_target(&mut s).await;
+                let body = r#"{"status":"ok"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+            }
+
+            // 5. Wrong Referrer-Policy value
+            {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let _ = read_http_request_target(&mut s).await;
+                let body = r#"{"status":"ok"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nReferrer-Policy: unsafe-url\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
                 );
                 s.write_all(resp.as_bytes()).await.unwrap();
             }
         });
 
+        assert!(matches!(client.healthz().await, Err(E2eError::Http(_))));
+        assert!(matches!(client.healthz().await, Err(E2eError::Http(_))));
         assert!(matches!(client.healthz().await, Err(E2eError::Http(_))));
         assert!(matches!(client.healthz().await, Err(E2eError::Http(_))));
         assert!(matches!(client.healthz().await, Err(E2eError::Http(_))));
@@ -649,7 +739,7 @@ mod tests {
             {
                 let (mut s, _) = listener.accept().await.unwrap();
                 let _ = read_http_request_target(&mut s).await;
-                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\nZZZ\r\nhello\r\n0\r\n\r\n";
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nTransfer-Encoding: chunked\r\n\r\nZZZ\r\nhello\r\n0\r\n\r\n";
                 s.write_all(resp.as_bytes()).await.unwrap();
             }
 
@@ -693,7 +783,7 @@ mod tests {
                 let err_line = r#"{"error":"search stream failed","code":"stream_error"}"#;
                 let payload = format!("{first}\n{err_line}\n");
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{payload}\r\n0\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{payload}\r\n0\r\n\r\n",
                     payload.len()
                 );
                 s.write_all(resp.as_bytes()).await.unwrap();
@@ -771,7 +861,7 @@ mod tests {
                 let (mut s, _) = listener.accept().await.unwrap();
                 let _ = read_http_request_target(&mut s).await;
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\n\r\n",
                     multi_payload.len()
                 );
                 s.write_all(head.as_bytes()).await.unwrap();
@@ -783,7 +873,7 @@ mod tests {
                 let (mut s, _) = listener.accept().await.unwrap();
                 let _ = read_http_request_target(&mut s).await;
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {over_line}\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: {over_line}\r\n\r\n"
                 );
                 let _ = s.write_all(head.as_bytes()).await;
                 let block = vec![b'x'; 65_536];
@@ -810,5 +900,124 @@ mod tests {
         ));
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn verify_security_headers_requires_referrer_policy_no_referrer() {
+        let mut valid = HeaderMap::new();
+        valid.insert(X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+        valid.insert(CACHE_CONTROL, "no-store".parse().unwrap());
+        valid.insert(REFERRER_POLICY, "no-referrer".parse().unwrap());
+        verify_security_headers(&valid).unwrap();
+
+        let mut missing_rp = HeaderMap::new();
+        missing_rp.insert(X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+        missing_rp.insert(CACHE_CONTROL, "no-store".parse().unwrap());
+        let err = verify_security_headers(&missing_rp).unwrap_err();
+        assert!(
+            matches!(&err, E2eError::Http(msg) if msg.contains("Referrer-Policy")),
+            "expected Referrer-Policy error, got {err:?}"
+        );
+
+        let mut wrong_rp = HeaderMap::new();
+        wrong_rp.insert(X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+        wrong_rp.insert(CACHE_CONTROL, "no-store".parse().unwrap());
+        wrong_rp.insert(REFERRER_POLICY, "strict-origin".parse().unwrap());
+        let err = verify_security_headers(&wrong_rp).unwrap_err();
+        assert!(
+            matches!(&err, E2eError::Http(msg) if msg.contains("Referrer-Policy")),
+            "expected Referrer-Policy error, got {err:?}"
+        );
+
+        let mut dup_rp = HeaderMap::new();
+        dup_rp.insert(X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+        dup_rp.insert(CACHE_CONTROL, "no-store".parse().unwrap());
+        dup_rp.append(REFERRER_POLICY, "no-referrer".parse().unwrap());
+        dup_rp.append(REFERRER_POLICY, "origin".parse().unwrap());
+        let err = verify_security_headers(&dup_rp).unwrap_err();
+        assert!(
+            matches!(&err, E2eError::Http(msg) if msg.contains("Referrer-Policy")),
+            "expected Referrer-Policy error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn deserialize_strict_dto_accepts_canonical_and_rejects_unknown_fields() {
+        let health: HealthDto = deserialize_strict_dto(br#"{"status":"ok"}"#, "/healthz").unwrap();
+        assert_eq!(health.status, "ok");
+
+        let torrent_with_nulls = br#"{
+            "id":1,
+            "v1_hash":"0123456789abcdef0123456789abcdef01234567",
+            "v2_hash":null,
+            "magnet":"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "name":"alpha",
+            "total_size":8192,
+            "file_count":1,
+            "source":null,
+            "private":false,
+            "files_truncated":false,
+            "files_unknown":false,
+            "discovered_at":1700000000,
+            "files":null,
+            "stats":null
+        }"#;
+        let torrent: TorrentDto =
+            deserialize_strict_dto(torrent_with_nulls, "/v1/torrents").unwrap();
+        assert_eq!(torrent.id, 1);
+        assert!(torrent.files.is_none());
+
+        let stats_json = br#"{
+            "mode":"daemon",
+            "store":{"max_id":7,"torrent_count":7,"db_size_bytes":65536,"last_indexed_id":7,"derived_locked":false,"dirty_stats_entries":0,"dropped_stats_updates":0,"triage_cache_len":7,"in_flight_count":0},
+            "dht":{"packets_sent":1,"packets_received":2,"malformed_dropped":0,"rate_limited_dropped":0,"passive_announces_emitted":0,"passive_announces_dropped":0,"outbound_timeouts":0,"bep42_rekeys":0,"routing_nodes_v4":0,"routing_nodes_v6":0}
+        }"#;
+        let stats: StatsDto = deserialize_strict_dto(stats_json, "/v1/stats").unwrap();
+        assert_eq!(stats.mode, ServerMode::Daemon);
+
+        // Top-level unknown field
+        let err = deserialize_strict_dto::<HealthDto>(
+            br#"{"status":"ok","extra_top":true}"#,
+            "/healthz",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, E2eError::Http(msg) if msg.contains("extra_top")),
+            "expected extra_top path in error, got {err:?}"
+        );
+
+        // Nested unknown field in `dht`
+        let bad_stats = br#"{
+            "mode":"daemon",
+            "store":{"max_id":7,"torrent_count":7,"db_size_bytes":65536,"last_indexed_id":7,"derived_locked":false,"dirty_stats_entries":0,"dropped_stats_updates":0,"triage_cache_len":7,"in_flight_count":0},
+            "dht":{"packets_sent":1,"packets_received":2,"malformed_dropped":0,"rate_limited_dropped":0,"passive_announces_emitted":0,"passive_announces_dropped":0,"outbound_timeouts":0,"bep42_rekeys":0,"routing_nodes_v4":0,"routing_nodes_v6":0,"extra_field":1}
+        }"#;
+        let err = deserialize_strict_dto::<StatsDto>(bad_stats, "/v1/stats").unwrap_err();
+        assert!(
+            matches!(&err, E2eError::Http(msg) if msg.contains("dht.extra_field")),
+            "expected dht.extra_field path in error, got {err:?}"
+        );
+
+        // Nested unknown field inside array element `files[0].extra_file_field`
+        let bad_torrent = br#"{
+            "id":1,
+            "v1_hash":"0123456789abcdef0123456789abcdef01234567",
+            "v2_hash":null,
+            "magnet":"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "name":"alpha",
+            "total_size":8192,
+            "file_count":1,
+            "source":null,
+            "private":false,
+            "files_truncated":false,
+            "files_unknown":false,
+            "discovered_at":1700000000,
+            "files":[{"path":"a.txt","size":8192,"extra_file_field":42}]
+        }"#;
+        let err = deserialize_strict_dto::<TorrentDto>(bad_torrent, "/v1/torrents").unwrap_err();
+        assert!(
+            matches!(&err, E2eError::Http(msg) if msg.contains("files[0].extra_file_field")),
+            "expected files[0].extra_file_field path in error, got {err:?}"
+        );
     }
 }
