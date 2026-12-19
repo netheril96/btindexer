@@ -344,6 +344,7 @@ mod tests {
             stats: Arc::new(StubStats),
             health: Arc::new(ReadyHealth),
             shutdown_rx,
+            web_ui_dir: None,
         };
 
         let bound = ApiServer::bind(&ApiListeners::TcpOnly(loopback_zero()))
@@ -409,6 +410,7 @@ mod tests {
             stats: Arc::new(StubStats),
             health: Arc::new(ReadyHealth),
             shutdown_rx,
+            web_ui_dir: None,
         };
 
         let bound = ApiServer::bind(&ApiListeners::Both {

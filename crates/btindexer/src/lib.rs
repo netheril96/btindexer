@@ -12,6 +12,7 @@ pub mod server;
 #[cfg(unix)]
 pub mod uds;
 pub mod uds_client;
+pub mod web_ui;
 
 pub use api::{
     ApiSearchMode, ApiState, HealthService, LookupService, SearchQueryParams, ServiceFuture,
@@ -34,3 +35,4 @@ pub use server::{ApiServer, ApiServerHandle, BoundApiListeners};
 #[cfg(unix)]
 pub use uds::{UnixSocketGuard, bind_unix_listener};
 pub use uds_client::UdsClient;
+pub use web_ui::VerifiedWebUiDir;

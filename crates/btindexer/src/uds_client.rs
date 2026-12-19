@@ -740,9 +740,7 @@ mod tests {
                 },
             );
 
-            let search = Arc::new(MockSearch {
-                queries: Mutex::new(Vec::new()),
-            });
+            let search = Arc::new(MockSearch { queries: Mutex::new(Vec::new()) });
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let api_state = ApiState {
                 search: search.clone(),
@@ -750,6 +748,7 @@ mod tests {
                 stats: Arc::new(MockStats),
                 health: Arc::new(MockHealth),
                 shutdown_rx,
+                web_ui_dir: None,
             };
             let unix_cfg = UnixSocketConfig {
                 path: UnixSocketPath::parse(sock_path.to_str().expect("utf8")).expect("uds"),

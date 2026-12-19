@@ -11,24 +11,30 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{FromRequestParts, Path, Query, Request, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
+use axum::handler::HandlerWithoutStateExt as _;
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::get;
+use axum::routing::{any, get};
 use bt_search::{ParsedQuery, SearchEngine, SearchError, SearchMode, SearchRequest, SearchStream};
 use bt_store::TorrentWithStats;
 use futures_util::stream;
 use serde::Deserialize;
 use tokio::sync::watch;
+use tower_http::services::ServeDir;
 
 use crate::cli::{LookupHash, parse_lookup_hash};
 use crate::dto::{ApiErrorDto, HealthDto, StatsDto, TorrentDto};
 use crate::error::{ApiError, LookupError};
 use crate::metrics::{CONTENT_TYPE_PROMETHEUS, render_prometheus_metrics};
+use crate::web_ui::VerifiedWebUiDir;
 
 const CONTENT_TYPE_NDJSON: &str = "application/x-ndjson";
+const WEB_UI_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 const STREAM_ERROR_NDJSON: &[u8] = br#"{"error":"search stream failed","code":"stream_error"}
 "#;
 
@@ -69,6 +75,8 @@ pub struct ApiState {
     pub health: Arc<dyn HealthService>,
     /// Server shutdown signal observed by streaming handlers to cancel active scans promptly.
     pub shutdown_rx: watch::Receiver<bool>,
+    /// Verified static web UI directory, if enabled.
+    pub web_ui_dir: Option<VerifiedWebUiDir>,
 }
 
 /// Search execution strategy query parameter for `GET /v1/search`.
@@ -158,11 +166,55 @@ fn internal_error_response() -> Response {
     )
 }
 
+fn classify_request_path(path: &str) -> (bool, bool, bool) {
+    let is_assets_path = path.starts_with("/assets/");
+    if path.ends_with('/') {
+        return (is_assets_path, true, false);
+    }
+    let last_segment = path.rsplit('/').next().unwrap_or("");
+    let ext = last_segment.rsplit_once('.').map(|(_, ext)| ext);
+    let implies_html = ext.is_some_and(|e| {
+        e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm")
+    });
+    let implies_svg = ext.is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+    (is_assets_path, implies_html, implies_svg)
+}
+
 async fn security_headers_middleware(request: Request, next: Next) -> Response {
+    let (is_assets_path, path_implies_html, path_implies_svg) =
+        classify_request_path(request.uri().path());
     let mut response = next.run(request).await;
+    let status = response.status();
+    let (is_html, is_svg) = match response.headers().get(CONTENT_TYPE) {
+        Some(val) => val.to_str().ok().map_or((false, false), |ct| {
+            let media_type = ct.split(';').next().unwrap_or("").trim();
+            (
+                media_type.eq_ignore_ascii_case("text/html"),
+                media_type.eq_ignore_ascii_case("image/svg+xml"),
+            )
+        }),
+        None if status == StatusCode::NOT_MODIFIED => (path_implies_html, path_implies_svg),
+        None => (false, false),
+    };
+
     let headers = response.headers_mut();
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    if is_html || is_svg {
+        headers.insert(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(WEB_UI_CSP),
+        );
+    }
+    let cache_control = if is_assets_path
+        && !is_html
+        && (status.is_success() || status == StatusCode::NOT_MODIFIED)
+    {
+        HeaderValue::from_static("public, max-age=31536000, immutable")
+    } else {
+        HeaderValue::from_static("no-store")
+    };
+    headers.insert(CACHE_CONTROL, cache_control);
     response
 }
 
@@ -375,15 +427,30 @@ async fn healthz_handler(State(state): State<ApiState>) -> Response {
     }
 }
 
-/// Constructs the `axum` 0.8 HTTP API [`Router`] with security headers and JSON error fallbacks.
+/// Constructs the `axum` 0.8 HTTP API [`Router`] with security headers, optional static web UI
+/// serving on `/`, and JSON error fallbacks.
 pub fn build_router(state: ApiState) -> Router {
-    Router::new()
+    let base = Router::new()
         .route("/v1/search", get(search_handler))
         .route("/v1/torrents/{hash}", get(lookup_torrent_handler))
         .route("/v1/stats", get(stats_handler))
+        .route("/v1", any(not_found_handler))
+        .route("/v1/", any(not_found_handler))
+        .route("/v1/{*rest}", any(not_found_handler))
         .route("/metrics", get(metrics_handler))
-        .route("/healthz", get(healthz_handler))
-        .fallback(not_found_handler)
+        .route("/healthz", get(healthz_handler));
+
+    let router = match state.web_ui_dir {
+        Some(ref verified) => {
+            let serve_dir = ServeDir::new(verified.as_path())
+                .append_index_html_on_directories(true)
+                .not_found_service(not_found_handler.into_service());
+            base.fallback_service(serve_dir)
+        }
+        None => base.fallback(not_found_handler),
+    };
+
+    router
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
 }
@@ -598,9 +665,21 @@ mod tests {
                 stats,
                 health,
                 shutdown_rx,
+                web_ui_dir: None,
             },
             shutdown_tx,
         )
+    }
+
+    fn test_state_with_web_ui(web_ui_dir: Option<VerifiedWebUiDir>) -> ApiState {
+        let (mut state, _tx) = test_state(
+            Arc::new(FakeSearch::with_hits(Vec::new())),
+            Arc::new(FakeLookup::new(Ok(None))),
+            Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
+            Arc::new(FakeHealth { healthy: true }),
+        );
+        state.web_ui_dir = web_ui_dir;
+        state
     }
 
     fn assert_security_headers(response: &Response) {
@@ -610,6 +689,13 @@ mod tests {
                 .get(X_CONTENT_TYPE_OPTIONS)
                 .and_then(|v| v.to_str().ok()),
             Some("nosniff")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
         );
         assert_eq!(
             response
@@ -1178,5 +1264,304 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), stream_dropped.notified())
             .await
             .expect("search sender closed promptly after client disconnect");
+    }
+
+    #[tokio::test]
+    async fn web_ui_serves_html_svg_and_immutable_assets_with_csp_and_cache_headers() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let web_ui = tmp.path().join("webui");
+        std::fs::create_dir_all(web_ui.join("assets")).expect("create assets");
+        std::fs::write(web_ui.join("index.html"), "<!doctype html><title>UI</title>")
+            .expect("index.html");
+        std::fs::write(web_ui.join("favicon.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\"/>")
+            .expect("favicon.svg");
+        std::fs::write(web_ui.join("assets/app-abc123.js"), "console.log('ok');")
+            .expect("app.js");
+        std::fs::write(web_ui.join("assets/sneaky.html"), "<h1>sneaky</h1>")
+            .expect("sneaky.html");
+
+        let verified =
+            VerifiedWebUiDir::open_existing(&web_ui, &[], tmp.path()).expect("verified webui");
+        let router = || build_router(test_state_with_web_ui(Some(verified.clone())));
+
+        // GET / -> 200 index.html + CSP + Referrer-Policy + no-store + nosniff
+        let root_get = send_get(router(), "/").await;
+        assert_eq!(root_get.status(), StatusCode::OK);
+        assert_security_headers(&root_get);
+        assert_eq!(
+            root_get
+                .headers()
+                .get(CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some(WEB_UI_CSP)
+        );
+        assert!(response_text(root_get).await.contains("<title>UI</title>"));
+
+        // HEAD / -> 200 + CSP + Referrer-Policy + empty body
+        let root_head = send_method(router(), axum::http::Method::HEAD, "/").await;
+        assert_eq!(root_head.status(), StatusCode::OK);
+        assert_security_headers(&root_head);
+        assert_eq!(
+            root_head
+                .headers()
+                .get(CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some(WEB_UI_CSP)
+        );
+        assert_eq!(response_text(root_head).await, "");
+
+        // GET /favicon.svg -> 200 image/svg+xml + CSP + Referrer-Policy + no-store
+        let svg_get = send_get(router(), "/favicon.svg").await;
+        assert_eq!(svg_get.status(), StatusCode::OK);
+        assert_security_headers(&svg_get);
+        assert!(
+            svg_get
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("image/svg+xml"))
+        );
+        assert_eq!(
+            svg_get
+                .headers()
+                .get(CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some(WEB_UI_CSP)
+        );
+
+        // GET /assets/app-abc123.js -> 200 + immutable Cache-Control + nosniff + Referrer-Policy
+        let js_get = send_get(router(), "/assets/app-abc123.js").await;
+        assert_eq!(js_get.status(), StatusCode::OK);
+        assert_eq!(
+            js_get
+                .headers()
+                .get(X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            js_get
+                .headers()
+                .get(REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert_eq!(
+            js_get
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+        assert!(js_get.headers().get(CONTENT_SECURITY_POLICY).is_none());
+
+        // GET /assets/sneaky.html -> 200 + no-store + CSP (!is_html guard)
+        let sneaky_get = send_get(router(), "/assets/sneaky.html").await;
+        assert_eq!(sneaky_get.status(), StatusCode::OK);
+        assert_security_headers(&sneaky_get);
+        assert_eq!(
+            sneaky_get
+                .headers()
+                .get(CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some(WEB_UI_CSP)
+        );
+    }
+
+    #[tokio::test]
+    async fn web_ui_error_fallbacks_methods_traversal_and_disabled_mode() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        std::fs::write(tmp.path().join("secret.txt"), "top-secret").expect("secret.txt");
+        let web_ui = tmp.path().join("webui");
+        std::fs::create_dir_all(&web_ui).expect("create webui");
+        std::fs::write(web_ui.join("index.html"), "<!doctype html><h1>ok</h1>")
+            .expect("index.html");
+
+        let verified =
+            VerifiedWebUiDir::open_existing(&web_ui, &[], tmp.path()).expect("verified webui");
+        let router = || build_router(test_state_with_web_ui(Some(verified.clone())));
+
+        // Missing asset and /v1* catch-alls return JSON 404 ApiErrorDto with no-store.
+        for (method, uri) in [
+            (axum::http::Method::GET, "/assets/missing.js"),
+            (axum::http::Method::GET, "/v1"),
+            (axum::http::Method::GET, "/v1/"),
+            (axum::http::Method::POST, "/v1/"),
+            (axum::http::Method::GET, "/v1/unknown"),
+            (axum::http::Method::POST, "/v1/unknown"),
+        ] {
+            let resp = send_method(router(), method.clone(), uri).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+            assert_security_headers(&resp);
+            let dto: ApiErrorDto =
+                serde_json::from_str(&response_text(resp).await).expect("ApiErrorDto json");
+            assert_eq!(dto.code, "not_found", "{method} {uri}");
+        }
+
+        // POST /v1/search and POST / -> 405 Method Not Allowed with security headers
+        for uri in ["/v1/search", "/"] {
+            let resp = send_method(router(), axum::http::Method::POST, uri).await;
+            assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "POST {uri}");
+            assert_security_headers(&resp);
+        }
+
+        // Path traversal never serves outside secret.txt (returns 400 or JSON 404)
+        for uri in ["/../secret.txt", "/%2e%2e/secret.txt"] {
+            let resp = send_get(router(), uri).await;
+            assert!(
+                matches!(resp.status(), StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND),
+                "unexpected status for traversal {uri}: {}",
+                resp.status()
+            );
+            assert_security_headers(&resp);
+            let body = response_text(resp).await;
+            assert!(!body.contains("top-secret"), "traversal leaked secret on {uri}");
+        }
+
+        // web_ui_dir: None -> GET / returns JSON 404 ApiErrorDto
+        let no_ui_resp = send_get(build_router(test_state_with_web_ui(None)), "/").await;
+        assert_eq!(no_ui_resp.status(), StatusCode::NOT_FOUND);
+        assert_security_headers(&no_ui_resp);
+        let dto: ApiErrorDto =
+            serde_json::from_str(&response_text(no_ui_resp).await).expect("ApiErrorDto json");
+        assert_eq!(dto.code, "not_found");
+    }
+
+    #[tokio::test]
+    async fn web_ui_304_not_modified_preserves_csp_and_cache_policy() {
+        use axum::http::header::{IF_MODIFIED_SINCE, LAST_MODIFIED};
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let web_ui = tmp.path().join("webui");
+        std::fs::create_dir_all(web_ui.join("assets")).expect("create assets");
+        std::fs::write(web_ui.join("index.html"), "<!doctype html><h1>root</h1>")
+            .expect("index.html");
+        std::fs::write(web_ui.join("assets/app-abc123.js"), "console.log('ok');")
+            .expect("app.js");
+        std::fs::write(web_ui.join("assets/sneaky.html"), "<h1>sneaky</h1>")
+            .expect("sneaky.html");
+        std::fs::write(
+            web_ui.join("assets/icon.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+        )
+        .expect("icon.svg");
+
+        let verified =
+            VerifiedWebUiDir::open_existing(&web_ui, &[], tmp.path()).expect("verified webui");
+        let router = || build_router(test_state_with_web_ui(Some(verified.clone())));
+
+        let send_304 = |uri: &str| {
+            let r1 = router();
+            let r2 = router();
+            let uri_owned = uri.to_owned();
+            async move {
+                let first = send_get(r1, &uri_owned).await;
+                assert_eq!(first.status(), StatusCode::OK);
+                let lm = first
+                    .headers()
+                    .get(LAST_MODIFIED)
+                    .expect("Last-Modified")
+                    .to_str()
+                    .expect("utf8")
+                    .to_owned();
+                let req = Request::builder()
+                    .method(axum::http::Method::GET)
+                    .uri(&uri_owned)
+                    .header(IF_MODIFIED_SINCE, lm)
+                    .body(Body::empty())
+                    .expect("request");
+                (first, r2.oneshot(req).await.expect("response"))
+            }
+        };
+
+        // 1. /assets/app-abc123.js -> 304 + immutable, no CSP
+        let (_, js_304) = send_304("/assets/app-abc123.js").await;
+        assert_eq!(js_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            js_304.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+        assert!(js_304.headers().get(CONTENT_SECURITY_POLICY).is_none());
+
+        // 2. /assets/sneaky.html -> 304 + no-store + CSP
+        let (_, html_304) = send_304("/assets/sneaky.html").await;
+        assert_eq!(html_304.status(), StatusCode::NOT_MODIFIED);
+        assert_security_headers(&html_304);
+        assert_eq!(
+            html_304.headers().get(CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()),
+            Some(WEB_UI_CSP)
+        );
+
+        // 3. /assets/icon.svg -> 200 & 304 + CSP + immutable
+        let (svg_200, svg_304) = send_304("/assets/icon.svg").await;
+        for resp in [&svg_200, &svg_304] {
+            assert_eq!(
+                resp.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+                Some("public, max-age=31536000, immutable")
+            );
+            assert_eq!(
+                resp.headers().get(CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()),
+                Some(WEB_UI_CSP)
+            );
+        }
+        assert_eq!(svg_304.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[tokio::test]
+    async fn web_ui_directory_handling_and_v1_shadow_precedence() {
+        use axum::http::header::LOCATION;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let web_ui = tmp.path().join("webui");
+        std::fs::create_dir_all(web_ui.join("assets")).expect("create assets");
+        std::fs::create_dir_all(web_ui.join("sub")).expect("create sub");
+        std::fs::create_dir_all(web_ui.join("v1")).expect("create v1");
+        std::fs::write(web_ui.join("index.html"), "<!doctype html><h1>root</h1>")
+            .expect("index.html");
+        std::fs::write(web_ui.join("sub/index.html"), "<!doctype html><h1>sub</h1>")
+            .expect("sub/index.html");
+        std::fs::write(web_ui.join("v1/shadow.txt"), "should never be served")
+            .expect("v1/shadow.txt");
+
+        let verified =
+            VerifiedWebUiDir::open_existing(&web_ui, &[], tmp.path()).expect("verified webui");
+        let router = || build_router(test_state_with_web_ui(Some(verified.clone())));
+
+        // 1. /assets/ without index.html -> JSON 404 + no-store
+        let assets_dir = send_get(router(), "/assets/").await;
+        assert_eq!(assets_dir.status(), StatusCode::NOT_FOUND);
+        assert_security_headers(&assets_dir);
+        let assets_dto: ApiErrorDto =
+            serde_json::from_str(&response_text(assets_dir).await).expect("ApiErrorDto");
+        assert_eq!(assets_dto.code, "not_found");
+
+        // 2. /sub/ with sub/index.html -> 200 + CSP + no-store
+        let sub_slash = send_get(router(), "/sub/").await;
+        assert_eq!(sub_slash.status(), StatusCode::OK);
+        assert_security_headers(&sub_slash);
+        assert_eq!(
+            sub_slash
+                .headers()
+                .get(CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some(WEB_UI_CSP)
+        );
+
+        // 3. /sub -> 307 redirect to /sub/ + no-store
+        let sub_no_slash = send_get(router(), "/sub").await;
+        assert_eq!(sub_no_slash.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_security_headers(&sub_no_slash);
+        assert_eq!(
+            sub_no_slash.headers().get(LOCATION).and_then(|v| v.to_str().ok()),
+            Some("/sub/")
+        );
+
+        // 4. /v1/* route precedence beats colliding v1/shadow.txt in web_ui_dir
+        let v1_shadow = send_get(router(), "/v1/shadow.txt").await;
+        assert_eq!(v1_shadow.status(), StatusCode::NOT_FOUND);
+        assert_security_headers(&v1_shadow);
+        let shadow_dto: ApiErrorDto =
+            serde_json::from_str(&response_text(v1_shadow).await).expect("ApiErrorDto");
+        assert_eq!(shadow_dto.code, "not_found");
     }
 }

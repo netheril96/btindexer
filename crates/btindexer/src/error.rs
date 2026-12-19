@@ -208,6 +208,15 @@ pub enum ApiError {
         source: io::Error,
     },
 
+    /// Invalid, unreadable, or conflicting static web UI directory.
+    #[error("invalid web UI directory '{}': {reason}", path.display())]
+    WebUiDir {
+        /// Target web UI directory path.
+        path: PathBuf,
+        /// Validation or filesystem error description.
+        reason: String,
+    },
+
     /// Underlying storage error during an API service check or snapshot.
     #[error("API storage error: {0}")]
     Store(#[from] StoreError),
@@ -305,6 +314,12 @@ mod tests {
 
         let busy_search = AppError::Search(SearchError::TooManyConcurrentSearches);
         assert_eq!(busy_search.exit_code_u8(), 1);
+
+        let web_ui_err = AppError::Api(ApiError::WebUiDir {
+            path: PathBuf::from("/srv/webui"),
+            reason: "missing index.html".to_owned(),
+        });
+        assert_eq!(web_ui_err.exit_code_u8(), 1);
 
         assert!(matches!(
             LookupError::from(StoreError::Cancelled),

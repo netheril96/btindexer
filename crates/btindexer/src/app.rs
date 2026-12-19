@@ -1226,6 +1226,7 @@ async fn run_serve_search_only_with_shutdown<F: Future<Output = &'static str>>(
         }),
         health: Arc::new(ReadOnlyHealthService { store }),
         shutdown_rx,
+        web_ui_dir: None,
     };
 
     let api_handle = ApiServer::serve(bound, state, shutdown_tx);
@@ -1443,6 +1444,7 @@ fn start_daemon_api(
             store: Arc::clone(store),
         }),
         shutdown_rx,
+        web_ui_dir: None,
     };
     Some(ApiServer::serve(bound, state, shutdown_tx))
 }
