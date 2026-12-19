@@ -6,15 +6,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use bt_config::{LoadOutcome, LogLevel, LoggingConfigResolved, StorageConfigResolved};
+use bt_config::{ConfigSource, LogLevel, LoggingConfigResolved, StorageConfigResolved};
 use bt_protocol::infohash::InfoHashV1;
 use bt_store::{DeferredBulkStore, TorrentStore, validate_spool_parent_dir};
 use btindexer_import_bitmagnet::{
-    BitmagnetSource, Cli, CopyPartitionedSource, DeferredImportSink, DryRunSink, ExecutionPlan,
-    ImportError, ImportRunOptions, ImportSink, LiveImportSink, PgConnConfig, PgConnTarget,
-    PostgresBitmagnetSource, RequestedStrategy, TransformOptions, connect_verified_client,
-    redact_dsn, report_exit_code, resolve_execution_plan, resolve_pg_config, run_import,
-    write_report,
+    BitmagnetSource, Cli, CliEnv, CopyPartitionedSource, DeferredImportSink, DryRunSink,
+    ExecutionPlan, ImportError, ImportRunOptions, ImportSink, LiveImportSink, PgConnConfig,
+    PgConnTarget, PostgresBitmagnetSource, RequestedStrategy, TransformOptions,
+    connect_verified_client, load_config_with_env, redact_dsn, report_exit_code,
+    resolve_execution_plan, resolve_pg_config, run_import, write_report,
 };
 use clap::Parser as _;
 use tokio::sync::watch;
@@ -42,10 +42,25 @@ fn init_logging(cfg: LoggingConfigResolved) {
     }
 }
 
-fn load_config(config_path: Option<&Path>) -> Result<LoadOutcome, ImportError> {
-    match config_path {
-        Some(path) => bt_config::load_from_file(path).map_err(ImportError::from),
-        None => bt_config::load_from_str("").map_err(ImportError::from),
+fn log_config_source(source: &ConfigSource) {
+    match source {
+        ConfigSource::Explicit(path) => {
+            tracing::info!(source = "explicit", path = %path.display(), "resolved configuration");
+        }
+        ConfigSource::EnvVar(path) => {
+            tracing::info!(
+                source = "env",
+                env_var = bt_config::CONFIG_ENV_VAR,
+                path = %path.display(),
+                "resolved configuration"
+            );
+        }
+        ConfigSource::Discovered(path) => {
+            tracing::info!(source = "discovered", path = %path.display(), "resolved configuration");
+        }
+        ConfigSource::BuiltinDefaults => {
+            tracing::info!(source = "builtin_defaults", "resolved configuration");
+        }
     }
 }
 
@@ -216,15 +231,22 @@ async fn open_source(
     }
 }
 
-async fn run_inner() -> Result<ExitCode, ImportError> {
-    let validated = Cli::parse().validate()?;
-    let load_outcome = load_config(validated.cli().config.as_deref())?;
+fn init_and_load_config(config_path: Option<&Path>) -> Result<bt_config::ResolvedConfig, ImportError> {
+    let (load_outcome, config_source) =
+        load_config_with_env(config_path, &CliEnv::from_process())?;
     let cfg = load_outcome.config;
 
     init_logging(cfg.logging);
+    log_config_source(&config_source);
     for warning in &load_outcome.host.warnings {
         tracing::warn!(warning = %warning, "host probe warning while loading config");
     }
+    Ok(cfg)
+}
+
+async fn run_inner() -> Result<ExitCode, ImportError> {
+    let validated = Cli::parse().validate()?;
+    let cfg = init_and_load_config(validated.cli().config.as_deref())?;
 
     let resolved_temp_dir = resolve_validated_temp_dir(&validated, &cfg.storage)?;
     let cli_ref = validated.cli();

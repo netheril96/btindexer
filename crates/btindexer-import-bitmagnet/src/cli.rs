@@ -1,8 +1,10 @@
 //! Command-line argument definition, algebraic execution plan, and cross-validation.
 
+use std::ffi::OsString;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use bt_config::{ConfigSource, LoadOutcome, SysHostProbe};
 use bt_protocol::infohash::InfoHashV1;
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -56,7 +58,7 @@ pub enum ReportFormat {
 #[command(name = "btindexer-import-bitmagnet", version, about)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Cli {
-    /// Path to a `btindexer` `.textproto` configuration file (defaults to auto-tuned defaults).
+    /// Path to a `btindexer` `.textproto` configuration file (falls back to `BTINDEXER_CONFIG`, `$XDG_CONFIG_HOME`/`$HOME`, `/etc/btindexer/btindexer.textproto`, or auto-tuned defaults).
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
@@ -210,6 +212,64 @@ pub enum ExecutionPlan {
         /// Power-of-two bucket count in `1..=256`.
         buckets: CopyBuckets,
     },
+}
+
+/// Process environment inputs consulted during `btindexer-import-bitmagnet` config discovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliEnv {
+    /// Override path from `BTINDEXER_CONFIG`.
+    pub btindexer_config: Option<OsString>,
+    /// User config root from `XDG_CONFIG_HOME`.
+    pub xdg_config_home: Option<OsString>,
+    /// User home directory from `HOME`.
+    pub home: Option<OsString>,
+    /// System-wide fallback path (defaults to [`bt_config::SYSTEM_CONFIG_PATH`] in production).
+    pub system_config_path: Option<PathBuf>,
+}
+
+impl CliEnv {
+    /// Captures discovery environment variables and [`bt_config::SYSTEM_CONFIG_PATH`] from the process.
+    #[must_use]
+    pub fn from_process() -> Self {
+        Self {
+            btindexer_config: std::env::var_os(bt_config::CONFIG_ENV_VAR),
+            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME"),
+            home: std::env::var_os("HOME"),
+            system_config_path: Some(PathBuf::from(bt_config::SYSTEM_CONFIG_PATH)),
+        }
+    }
+
+    /// Returns an empty environment with no overrides, user directories, or system path.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+}
+
+/// Resolves and loads `btindexer` configuration using the standard discovery cascade:
+/// `--config` -> `BTINDEXER_CONFIG` -> `$XDG_CONFIG_HOME` / `$HOME` -> system path -> defaults.
+///
+/// # Errors
+///
+/// Returns [`ImportError::Config`] if an explicit/env config fails to load, a discovered
+/// candidate fails validation/reading, or defaults fail to resolve.
+pub fn load_config_with_env(
+    config_path: Option<&Path>,
+    env: &CliEnv,
+) -> Result<(LoadOutcome, ConfigSource), ImportError> {
+    let candidates = bt_config::default_config_candidates_with_system(
+        env.xdg_config_home.as_deref(),
+        env.home.as_deref(),
+        env.system_config_path.as_deref(),
+    );
+
+    bt_config::load_with_default_paths_and_probe(
+        config_path,
+        env.btindexer_config.as_deref(),
+        &candidates,
+        &SysHostProbe::new(),
+    )
+    .map_err(ImportError::from)
 }
 
 /// Cross-validated CLI arguments guaranteed free of contradictory flags and invalid bounds.
@@ -671,5 +731,153 @@ mod tests {
         .validate()
         .expect("keyset + defer-derived + temp-dir validates");
         assert!(keyset_defer.cli().defer_derived);
+    }
+
+    fn write_test_cfg(root: &Path, rel: &str, data_dir_name: &str) -> (PathBuf, PathBuf) {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        let data_dir = root.join(data_dir_name);
+        std::fs::write(
+            &path,
+            format!("storage {{\n  data_dir: {:?}\n}}\n", data_dir.to_string_lossy()),
+        )
+        .expect("write cfg");
+        (path, data_dir)
+    }
+
+    #[test]
+    fn cli_env_config_discovery_precedence() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let (explicit_cfg, explicit_data) =
+            write_test_cfg(dir.path(), "explicit.textproto", "explicit_data");
+        let (env_cfg, env_data) = write_test_cfg(dir.path(), "env.textproto", "env_data");
+        let (xdg_cfg, xdg_data) = write_test_cfg(
+            dir.path(),
+            "xdg/btindexer/btindexer.textproto",
+            "xdg_data",
+        );
+        let (home_cfg, home_data) = write_test_cfg(
+            dir.path(),
+            "home/.config/btindexer/btindexer.textproto",
+            "home_data",
+        );
+        let (sys_cfg, sys_data) = write_test_cfg(dir.path(), "sys.textproto", "sys_data");
+
+        let xdg_root = xdg_cfg.parent().unwrap().parent().unwrap().to_path_buf();
+        let home_root = home_cfg
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+
+        let full_env = CliEnv {
+            btindexer_config: Some(env_cfg.as_os_str().to_os_string()),
+            xdg_config_home: Some(xdg_root.as_os_str().to_os_string()),
+            home: Some(home_root.as_os_str().to_os_string()),
+            system_config_path: Some(sys_cfg.clone()),
+        };
+
+        // 1. Explicit --config overrides BTINDEXER_CONFIG, XDG, HOME, and system config.
+        let (outcome, src) = load_config_with_env(Some(&explicit_cfg), &full_env).expect("explicit");
+        assert_eq!(src, ConfigSource::Explicit(explicit_cfg));
+        assert_eq!(outcome.config.storage.data_dir, explicit_data);
+
+        // 2. BTINDEXER_CONFIG overrides XDG, HOME, and system config.
+        let (outcome, src) = load_config_with_env(None, &full_env).expect("env var");
+        assert_eq!(src, ConfigSource::EnvVar(env_cfg));
+        assert_eq!(outcome.config.storage.data_dir, env_data);
+
+        // 3. Empty BTINDEXER_CONFIG ("") falls through to XDG_CONFIG_HOME.
+        let (outcome, src) = load_config_with_env(
+            None,
+            &CliEnv {
+                btindexer_config: Some(OsString::new()),
+                xdg_config_home: Some(xdg_root.as_os_str().to_os_string()),
+                home: Some(home_root.as_os_str().to_os_string()),
+                system_config_path: Some(sys_cfg.clone()),
+            },
+        )
+        .expect("xdg discovery");
+        assert_eq!(src, ConfigSource::Discovered(xdg_cfg));
+        assert_eq!(outcome.config.storage.data_dir, xdg_data);
+
+        // 4. Without XDG_CONFIG_HOME, HOME/.config/btindexer/btindexer.textproto is discovered.
+        let (outcome, src) = load_config_with_env(
+            None,
+            &CliEnv {
+                btindexer_config: None,
+                xdg_config_home: None,
+                home: Some(home_root.as_os_str().to_os_string()),
+                system_config_path: Some(sys_cfg.clone()),
+            },
+        )
+        .expect("home discovery");
+        assert_eq!(src, ConfigSource::Discovered(home_cfg));
+        assert_eq!(outcome.config.storage.data_dir, home_data);
+
+        // 5. Without user config, system config path is discovered.
+        let (outcome, src) = load_config_with_env(
+            None,
+            &CliEnv {
+                btindexer_config: None,
+                xdg_config_home: None,
+                home: None,
+                system_config_path: Some(sys_cfg.clone()),
+            },
+        )
+        .expect("system discovery");
+        assert_eq!(src, ConfigSource::Discovered(sys_cfg));
+        assert_eq!(outcome.config.storage.data_dir, sys_data);
+
+        // 6. Empty env falls back to BuiltinDefaults.
+        let (outcome, src) =
+            load_config_with_env(None, &CliEnv::empty()).expect("builtin defaults");
+        assert_eq!(src, ConfigSource::BuiltinDefaults);
+        assert_eq!(
+            outcome.config.storage.data_dir,
+            PathBuf::from(bt_config::DEFAULT_DATA_DIR)
+        );
+    }
+
+    #[test]
+    fn cli_env_invalid_btindexer_config_fails_fast_and_from_process_sets_system_path() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let (xdg_cfg, _) = write_test_cfg(
+            dir.path(),
+            "xdg/btindexer/btindexer.textproto",
+            "xdg_data",
+        );
+        let bad_cfg = dir.path().join("bad.textproto");
+        std::fs::write(&bad_cfg, "unknown_field: 1\n").expect("write bad cfg");
+        let xdg_root = xdg_cfg.parent().unwrap().parent().unwrap().to_path_buf();
+
+        for bad_env in [
+            dir.path().join("missing_env.textproto").into_os_string(),
+            bad_cfg.into_os_string(),
+            OsString::from("   "),
+        ] {
+            let err = load_config_with_env(
+                None,
+                &CliEnv {
+                    btindexer_config: Some(bad_env),
+                    xdg_config_home: Some(xdg_root.as_os_str().to_os_string()),
+                    home: None,
+                    system_config_path: None,
+                },
+            )
+            .expect_err("missing/invalid/whitespace BTINDEXER_CONFIG must fail fast");
+            assert_eq!(err.exit_code_u8(), 2);
+            assert!(matches!(err, ImportError::Config(_)));
+        }
+
+        assert_eq!(
+            CliEnv::from_process().system_config_path,
+            Some(PathBuf::from(bt_config::SYSTEM_CONFIG_PATH))
+        );
     }
 }

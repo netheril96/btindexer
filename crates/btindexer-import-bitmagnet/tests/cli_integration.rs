@@ -24,6 +24,14 @@ fn write_config(dir: &Path, data_dir: &Path) -> std::path::PathBuf {
     cfg_path
 }
 
+fn isolated_bin_cmd() -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.env_remove("BTINDEXER_CONFIG")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("HOME");
+    cmd
+}
+
 #[test]
 fn bin_contradictory_flags_exit_2() {
     let cases: &[&[&str]] = &[
@@ -54,7 +62,7 @@ fn bin_contradictory_flags_exit_2() {
     ];
 
     for args in cases {
-        let out = Command::new(BIN).args(*args).output().expect("run bin");
+        let out = isolated_bin_cmd().args(*args).output().expect("run bin");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
             out.status.code(),
@@ -77,7 +85,7 @@ fn bin_invalid_and_missing_config_in_path_with_spaces_exit_2_without_creating_st
     let bad_cfg = dir.path().join("bad config.textproto");
     fs::write(&bad_cfg, "unknown_field: 123\n").expect("write bad config");
 
-    let out_bad = Command::new(BIN)
+    let out_bad = isolated_bin_cmd()
         .arg("--config")
         .arg(&bad_cfg)
         .output()
@@ -87,7 +95,7 @@ fn bin_invalid_and_missing_config_in_path_with_spaces_exit_2_without_creating_st
     assert!(!data_dir.join("derived").exists());
 
     let missing_cfg = dir.path().join("missing config.textproto");
-    let out_missing = Command::new(BIN)
+    let out_missing = isolated_bin_cmd()
         .arg("--config")
         .arg(&missing_cfg)
         .output()
@@ -107,7 +115,7 @@ fn bin_unreachable_postgres_exits_1_without_creating_store_files() {
     let port = listener.local_addr().expect("local addr").port();
     drop(listener);
 
-    let out = Command::new(BIN)
+    let out = isolated_bin_cmd()
         .arg("--config")
         .arg(&cfg_path)
         .args([
@@ -143,7 +151,7 @@ fn bin_unreachable_postgres_exits_1_without_creating_store_files() {
 
 #[test]
 fn bin_help_and_version_exit_0() {
-    let help = Command::new(BIN).arg("--help").output().expect("help");
+    let help = isolated_bin_cmd().arg("--help").output().expect("help");
     assert_eq!(help.status.code(), Some(0));
     let help_text = String::from_utf8_lossy(&help.stdout);
     assert!(help_text.contains("--strategy"));
@@ -153,8 +161,9 @@ fn bin_help_and_version_exit_0() {
     assert!(help_text.contains("--temp-dir"));
     assert!(help_text.contains("--defer-derived"));
     assert!(help_text.contains("copy-partitioned"));
+    assert!(help_text.contains("BTINDEXER_CONFIG"));
 
-    let ver = Command::new(BIN)
+    let ver = isolated_bin_cmd()
         .arg("--version")
         .output()
         .expect("version");
@@ -193,7 +202,7 @@ fn bin_temp_dir_collision_exits_2_before_connecting_to_postgres() {
             vec!["--strategy", "copy-partitioned"],
             vec!["--defer-derived"],
         ] {
-            let mut cmd = Command::new(BIN);
+            let mut cmd = isolated_bin_cmd();
             cmd.arg("--config")
                 .arg(&cfg_path)
                 .args(&mode_args)
@@ -220,4 +229,97 @@ fn bin_temp_dir_collision_exits_2_before_connecting_to_postgres() {
             );
         }
     }
+}
+
+#[test]
+fn bin_btindexer_config_env_discovery_and_cli_override() {
+    let dir = temp_dir_with_spaces("btindexer import env cfg ");
+    let data_dir = dir.path().join("store data");
+    fs::create_dir_all(&data_dir).expect("mkdir");
+    let valid_cfg = write_config(dir.path(), &data_dir);
+    let bad_cfg = dir.path().join("bad env config.textproto");
+    fs::write(&bad_cfg, "unknown_field: 123\n").expect("write bad cfg");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port_str = listener.local_addr().expect("local addr").port().to_string();
+    drop(listener);
+
+    // 1. Invalid BTINDEXER_CONFIG without --config exits 2 before connecting to PostgreSQL.
+    let out_bad_env = isolated_bin_cmd()
+        .env("BTINDEXER_CONFIG", &bad_cfg)
+        .args([
+            "--pg-host",
+            "127.0.0.1",
+            "--pg-port",
+            &port_str,
+            "--pg-ssl-mode",
+            "disable",
+        ])
+        .output()
+        .expect("run bin");
+    assert_eq!(out_bad_env.status.code(), Some(2));
+    assert!(!data_dir.join("metadata.db").exists());
+
+    // 2. Missing/whitespace BTINDEXER_CONFIG without --config exits 2.
+    let out_ws_env = isolated_bin_cmd()
+        .env("BTINDEXER_CONFIG", "   ")
+        .output()
+        .expect("run bin");
+    assert_eq!(out_ws_env.status.code(), Some(2));
+
+    // 3. Explicit --config overrides invalid BTINDEXER_CONFIG and reaches PG connection (exit 1).
+    let out_override = isolated_bin_cmd()
+        .env("BTINDEXER_CONFIG", &bad_cfg)
+        .arg("--config")
+        .arg(&valid_cfg)
+        .args([
+            "--pg-host",
+            "127.0.0.1",
+            "--pg-port",
+            &port_str,
+            "--pg-ssl-mode",
+            "disable",
+        ])
+        .output()
+        .expect("run bin");
+    assert_eq!(
+        out_override.status.code(),
+        Some(1),
+        "expected exit 1 on PG connect after --config override, stderr: {}",
+        String::from_utf8_lossy(&out_override.stderr)
+    );
+    assert!(!data_dir.join("metadata.db").exists());
+
+    // 4. Valid BTINDEXER_CONFIG without --config loads cleanly and reaches PG connection (exit 1).
+    let out_valid_env = isolated_bin_cmd()
+        .env("BTINDEXER_CONFIG", &valid_cfg)
+        .args([
+            "--pg-host",
+            "127.0.0.1",
+            "--pg-port",
+            &port_str,
+            "--pg-ssl-mode",
+            "disable",
+        ])
+        .output()
+        .expect("run bin");
+    assert_eq!(
+        out_valid_env.status.code(),
+        Some(1),
+        "expected exit 1 on PG connect via BTINDEXER_CONFIG, stderr: {}",
+        String::from_utf8_lossy(&out_valid_env.stderr)
+    );
+    assert!(!data_dir.join("metadata.db").exists());
+
+    // 5. Invalid XDG_CONFIG_HOME config is discovered and fails fast with exit 2 when --config & BTINDEXER_CONFIG are unset.
+    let xdg_root = dir.path().join("xdg");
+    let xdg_cfg_dir = xdg_root.join("btindexer");
+    fs::create_dir_all(&xdg_cfg_dir).expect("mkdir xdg");
+    fs::write(xdg_cfg_dir.join("btindexer.textproto"), "unknown_field: 1\n")
+        .expect("write bad xdg cfg");
+    let out_xdg = isolated_bin_cmd()
+        .env("XDG_CONFIG_HOME", &xdg_root)
+        .output()
+        .expect("run bin");
+    assert_eq!(out_xdg.status.code(), Some(2));
 }

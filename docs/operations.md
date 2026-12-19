@@ -159,7 +159,7 @@ ssh -L 38428:/run/user/<uid>/btindexer/metrics.sock <host>
 
 ## Migrating from `bitmagnet` (`btindexer-import-bitmagnet`)
 
-`btindexer-import-bitmagnet` is a separate binary so `btindexer` itself remains free of PostgreSQL dependencies. Build it with:
+`btindexer-import-bitmagnet` is a separate binary so `btindexer` itself remains free of PostgreSQL dependencies. It uses the exact same configuration discovery cascade as `btindexer` (`--config` -> `BTINDEXER_CONFIG` -> `$XDG_CONFIG_HOME`/`$HOME` -> `/etc/btindexer/btindexer.textproto` -> hardware auto-tuned defaults), so omitting `--config` picks up `BTINDEXER_CONFIG`, user XDG config, or `/etc/btindexer/btindexer.textproto` automatically when present. Build it with:
 
 ```sh
 cargo build --release -p btindexer-import-bitmagnet

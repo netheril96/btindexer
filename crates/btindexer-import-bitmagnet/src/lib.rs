@@ -11,9 +11,9 @@ pub mod source;
 pub mod transform;
 
 pub use cli::{
-    Cli, DEFAULT_FILES_SUB_BATCH_SIZE, DEFAULT_KEYSET_PAGE_SIZE, DEFAULT_PAGE_CHUNK_SIZE,
+    Cli, CliEnv, DEFAULT_FILES_SUB_BATCH_SIZE, DEFAULT_KEYSET_PAGE_SIZE, DEFAULT_PAGE_CHUNK_SIZE,
     ExecutionPlan, MAX_FILES_SUB_BATCH_SIZE, MAX_KEYSET_PAGE_SIZE, MAX_PAGE_CHUNK_SIZE,
-    ReportFormat, RequestedStrategy, StrategyArg, ValidatedCli,
+    ReportFormat, RequestedStrategy, StrategyArg, ValidatedCli, load_config_with_env,
 };
 pub use error::ImportError;
 pub use importer::{
