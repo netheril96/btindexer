@@ -350,22 +350,8 @@ async fn search_handler(
         .into_response()
 }
 
-async fn lookup_torrent_handler(
-    State(state): State<ApiState>,
-    Path(raw_hash): Path<String>,
-) -> Response {
-    let hash = match parse_lookup_hash(&raw_hash) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            return api_error_response(
-                StatusCode::BAD_REQUEST,
-                err.to_string(),
-                "invalid_infohash",
-            );
-        }
-    };
-
-    match state.lookup.lookup(hash).await {
+fn render_lookup_result(result: Result<Option<TorrentWithStats>, LookupError>) -> Response {
+    match result {
         Ok(Some(torrent)) => (StatusCode::OK, Json(TorrentDto::from(torrent))).into_response(),
         Ok(None) => api_error_response(StatusCode::NOT_FOUND, "torrent not found", "not_found"),
         Err(LookupError::Unavailable) => api_error_response(
@@ -383,6 +369,24 @@ async fn lookup_torrent_handler(
             internal_error_response()
         }
     }
+}
+
+async fn lookup_torrent_handler(
+    State(state): State<ApiState>,
+    Path(raw_hash): Path<String>,
+) -> Response {
+    let hash = match parse_lookup_hash(&raw_hash) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return api_error_response(
+                StatusCode::BAD_REQUEST,
+                err.to_string(),
+                "invalid_infohash",
+            );
+        }
+    };
+
+    render_lookup_result(state.lookup.lookup(hash).await)
 }
 
 async fn stats_handler(State(state): State<ApiState>) -> Response {
