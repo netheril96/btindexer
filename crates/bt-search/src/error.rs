@@ -135,6 +135,15 @@ pub enum QueryError {
         /// Byte offset of the `ANY@` operator.
         offset: usize,
     },
+
+    /// Per-clause boost (`^weight`) syntax or attachment target was invalid.
+    #[error(
+        "invalid boost `^weight` at byte offset {offset}: expected finite decimal weight in (0, 100] attached to a positive term or group"
+    )]
+    InvalidBoost {
+        /// Byte offset of the `^` operator.
+        offset: usize,
+    },
 }
 
 /// Structured error returned while starting or streaming a search over stored torrents.

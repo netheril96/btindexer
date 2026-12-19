@@ -5,7 +5,7 @@ use tantivy::query::{AllQuery, BooleanQuery, BoostQuery, Occur, PhraseQuery, Que
 use tantivy::schema::{Field, IndexRecordOption};
 
 use crate::error::SearchError;
-use crate::query::{ParsedQuery, QueryExpr, QueryField};
+use crate::query::{MAX_EFFECTIVE_BOOST, ParsedQuery, QueryExpr, QueryField};
 use crate::tokenizer::{EmittedToken, TokenizerConfig, tokenize_query_term};
 
 /// Hard cap on total Tantivy posting-list clauses emitted across `name` and `files`
@@ -53,182 +53,185 @@ pub fn compile_query(
     tokenizer_cfg: &TokenizerConfig,
     name_boost: Option<f32>,
 ) -> Result<Box<dyn Query>, SearchError> {
-    let mut compiled_clauses = 0_usize;
-    compile_expr(
-        parsed.root(),
+    let mut ctx = CompileCtx {
         fields,
         tokenizer_cfg,
         name_boost,
-        &mut compiled_clauses,
-        None,
-    )
+        compiled_clauses: 0,
+    };
+    ctx.compile_expr(parsed.root(), 1.0, None)
 }
 
-fn compile_expr(
-    expr: &QueryExpr,
-    fields: &SearchFields,
-    tokenizer_cfg: &TokenizerConfig,
+struct CompileCtx<'a> {
+    fields: &'a SearchFields,
+    tokenizer_cfg: &'a TokenizerConfig,
     name_boost: Option<f32>,
-    compiled_clauses: &mut usize,
-    active_field: Option<QueryField>,
-) -> Result<Box<dyn Query>, SearchError> {
-    match expr {
-        QueryExpr::Term(term) => compile_term(
-            term.raw(),
-            fields,
-            tokenizer_cfg,
-            name_boost,
-            compiled_clauses,
-            active_field,
-        ),
-        QueryExpr::Field { field, child } => compile_expr(
-            child,
-            fields,
-            tokenizer_cfg,
-            name_boost,
-            compiled_clauses,
-            Some(*field),
-        ),
-        QueryExpr::Not(_) => {
-            let (negated, inner) = peel_nots(expr);
-            let inner_q = compile_expr(
-                inner,
-                fields,
-                tokenizer_cfg,
-                name_boost,
-                compiled_clauses,
-                active_field,
-            )?;
-            if negated {
-                Ok(Box::new(BooleanQuery::new(vec![
-                    (Occur::Must, Box::new(AllQuery)),
-                    (Occur::MustNot, inner_q),
-                ])))
-            } else {
-                Ok(inner_q)
+    compiled_clauses: usize,
+}
+
+impl CompileCtx<'_> {
+    fn compile_expr(
+        &mut self,
+        expr: &QueryExpr,
+        effective_boost: f32,
+        active_field: Option<QueryField>,
+    ) -> Result<Box<dyn Query>, SearchError> {
+        match expr {
+            QueryExpr::Term(term) => self.compile_term(term.raw(), effective_boost, active_field),
+            QueryExpr::Field { field, child } => {
+                self.compile_expr(child, effective_boost, Some(*field))
             }
-        }
-        QueryExpr::And(children) => {
-            let mut subqueries = Vec::with_capacity(children.len() + 1);
-            let mut has_must = false;
-            for child in children {
-                let (negated, inner) = peel_nots(child);
-                let sub = compile_expr(
-                    inner,
-                    fields,
-                    tokenizer_cfg,
-                    name_boost,
-                    compiled_clauses,
-                    active_field,
-                )?;
-                if negated {
-                    subqueries.push((Occur::MustNot, sub));
+            QueryExpr::Boost { weight, child } => {
+                let next_boost = if self.name_boost.is_some() {
+                    (effective_boost * weight.get()).clamp(f32::MIN_POSITIVE, MAX_EFFECTIVE_BOOST)
                 } else {
-                    has_must = true;
-                    subqueries.push((Occur::Must, sub));
+                    effective_boost
+                };
+                self.compile_expr(child, next_boost, active_field)
+            }
+            QueryExpr::Not(_) => {
+                let (negated, inner) = peel_nots(expr);
+                let inner_boost = if negated { 1.0 } else { effective_boost };
+                let inner_q = self.compile_expr(inner, inner_boost, active_field)?;
+                if negated {
+                    Ok(Box::new(BooleanQuery::new(vec![
+                        (Occur::Must, Box::new(AllQuery)),
+                        (Occur::MustNot, inner_q),
+                    ])))
+                } else {
+                    Ok(inner_q)
                 }
             }
-            if !has_must {
-                subqueries.insert(0, (Occur::Must, Box::new(AllQuery)));
+            QueryExpr::And(children) => self.compile_and(children, effective_boost, active_field),
+            QueryExpr::Or(children) => {
+                let bq =
+                    self.compile_should_boolean(children, effective_boost, active_field)?;
+                Ok(Box::new(bq))
             }
-            Ok(Box::new(BooleanQuery::new(subqueries)))
+            QueryExpr::Any {
+                min_match,
+                children,
+            } => {
+                let mut bq =
+                    self.compile_should_boolean(children, effective_boost, active_field)?;
+                bq.set_minimum_number_should_match(*min_match);
+                Ok(Box::new(bq))
+            }
         }
-        QueryExpr::Or(children) => {
-            let mut subqueries = Vec::with_capacity(children.len());
-            for child in children {
-                let sub = compile_expr(
-                    child,
-                    fields,
-                    tokenizer_cfg,
-                    name_boost,
-                    compiled_clauses,
-                    active_field,
-                )?;
-                subqueries.push((Occur::Should, sub));
+    }
+
+    fn compile_and(
+        &mut self,
+        children: &[QueryExpr],
+        effective_boost: f32,
+        active_field: Option<QueryField>,
+    ) -> Result<Box<dyn Query>, SearchError> {
+        let mut subqueries = Vec::with_capacity(children.len() + 1);
+        let mut has_must = false;
+        for child in children {
+            let (negated, inner) = peel_nots(child);
+            let child_boost = if negated { 1.0 } else { effective_boost };
+            let sub = self.compile_expr(inner, child_boost, active_field)?;
+            if negated {
+                subqueries.push((Occur::MustNot, sub));
+            } else {
+                has_must = true;
+                subqueries.push((Occur::Must, sub));
             }
-            Ok(Box::new(BooleanQuery::new(subqueries)))
         }
-        QueryExpr::Any {
-            min_match,
-            children,
-        } => {
-            let mut subqueries = Vec::with_capacity(children.len());
-            for child in children {
-                let sub = compile_expr(
-                    child,
-                    fields,
-                    tokenizer_cfg,
-                    name_boost,
-                    compiled_clauses,
-                    active_field,
-                )?;
-                subqueries.push((Occur::Should, sub));
+        if !has_must {
+            subqueries.insert(0, (Occur::Must, Box::new(AllQuery)));
+        }
+        Ok(Box::new(BooleanQuery::new(subqueries)))
+    }
+
+    fn compile_should_boolean(
+        &mut self,
+        children: &[QueryExpr],
+        effective_boost: f32,
+        active_field: Option<QueryField>,
+    ) -> Result<BooleanQuery, SearchError> {
+        let mut subqueries = Vec::with_capacity(children.len());
+        for child in children {
+            let sub = self.compile_expr(child, effective_boost, active_field)?;
+            subqueries.push((Occur::Should, sub));
+        }
+        Ok(BooleanQuery::new(subqueries))
+    }
+
+    fn compile_term(
+        &mut self,
+        raw: &str,
+        effective_boost: f32,
+        active_field: Option<QueryField>,
+    ) -> Result<Box<dyn Query>, SearchError> {
+        let tokens = tokenize_query_term(raw, self.tokenizer_cfg)?;
+        let field_multiplier = match active_field {
+            None => 2,
+            Some(QueryField::Name | QueryField::Files) => 1,
+        };
+        let added = tokens.len().saturating_mul(field_multiplier);
+        self.compiled_clauses = self.compiled_clauses.saturating_add(added);
+        if self.compiled_clauses > MAX_COMPILED_CLAUSES {
+            return Err(SearchError::QueryTooComplex {
+                clauses: self.compiled_clauses,
+                max: MAX_COMPILED_CLAUSES,
+            });
+        }
+
+        let term_record_option = if self.name_boost.is_some() {
+            IndexRecordOption::WithFreqs
+        } else {
+            IndexRecordOption::Basic
+        };
+
+        match active_field {
+            None => {
+                let name_q = build_boosted_field_query(
+                    self.fields.name,
+                    &tokens,
+                    term_record_option,
+                    self.name_boost.map(|nb| effective_boost * nb),
+                );
+                let files_q = build_boosted_field_query(
+                    self.fields.files,
+                    &tokens,
+                    term_record_option,
+                    self.name_boost.map(|_| effective_boost),
+                );
+                Ok(Box::new(BooleanQuery::union(vec![name_q, files_q])))
             }
-            let mut bq = BooleanQuery::new(subqueries);
-            bq.set_minimum_number_should_match(*min_match);
-            Ok(Box::new(bq))
+            Some(QueryField::Name) => Ok(build_boosted_field_query(
+                self.fields.name,
+                &tokens,
+                term_record_option,
+                self.name_boost.map(|nb| effective_boost * nb),
+            )),
+            Some(QueryField::Files) => Ok(build_boosted_field_query(
+                self.fields.files,
+                &tokens,
+                term_record_option,
+                self.name_boost.map(|_| effective_boost),
+            )),
         }
     }
 }
 
-fn compile_term(
-    raw: &str,
-    fields: &SearchFields,
-    tokenizer_cfg: &TokenizerConfig,
-    name_boost: Option<f32>,
-    compiled_clauses: &mut usize,
-    active_field: Option<QueryField>,
-) -> Result<Box<dyn Query>, SearchError> {
-    let tokens = tokenize_query_term(raw, tokenizer_cfg)?;
-    let field_multiplier = match active_field {
-        None => 2,
-        Some(QueryField::Name | QueryField::Files) => 1,
-    };
-    let added = tokens.len().saturating_mul(field_multiplier);
-    *compiled_clauses = compiled_clauses.saturating_add(added);
-    if *compiled_clauses > MAX_COMPILED_CLAUSES {
-        return Err(SearchError::QueryTooComplex {
-            clauses: *compiled_clauses,
-            max: MAX_COMPILED_CLAUSES,
-        });
-    }
-
-    let term_record_option = if name_boost.is_some() {
-        IndexRecordOption::WithFreqs
-    } else {
-        IndexRecordOption::Basic
-    };
-
-    match active_field {
-        None => {
-            let name_q = build_name_query(fields.name, &tokens, term_record_option, name_boost);
-            let files_q = build_field_query(fields.files, &tokens, term_record_option);
-            Ok(Box::new(BooleanQuery::union(vec![name_q, files_q])))
-        }
-        Some(QueryField::Name) => Ok(build_name_query(
-            fields.name,
-            &tokens,
-            term_record_option,
-            name_boost,
-        )),
-        Some(QueryField::Files) => Ok(build_field_query(
-            fields.files,
-            &tokens,
-            term_record_option,
-        )),
-    }
-}
-
-fn build_name_query(
-    name_field: Field,
+fn build_boosted_field_query(
+    field: Field,
     tokens: &[EmittedToken],
     term_record_option: IndexRecordOption,
-    name_boost: Option<f32>,
+    boost: Option<f32>,
 ) -> Box<dyn Query> {
-    let raw_name_q = build_field_query(name_field, tokens, term_record_option);
-    match name_boost {
-        Some(boost) => Box::new(BoostQuery::new(raw_name_q, boost)),
-        None => raw_name_q,
+    let raw_q = build_field_query(field, tokens, term_record_option);
+    let Some(weight) = boost else {
+        return raw_q;
+    };
+    let clamped = weight.clamp(f32::MIN_POSITIVE, MAX_EFFECTIVE_BOOST);
+    if (clamped - 1.0).abs() > f32::EPSILON {
+        Box::new(BoostQuery::new(raw_q, clamped))
+    } else {
+        raw_q
     }
 }
 
@@ -672,5 +675,49 @@ mod tests {
                 max: MAX_COMPILED_CLAUSES
             })
         ));
+    }
+
+    #[test]
+    fn boost_ranked_ordering_stream_invariance_and_clamping() {
+        let corpus = TestCorpus::build(&[
+            (1, "ubuntu release", &["data.bin"]),
+            (2, "debian release", &["data.bin"]),
+            (3, "pack", &["ubuntu.iso"]),
+        ]);
+
+        // Boost flips ranked ordering cleanly.
+        let r1 = corpus.search_ranked("ubuntu^10 OR debian^0.1", 2.0);
+        assert_eq!(
+            r1.iter().map(|&(_, id)| id).collect::<Vec<_>>(),
+            vec![1, 3, 2]
+        );
+        let r2 = corpus.search_ranked("ubuntu^0.1 OR debian^10", 2.0);
+        assert_eq!(
+            r2.iter().map(|&(_, id)| id).collect::<Vec<_>>(),
+            vec![2, 1, 3]
+        );
+
+        // Field-scoped boost: `files:ubuntu^10` boosts files match; `name:ubuntu^3` scales name score.
+        let r3 = corpus.search_ranked("name:ubuntu^0.1 OR files:ubuntu^100", 2.0);
+        assert_eq!(r3.iter().map(|&(_, id)| id).collect::<Vec<_>>(), vec![3, 1]);
+        let name_b1 = corpus.search_ranked("name:ubuntu", 2.0);
+        let name_b3 = corpus.search_ranked("name:ubuntu^3", 2.0);
+        assert!(name_b3[0].0 > name_b1[0].0);
+
+        // IndexedStream ignores boosts (identical query set and no BoostQuery overhead).
+        assert_eq!(corpus.search_ids("ubuntu^10 OR debian^0.1"), vec![1, 2, 3]);
+        assert_eq!(
+            corpus.search_ids("ANY@2(ubuntu^5 release^0.2 debian^10)"),
+            vec![1, 2]
+        );
+
+        // 20-deep nested `^100` clamps to MAX_EFFECTIVE_BOOST = 10_000.0 (no INFINITY/NaN BM25).
+        let nested_20 = format!("{}ubuntu{}", "(".repeat(20), ")^100".repeat(20));
+        let ranked_20 = corpus.search_ranked(&nested_20, 2.0);
+        assert_eq!(ranked_20.len(), 2);
+        for (score, _) in ranked_20 {
+            assert!(score.is_finite(), "expected finite BM25 score, got {score}");
+            assert!(score > 0.0, "expected positive BM25 score, got {score}");
+        }
     }
 }

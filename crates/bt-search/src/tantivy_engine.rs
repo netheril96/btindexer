@@ -1643,6 +1643,7 @@ mod tests {
                 QueryExpr::Field { field, child } => {
                     self.eval_expr_scoped(child, cfg, Some(*field))
                 }
+                QueryExpr::Boost { child, .. } => self.eval_expr_scoped(child, cfg, active_field),
                 QueryExpr::Not(inner) => !self.eval_expr_scoped(inner, cfg, active_field),
                 QueryExpr::And(children) => children
                     .iter()
@@ -1736,12 +1737,12 @@ mod tests {
             "\"2026 論壇\"",
         ];
         let mut out: Vec<String> = query_terms.iter().map(|s| (*s).to_owned()).collect();
-        for _ in 0..96 {
+        for _ in 0..108 {
             let t1 = query_terms[rng.gen_range(query_terms.len())];
             let t2 = query_terms[rng.gen_range(query_terms.len())];
             let t3 = query_terms[rng.gen_range(query_terms.len())];
             let t4 = query_terms[rng.gen_range(query_terms.len())];
-            let q = match rng.gen_range(13) {
+            let q = match rng.gen_range(16) {
                 0 => format!("{t1} AND {t2}"),
                 1 => format!("{t1} OR {t2}"),
                 2 => format!("NOT {t1}"),
@@ -1754,7 +1755,10 @@ mod tests {
                 9 => format!("name:{t1} AND NOT {t2}"),
                 10 => format!("ANY@2({t1} {t2} {t3})"),
                 11 => format!("name:ANY@2({t1} {t2} {t3})"),
-                _ => format!("ANY@2(name:{t1} files:{t2} ({t3} OR {t4}))"),
+                12 => format!("ANY@2(name:{t1} files:{t2} ({t3} OR {t4}))"),
+                13 => format!("{t1}^2.5 OR {t2}^0.5"),
+                14 => format!("name:{t1}^3 AND ({t2} NOT {t3})^1.5"),
+                _ => format!("ANY@2({t1}^3 {t2}^0.5 {t3})^2"),
             };
             out.push(q);
         }

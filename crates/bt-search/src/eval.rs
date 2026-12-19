@@ -78,6 +78,9 @@ fn eval_expr_name_only(
         QueryExpr::Field { field, child } => {
             eval_expr_name_only(child, name_haystack, files_presence, Some(*field))
         }
+        QueryExpr::Boost { child, .. } => {
+            eval_expr_name_only(child, name_haystack, files_presence, active_field)
+        }
         QueryExpr::Not(inner) => {
             match eval_expr_name_only(inner, name_haystack, files_presence, active_field) {
                 Tribool::True => Tribool::False,
@@ -176,6 +179,9 @@ fn eval_expr_with_files<'a>(
         },
         QueryExpr::Field { field, child } => {
             eval_expr_with_files(child, name_haystack, files, file_haystacks, Some(*field))
+        }
+        QueryExpr::Boost { child, .. } => {
+            eval_expr_with_files(child, name_haystack, files, file_haystacks, active_field)
         }
         QueryExpr::Not(inner) => {
             !eval_expr_with_files(inner, name_haystack, files, file_haystacks, active_field)
@@ -406,6 +412,44 @@ mod tests {
         assert!(!mixed.eval_with_files("Fedora", &[tf("a.iso")]));
     }
 
+    #[test]
+    fn boost_is_ignored_in_kleene_and_with_files_eval() {
+        let cases = [
+            ("ubuntu^10", "ubuntu"),
+            ("name:ubuntu^5", "name:ubuntu"),
+            ("files:iso^0.1", "files:iso"),
+            ("(ubuntu NOT cam)^2", "ubuntu NOT cam"),
+            ("ANY@2(ubuntu^3 debian^0.5 arch)^4", "ANY@2(ubuntu debian arch)"),
+        ];
+
+        for (boosted_raw, plain_raw) in cases {
+            let boosted = ParsedQuery::parse(boosted_raw).unwrap();
+            let plain = ParsedQuery::parse(plain_raw).unwrap();
+            for (name, files) in [
+                ("Ubuntu 24.04", vec![tf("debian.iso")]),
+                ("Ubuntu CAM", vec![tf("arch.iso")]),
+                ("Pack", vec![tf("ubuntu.iso"), tf("debian.iso")]),
+                ("Empty", vec![]),
+            ] {
+                let presence = if files.is_empty() {
+                    FileListPresence::Absent
+                } else {
+                    FileListPresence::Present
+                };
+                assert_eq!(
+                    boosted.eval_name_only(name, presence),
+                    plain.eval_name_only(name, presence),
+                    "boost altered eval_name_only for {boosted_raw}"
+                );
+                assert_eq!(
+                    boosted.eval_with_files(name, &files),
+                    plain.eval_with_files(name, &files),
+                    "boost altered eval_with_files for {boosted_raw}"
+                );
+            }
+        }
+    }
+
     struct SplitMix64(u64);
 
     impl SplitMix64 {
@@ -427,6 +471,7 @@ mod tests {
         Term(String),
         Field(QueryField, Box<RefExpr>),
         Any(usize, Vec<RefExpr>),
+        Boost(&'static str, Box<RefExpr>),
         Not(Box<RefExpr>),
         And(Vec<RefExpr>),
         Or(Vec<RefExpr>),
@@ -453,6 +498,7 @@ mod tests {
                         .collect();
                     format!("ANY@{min_match}({})", parts.join(" "))
                 }
+                Self::Boost(weight, inner) => format!("({})^{weight}", inner.to_query_string()),
                 Self::Not(inner) => format!("NOT ({})", inner.to_query_string()),
                 Self::And(children) => {
                     let parts: Vec<String> = children
@@ -468,6 +514,24 @@ mod tests {
                         .collect();
                     parts.join(" OR ")
                 }
+            }
+        }
+
+        fn emits_all_query(&self) -> bool {
+            match self {
+                Self::Term(_) => false,
+                Self::Not(_) => true,
+                Self::And(children) => {
+                    children.iter().all(|c| matches!(c, Self::Not(_)))
+                        || children.iter().any(|c| match c {
+                            Self::Not(inner) => inner.emits_all_query(),
+                            other => other.emits_all_query(),
+                        })
+                }
+                Self::Or(children) | Self::Any(_, children) => {
+                    children.iter().any(Self::emits_all_query)
+                }
+                Self::Field(_, inner) | Self::Boost(_, inner) => inner.emits_all_query(),
             }
         }
 
@@ -494,6 +558,7 @@ mod tests {
                     }
                 }
                 Self::Field(field, inner) => inner.brute_force_eval(name, files, Some(*field)),
+                Self::Boost(_, inner) => inner.brute_force_eval(name, files, active_field),
                 Self::Any(min_match, children) => {
                     children
                         .iter()
@@ -515,7 +580,7 @@ mod tests {
             match self {
                 Self::Term(_) => false,
                 Self::Field(field, inner) => *field == target || inner.has_field(target),
-                Self::Not(inner) => inner.has_field(target),
+                Self::Boost(_, inner) | Self::Not(inner) => inner.has_field(target),
                 Self::Any(_, children) | Self::And(children) | Self::Or(children) => {
                     children.iter().any(|c| c.has_field(target))
                 }
@@ -526,8 +591,21 @@ mod tests {
             match self {
                 Self::Term(_) => false,
                 Self::Any(_, _) => true,
-                Self::Field(_, inner) | Self::Not(inner) => inner.has_any(),
+                Self::Field(_, inner) | Self::Boost(_, inner) | Self::Not(inner) => {
+                    inner.has_any()
+                }
                 Self::And(children) | Self::Or(children) => children.iter().any(Self::has_any),
+            }
+        }
+
+        fn has_boost(&self) -> bool {
+            match self {
+                Self::Term(_) => false,
+                Self::Boost(_, _) => true,
+                Self::Field(_, inner) | Self::Not(inner) => inner.has_boost(),
+                Self::Any(_, children) | Self::And(children) | Self::Or(children) => {
+                    children.iter().any(Self::has_boost)
+                }
             }
         }
     }
@@ -552,6 +630,7 @@ mod tests {
             "東京",
             "\u{212A}elvin",
         ];
+        const WEIGHTS: &[&str] = &["0.5", "1.5", "2", "10"];
 
         if depth >= 4 || *terms_left <= 2 || rng.gen_range(4) == 0 {
             *terms_left = terms_left.saturating_sub(1);
@@ -561,7 +640,7 @@ mod tests {
         let allow_field = !in_not && active_field.is_none();
         let allow_any = !in_not;
         let allow_not = !forbid_not && active_field.is_none();
-        let choice = rng.gen_range(6);
+        let choice = rng.gen_range(7);
 
         if choice == 0 && allow_not {
             return RefExpr::Not(Box::new(gen_expr(
@@ -607,6 +686,14 @@ mod tests {
             }
             return RefExpr::Any(min_match, children);
         }
+        if choice == 3 && !in_not {
+            let inner = gen_expr(rng, depth + 1, terms_left, in_not, forbid_not, active_field);
+            if !inner.emits_all_query() {
+                let w = WEIGHTS[rng.gen_range(WEIGHTS.len())];
+                return RefExpr::Boost(w, Box::new(inner));
+            }
+            return inner;
+        }
 
         let count = 2 + rng.gen_range(2);
         let mut children = Vec::with_capacity(count);
@@ -651,6 +738,7 @@ mod tests {
         name_field: usize,
         files_field: usize,
         any_expr: usize,
+        boost_expr: usize,
     }
 
     #[test]
@@ -664,6 +752,7 @@ mod tests {
             stats.name_field += usize::from(ref_expr.has_field(QueryField::Name));
             stats.files_field += usize::from(ref_expr.has_field(QueryField::Files));
             stats.any_expr += usize::from(ref_expr.has_any());
+            stats.boost_expr += usize::from(ref_expr.has_boost());
             let query_str = ref_expr.to_query_string();
             let parsed = ParsedQuery::parse(&query_str).expect("generated query must parse");
 
@@ -713,5 +802,6 @@ mod tests {
         assert!(stats.true_count > 0 && stats.false_count > 0 && stats.unknown_count > 0);
         assert!(stats.multi_true > 0 && stats.multi_false > 0 && stats.multi_unknown > 0);
         assert!(stats.name_field > 0 && stats.files_field > 0 && stats.any_expr > 0);
+        assert!(stats.boost_expr > 0);
     }
 }

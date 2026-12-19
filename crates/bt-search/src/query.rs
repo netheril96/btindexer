@@ -16,6 +16,65 @@ pub const MAX_QUERY_DEPTH: usize = 32;
 /// Maximum permitted number of leaf search terms in a single parsed query.
 pub const MAX_QUERY_TERMS: usize = 64;
 
+/// Maximum permitted per-clause boost weight (`100.0`).
+pub const MAX_QUERY_BOOST: f32 = 100.0;
+
+/// Hard ceiling on effective compounded boost weights in Tantivy queries (`10_000.0`).
+pub const MAX_EFFECTIVE_BOOST: f32 = 10_000.0;
+
+/// Validated positive, finite per-clause boost weight in `(0.0, MAX_QUERY_BOOST]`.
+#[derive(Debug, Clone, Copy)]
+pub struct BoostWeight(f32);
+
+impl BoostWeight {
+    /// Constructs a [`BoostWeight`] if `value` is finite, strictly positive, and `<= MAX_QUERY_BOOST`.
+    #[must_use]
+    pub fn new(value: f32) -> Option<Self> {
+        if value.is_finite() && value > 0.0 && value <= MAX_QUERY_BOOST {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the underlying validated `f32` weight.
+    #[must_use]
+    pub const fn get(self) -> f32 {
+        self.0
+    }
+}
+
+impl PartialEq for BoostWeight {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for BoostWeight {}
+
+impl std::hash::Hash for BoostWeight {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
+impl Serialize for BoostWeight {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f32(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for BoostWeight {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = f32::deserialize(deserializer)?;
+        Self::new(value).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "boost weight must be finite, > 0.0, and <= {MAX_QUERY_BOOST}"
+            ))
+        })
+    }
+}
+
 /// Parsed, validated boolean substring query ready for evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedQuery {
@@ -119,6 +178,13 @@ pub enum QueryAstNode {
         /// Candidate clauses.
         children: Vec<Self>,
     },
+    /// Ranked-only per-clause boost (`<expr>^weight`).
+    Boost {
+        /// Validated positive boost weight.
+        weight: BoostWeight,
+        /// Boosted child expression.
+        child: Box<Self>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +200,10 @@ pub(crate) enum QueryExpr {
     Any {
         min_match: usize,
         children: Vec<QueryExpr>,
+    },
+    Boost {
+        weight: BoostWeight,
+        child: Box<QueryExpr>,
     },
 }
 
@@ -163,6 +233,10 @@ impl QueryExpr {
             } => QueryAstNode::Any {
                 min_match: *min_match,
                 children: children.iter().map(Self::to_ast).collect(),
+            },
+            Self::Boost { weight, child } => QueryAstNode::Boost {
+                weight: *weight,
+                child: Box::new(child.to_ast()),
             },
         }
     }
@@ -247,6 +321,7 @@ enum Token {
         adjacent_operand: bool,
     },
     AnyStart { min_match: usize },
+    Boost(BoostWeight),
     And,
     Or,
     Not,
@@ -267,6 +342,7 @@ impl Token {
                 ..
             } => "files:",
             Self::AnyStart { .. } => "ANY@N(",
+            Self::Boost(_) => "^boost",
             Self::And => "AND",
             Self::Or => "OR",
             Self::Not => "NOT",
@@ -286,11 +362,13 @@ fn lex(input: &str) -> Result<Vec<SpannedToken>, QueryError> {
     let mut tokens = Vec::new();
     let mut chars = input.char_indices().peekable();
     let mut can_start_quote = true;
+    let mut can_attach_boost = false;
 
     while let Some(&(offset, ch)) = chars.peek() {
         if ch.is_whitespace() {
             chars.next();
             can_start_quote = true;
+            can_attach_boost = false;
             continue;
         }
         if ch.is_ascii_control() {
@@ -305,6 +383,7 @@ fn lex(input: &str) -> Result<Vec<SpannedToken>, QueryError> {
                     offset,
                 });
                 can_start_quote = true;
+                can_attach_boost = false;
             }
             ')' => {
                 chars.next();
@@ -313,6 +392,7 @@ fn lex(input: &str) -> Result<Vec<SpannedToken>, QueryError> {
                     offset,
                 });
                 can_start_quote = false;
+                can_attach_boost = true;
             }
             '"' => {
                 if !can_start_quote {
@@ -327,11 +407,25 @@ fn lex(input: &str) -> Result<Vec<SpannedToken>, QueryError> {
                     offset,
                 });
                 can_start_quote = false;
+                can_attach_boost = true;
+            }
+            '^' => {
+                if !can_attach_boost {
+                    return Err(QueryError::InvalidBoost { offset });
+                }
+                let weight = lex_boost(&mut chars, offset)?;
+                tokens.push(SpannedToken {
+                    kind: Token::Boost(weight),
+                    offset,
+                });
+                can_start_quote = false;
+                can_attach_boost = false;
             }
             _ => {
                 let token = lex_unquoted(&mut chars, offset)?;
                 can_start_quote =
                     matches!(token, Token::FieldPrefix { .. } | Token::AnyStart { .. });
+                can_attach_boost = matches!(token, Token::Term { .. });
                 tokens.push(SpannedToken {
                     kind: token,
                     offset,
@@ -368,6 +462,7 @@ fn lex_quoted(
                 if let Some(&(next_offset, next_ch)) = chars.peek()
                     && !next_ch.is_whitespace()
                     && next_ch != ')'
+                    && next_ch != '^'
                 {
                     if next_ch.is_ascii_control() {
                         return Err(QueryError::InvalidCharacter {
@@ -418,7 +513,7 @@ fn lex_unquoted(
     let mut word = String::new();
 
     while let Some(&(offset, ch)) = chars.peek() {
-        if ch.is_whitespace() || ch == '(' || ch == ')' {
+        if ch.is_whitespace() || ch == '(' || ch == ')' || ch == '^' {
             break;
         }
         if ch == '"' {
@@ -444,9 +539,9 @@ fn lex_unquoted(
                         offset: next_offset,
                     });
                 }
-                let adjacent_operand = chars
-                    .peek()
-                    .is_some_and(|&(_, next_ch)| !next_ch.is_whitespace() && next_ch != ')');
+                let adjacent_operand = chars.peek().is_some_and(|&(_, next_ch)| {
+                    !next_ch.is_whitespace() && next_ch != ')' && next_ch != '^'
+                });
                 return Ok(Token::FieldPrefix {
                     field,
                     adjacent_operand,
@@ -502,7 +597,7 @@ fn lex_any(
             }
             return Ok(Token::AnyStart { min_match });
         }
-        if ch.is_whitespace() || ch == ')' || ch == '"' {
+        if ch.is_whitespace() || ch == ')' || ch == '"' || ch == '^' {
             return Err(QueryError::InvalidAny {
                 offset: start_offset,
             });
@@ -514,6 +609,50 @@ fn lex_any(
     Err(QueryError::InvalidAny {
         offset: start_offset,
     })
+}
+
+fn lex_boost(
+    chars: &mut Peekable<std::str::CharIndices<'_>>,
+    caret_offset: usize,
+) -> Result<BoostWeight, QueryError> {
+    // Consume '^'.
+    let _ = chars.next();
+    let mut raw = String::new();
+
+    while let Some(&(offset, ch)) = chars.peek() {
+        if ch.is_whitespace() || ch == '(' || ch == ')' || ch == '"' || ch == '^' {
+            break;
+        }
+        if ch.is_ascii_control() {
+            return Err(QueryError::InvalidCharacter { ch, offset });
+        }
+        chars.next();
+        raw.push(ch);
+    }
+
+    if !is_valid_boost_decimal(&raw) {
+        return Err(QueryError::InvalidBoost {
+            offset: caret_offset,
+        });
+    }
+    let Ok(weight) = raw.parse::<f32>() else {
+        return Err(QueryError::InvalidBoost {
+            offset: caret_offset,
+        });
+    };
+    BoostWeight::new(weight).ok_or(QueryError::InvalidBoost {
+        offset: caret_offset,
+    })
+}
+
+fn is_valid_boost_decimal(raw: &str) -> bool {
+    let (int_part, frac_part) = match raw.split_once('.') {
+        Some((int_part, frac_part)) => (int_part, Some(frac_part)),
+        None => (raw, None),
+    };
+    !int_part.is_empty()
+        && int_part.bytes().all(|b| b.is_ascii_digit())
+        && frac_part.is_none_or(|frac| !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[derive(Clone, Copy)]
@@ -650,6 +789,41 @@ impl Parser {
             self.exit_depth();
             return Ok(QueryExpr::Not(Box::new(inner)));
         }
+        self.parse_boosted_primary(ctx)
+    }
+
+    fn parse_boosted_primary(&mut self, ctx: ParserContext) -> Result<QueryExpr, QueryError> {
+        let expr = self.parse_primary(ctx)?;
+        if matches!(self.peek().map(|t| &t.kind), Some(Token::Boost(_))) {
+            let Some(SpannedToken {
+                kind: Token::Boost(weight),
+                offset,
+            }) = self.tokens.next()
+            else {
+                unreachable!("peeked Token::Boost");
+            };
+            if ctx.in_not {
+                return Err(QueryError::NegatedAdvancedSyntax { offset });
+            }
+            if matches!(expr, QueryExpr::Not(_)) || expr_emits_all_query(&expr) {
+                return Err(QueryError::InvalidBoost { offset });
+            }
+            return Ok(QueryExpr::Boost {
+                weight,
+                child: Box::new(expr),
+            });
+        }
+        Ok(expr)
+    }
+
+    fn parse_field_operand(&mut self, ctx: ParserContext) -> Result<QueryExpr, QueryError> {
+        if let Some(token) = self.peek()
+            && matches!(token.kind, Token::Not)
+        {
+            return Err(QueryError::NegatedAdvancedSyntax {
+                offset: token.offset,
+            });
+        }
         self.parse_primary(ctx)
     }
 
@@ -688,7 +862,7 @@ impl Parser {
                     forbid_not: true,
                     active_field: Some(field),
                 };
-                let child = self.parse_not_expr(field_ctx)?;
+                let child = self.parse_field_operand(field_ctx)?;
                 self.exit_depth();
                 Ok(QueryExpr::Field {
                     field,
@@ -719,10 +893,12 @@ impl Parser {
                     None => Err(QueryError::UnexpectedEof),
                 }
             }
-            other @ (Token::And | Token::Or | Token::RParen) => Err(QueryError::UnexpectedToken {
-                found: other.describe().to_owned(),
-                offset: token.offset,
-            }),
+            other @ (Token::And | Token::Or | Token::RParen | Token::Boost(_)) => {
+                Err(QueryError::UnexpectedToken {
+                    found: other.describe().to_owned(),
+                    offset: token.offset,
+                })
+            }
             Token::Not => unreachable!("NOT is handled in parse_not_expr"),
         }
     }
@@ -765,7 +941,7 @@ impl Parser {
                     return Err(QueryError::NegatedAdvancedSyntax { offset: bad.offset });
                 }
                 _ => {
-                    children.push(self.parse_primary(child_ctx)?);
+                    children.push(self.parse_boosted_primary(child_ctx)?);
                 }
             }
         }
@@ -787,6 +963,26 @@ impl Parser {
             min_match,
             children,
         })
+    }
+}
+
+fn expr_emits_all_query(expr: &QueryExpr) -> bool {
+    match expr {
+        QueryExpr::Term(_) => false,
+        QueryExpr::Not(_) => true,
+        QueryExpr::And(children) => {
+            children.iter().all(|c| matches!(c, QueryExpr::Not(_)))
+                || children.iter().any(|c| match c {
+                    QueryExpr::Not(inner) => expr_emits_all_query(inner),
+                    other => expr_emits_all_query(other),
+                })
+        }
+        QueryExpr::Or(children) | QueryExpr::Any { children, .. } => {
+            children.iter().any(expr_emits_all_query)
+        }
+        QueryExpr::Field { child, .. } | QueryExpr::Boost { child, .. } => {
+            expr_emits_all_query(child)
+        }
     }
 }
 
@@ -1869,5 +2065,196 @@ mod tests {
             ParsedQuery::parse("name:ANY@2(files:a b)"),
             Err(QueryError::NestedFieldScope { offset: 11 })
         );
+    }
+
+    #[test]
+    fn boost_weight_validation_and_serde() {
+        for v in [0.001_f32, 0.5, 1.2, 2.5, 100.0] {
+            let w = BoostWeight::new(v).expect("valid weight");
+            assert_eq!(w.get().to_bits(), v.to_bits());
+        }
+        for bad in [
+            0.0_f32,
+            -0.0,
+            -1.0,
+            100.01,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            assert!(BoostWeight::new(bad).is_none(), "expected None for {bad}");
+        }
+
+        // Fractional JSON serialization snapshots and round-trips.
+        for (v, expected_json) in [
+            (0.5_f32, "0.5"),
+            (1.2_f32, "1.2"),
+            (2.5_f32, "2.5"),
+            (100.0_f32, "100.0"),
+        ] {
+            let w = BoostWeight::new(v).unwrap();
+            let json = serde_json::to_string(&w).unwrap();
+            assert_eq!(json, expected_json);
+            let decoded: BoostWeight = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, w);
+        }
+
+        for bad_json in ["0.0", "-1.0", "100.01", r#""2""#, "null"] {
+            assert!(
+                serde_json::from_str::<BoostWeight>(bad_json).is_err(),
+                "expected BoostWeight::deserialize error for {bad_json}"
+            );
+        }
+
+        for bad_ast in [
+            r#"{"type":"boost"}"#,
+            r#"{"type":"boost","weight":2.0}"#,
+            r#"{"type":"boost","weight":0.0,"child":{"type":"term","value":"a","quoted":false}}"#,
+            r#"{"type":"boost","weight":null,"child":{"type":"term","value":"a","quoted":false}}"#,
+            r#"{"type":"boost","weight":2.0,"child":null}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<QueryAstNode>(bad_ast).is_err(),
+                "expected QueryAstNode::Boost error for {bad_ast}"
+            );
+        }
+
+        let forward: QueryAstNode = serde_json::from_str(
+            r#"{"type":"boost","weight":2.5,"child":{"type":"term","value":"a","quoted":false},"future":1}"#,
+        )
+        .expect("unknown fields on boost variant should be ignored");
+        assert_eq!(
+            forward,
+            QueryAstNode::Boost {
+                weight: BoostWeight::new(2.5).unwrap(),
+                child: Box::new(ast_term("a", false)),
+            }
+        );
+    }
+
+    #[test]
+    fn boost_valid_parsing_and_ast_round_trip() {
+        let bw = |v: f32| BoostWeight::new(v).unwrap();
+
+        assert_ast_round_trip(
+            "ubuntu^2",
+            &QueryAstNode::Boost {
+                weight: bw(2.0),
+                child: Box::new(ast_term("ubuntu", false)),
+            },
+            r#"{"type":"boost","weight":2.0,"child":{"type":"term","value":"ubuntu","quoted":false}}"#,
+        );
+        assert_ast_round_trip(
+            r#""ubuntu lts"^2.5"#,
+            &QueryAstNode::Boost {
+                weight: bw(2.5),
+                child: Box::new(ast_term("ubuntu lts", true)),
+            },
+            r#"{"type":"boost","weight":2.5,"child":{"type":"term","value":"ubuntu lts","quoted":true}}"#,
+        );
+        assert_ast_round_trip(
+            "name:ubuntu^3",
+            &QueryAstNode::Boost {
+                weight: bw(3.0),
+                child: Box::new(QueryAstNode::Field {
+                    field: QueryField::Name,
+                    child: Box::new(ast_term("ubuntu", false)),
+                }),
+            },
+            r#"{"type":"boost","weight":3.0,"child":{"type":"field","field":"name","child":{"type":"term","value":"ubuntu","quoted":false}}}"#,
+        );
+        assert_ast_round_trip(
+            "name:(ubuntu^3)",
+            &QueryAstNode::Field {
+                field: QueryField::Name,
+                child: Box::new(QueryAstNode::Boost {
+                    weight: bw(3.0),
+                    child: Box::new(ast_term("ubuntu", false)),
+                }),
+            },
+            r#"{"type":"field","field":"name","child":{"type":"boost","weight":3.0,"child":{"type":"term","value":"ubuntu","quoted":false}}}"#,
+        );
+        assert_eq!(
+            ParsedQuery::parse("name:(ubuntu)^3").unwrap().to_ast(),
+            ParsedQuery::parse("name:ubuntu^3").unwrap().to_ast()
+        );
+
+        for raw in [
+            "(ubuntu OR debian)^0.5",
+            "ANY@2(a^3 b^2 c)^4",
+            "(a NOT b)^2",
+            "(a AND (b NOT c))^2",
+            "ubuntu^2 lts",
+            "ubuntu^2 OR debian^0.5",
+        ] {
+            assert!(
+                ParsedQuery::parse(raw).is_ok(),
+                "expected valid boosted query for {raw}"
+            );
+        }
+
+        assert_eq!(
+            ParsedQuery::parse(r#""a^b""#).unwrap().to_ast(),
+            ast_term("a^b", true)
+        );
+    }
+
+    #[test]
+    fn boost_fail_fast_errors() {
+        for (bad, offset) in [
+            ("^2", 0),
+            ("ubuntu ^2", 7),
+            ("東京 ^2", 7),
+            ("AND^2", 3),
+            ("OR^2", 2),
+            ("NOT^2", 3),
+            ("name:^2", 5),
+            ("(^2)", 1),
+            ("ANY@2(^2 a)", 6),
+            ("ubuntu^", 6),
+            ("東京 ubuntu^", 13),
+            ("ubuntu^0", 6),
+            ("ubuntu^0.0", 6),
+            ("ubuntu^-1", 6),
+            ("ubuntu^+2", 6),
+            ("ubuntu^1e2", 6),
+            ("ubuntu^2.", 6),
+            ("ubuntu^.5", 6),
+            ("ubuntu^100.01", 6),
+            ("ubuntu^2^3", 8),
+            ("ubuntu^abc", 6),
+            ("ubuntu^2foo", 6),
+            ("(NOT a)^2", 7),
+            ("((NOT a))^2", 9),
+            ("(NOT NOT a)^2", 11),
+            ("(NOT a AND NOT b)^2", 17),
+            ("(NOT a OR b)^2", 12),
+            ("(a AND (b OR NOT c))^2", 20),
+            ("(a AND (NOT b AND NOT c))^2", 25),
+            ("(a NOT (NOT b))^2", 15),
+        ] {
+            assert_eq!(
+                ParsedQuery::parse(bad),
+                Err(QueryError::InvalidBoost { offset }),
+                "expected InvalidBoost at {offset} for {bad:?}"
+            );
+        }
+
+        assert_eq!(
+            ParsedQuery::parse("ANY@2^3"),
+            Err(QueryError::InvalidAny { offset: 0 })
+        );
+        assert_eq!(
+            ParsedQuery::parse("ubuntu^\0"),
+            Err(QueryError::InvalidCharacter { ch: '\0', offset: 7 })
+        );
+
+        for (negated, offset) in [("NOT ubuntu^2", 10), ("NOT (a^2)", 6), ("NOT (a)^2", 7)] {
+            assert_eq!(
+                ParsedQuery::parse(negated),
+                Err(QueryError::NegatedAdvancedSyntax { offset }),
+                "expected NegatedAdvancedSyntax at {offset} for {negated:?}"
+            );
+        }
     }
 }

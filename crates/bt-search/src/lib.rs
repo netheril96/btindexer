@@ -29,7 +29,8 @@ pub use indexer::{
 };
 pub use linear::LinearScanEngine;
 pub use query::{
-    MAX_QUERY_BYTES, MAX_QUERY_DEPTH, MAX_QUERY_TERMS, ParsedQuery, QueryAstNode, QueryField,
+    BoostWeight, MAX_EFFECTIVE_BOOST, MAX_QUERY_BOOST, MAX_QUERY_BYTES, MAX_QUERY_DEPTH,
+    MAX_QUERY_TERMS, ParsedQuery, QueryAstNode, QueryField,
 };
 pub use query_compiler::{MAX_COMPILED_CLAUSES, SearchFields, compile_query};
 pub use tantivy_engine::{CompositeSearchEngine, TantivySearchEngine};
