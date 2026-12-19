@@ -36,6 +36,13 @@ export function clampSplitRatio(ratio: number): number {
   return Math.min(MAX_SPLIT_RATIO, Math.max(MIN_SPLIT_RATIO, ratio));
 }
 
+/** Applies the theme preference synchronously to `document.documentElement.dataset.theme`. */
+export function applyTheme(theme: ThemePreference): void {
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.theme = theme;
+  }
+}
+
 /** Loads the persisted theme preference, failing open to `"system"` on corrupt or unreadable storage. */
 export function loadTheme(storage: StorageLike | null = resolveDefaultStorage()): ThemePreference {
   if (storage === null) {
