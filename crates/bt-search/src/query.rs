@@ -3,6 +3,8 @@
 use std::iter::Peekable;
 use std::vec::IntoIter;
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::QueryError;
 
 /// Maximum permitted raw query byte length (`4 KiB`).
@@ -59,6 +61,40 @@ impl ParsedQuery {
     pub(crate) const fn root(&self) -> &QueryExpr {
         &self.root
     }
+
+    /// Converts this validated query into a public, serializable [`QueryAstNode`] tree.
+    #[must_use]
+    pub fn to_ast(&self) -> QueryAstNode {
+        self.root.to_ast()
+    }
+}
+
+/// Public, serializable AST representation of a parsed [`ParsedQuery`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum QueryAstNode {
+    /// A leaf search term or quoted phrase.
+    Term {
+        /// Raw unescaped term text.
+        value: String,
+        /// Whether the term was written inside double quotes `"..."`.
+        quoted: bool,
+    },
+    /// Logical negation (`NOT <expr>`).
+    Not {
+        /// Negated child expression.
+        child: Box<Self>,
+    },
+    /// Logical conjunction (`a b` / `a AND b`).
+    And {
+        /// Conjunct child expressions.
+        children: Vec<Self>,
+    },
+    /// Logical disjunction (`a OR b`).
+    Or {
+        /// Disjunct child expressions.
+        children: Vec<Self>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,16 +105,37 @@ pub(crate) enum QueryExpr {
     Or(Vec<QueryExpr>),
 }
 
+impl QueryExpr {
+    fn to_ast(&self) -> QueryAstNode {
+        match self {
+            Self::Term(term) => QueryAstNode::Term {
+                value: term.raw().to_owned(),
+                quoted: term.is_quoted(),
+            },
+            Self::Not(child) => QueryAstNode::Not {
+                child: Box::new(child.to_ast()),
+            },
+            Self::And(children) => QueryAstNode::And {
+                children: children.iter().map(Self::to_ast).collect(),
+            },
+            Self::Or(children) => QueryAstNode::Or {
+                children: children.iter().map(Self::to_ast).collect(),
+            },
+        }
+    }
+}
+
 /// Pre-lowercased, non-empty search term compiled for fast matching.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompiledTerm {
     raw: String,
     needle_lower: String,
     is_ascii: bool,
+    quoted: bool,
 }
 
 impl CompiledTerm {
-    fn new(raw: &str) -> Self {
+    fn new(raw: &str, quoted: bool) -> Self {
         let needle_lower = raw.to_lowercase();
         debug_assert_ne!(needle_lower, "");
         let is_ascii = needle_lower.is_ascii();
@@ -86,13 +143,20 @@ impl CompiledTerm {
             raw: raw.to_owned(),
             needle_lower,
             is_ascii,
+            quoted,
         }
     }
 
-    /// Returns the original un-lowercased term text (used by the Tantivy query compiler).
+    /// Returns the original un-lowercased term text (used by AST conversion and the Tantivy query compiler).
     #[must_use]
     pub(crate) fn raw(&self) -> &str {
         &self.raw
+    }
+
+    /// Returns `true` if the term was written inside double quotes `"..."`.
+    #[must_use]
+    pub(crate) const fn is_quoted(&self) -> bool {
+        self.quoted
     }
 
     /// Returns `true` if `haystack` contains this term under `str::to_lowercase()` semantics.
@@ -134,7 +198,7 @@ impl<'a> Haystack<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
-    Term(String),
+    Term { text: String, quoted: bool },
     And,
     Or,
     Not,
@@ -145,7 +209,7 @@ enum Token {
 impl Token {
     const fn describe(&self) -> &'static str {
         match self {
-            Self::Term(_) => "term",
+            Self::Term { .. } => "term",
             Self::And => "AND",
             Self::Or => "OR",
             Self::Not => "NOT",
@@ -199,7 +263,10 @@ fn lex(input: &str) -> Result<Vec<SpannedToken>, QueryError> {
                 }
                 let phrase = lex_quoted(&mut chars, offset)?;
                 tokens.push(SpannedToken {
-                    kind: Token::Term(phrase),
+                    kind: Token::Term {
+                        text: phrase,
+                        quoted: true,
+                    },
                     offset,
                 });
                 can_start_quote = false;
@@ -307,7 +374,10 @@ fn lex_unquoted(chars: &mut Peekable<std::str::CharIndices<'_>>) -> Result<Token
         "AND" => Token::And,
         "OR" => Token::Or,
         "NOT" => Token::Not,
-        _ => Token::Term(word),
+        _ => Token::Term {
+            text: word,
+            quoted: false,
+        },
     })
 }
 
@@ -382,7 +452,7 @@ impl Parser {
                     let _ = self.tokens.next();
                     items.push(self.parse_not_expr()?);
                 }
-                Some(Token::Not | Token::Term(_) | Token::LParen) => {
+                Some(Token::Not | Token::Term { .. } | Token::LParen) => {
                     items.push(self.parse_not_expr()?);
                 }
                 _ => break,
@@ -394,7 +464,7 @@ impl Parser {
     fn peek_continues_and(&mut self) -> bool {
         matches!(
             self.peek().map(|t| &t.kind),
-            Some(Token::And | Token::Not | Token::Term(_) | Token::LParen)
+            Some(Token::And | Token::Not | Token::Term { .. } | Token::LParen)
         )
     }
 
@@ -415,9 +485,9 @@ impl Parser {
         };
 
         match token.kind {
-            Token::Term(raw) => {
+            Token::Term { text, quoted } => {
                 self.record_term()?;
-                Ok(QueryExpr::Term(CompiledTerm::new(&raw)))
+                Ok(QueryExpr::Term(CompiledTerm::new(&text, quoted)))
             }
             Token::LParen => {
                 self.enter_depth()?;
@@ -456,7 +526,11 @@ mod tests {
     use super::*;
 
     fn term(s: &str) -> QueryExpr {
-        QueryExpr::Term(CompiledTerm::new(s))
+        QueryExpr::Term(CompiledTerm::new(s, false))
+    }
+
+    fn quoted_term(s: &str) -> QueryExpr {
+        QueryExpr::Term(CompiledTerm::new(s, true))
     }
 
     #[test]
@@ -506,21 +580,27 @@ mod tests {
         );
         assert_eq!(
             ParsedQuery::parse("(\"a\")(\"b\")").unwrap().root,
-            QueryExpr::And(vec![term("a"), term("b")])
+            QueryExpr::And(vec![quoted_term("a"), quoted_term("b")])
         );
 
         // Quoted phrases & escapes.
         assert_eq!(
             ParsedQuery::parse("\"foo bar\"").unwrap().root,
-            term("foo bar")
+            quoted_term("foo bar")
         );
-        assert_eq!(ParsedQuery::parse("\" 4k \"").unwrap().root, term(" 4k "));
-        assert_eq!(ParsedQuery::parse("\"   \"").unwrap().root, term("   "));
+        assert_eq!(
+            ParsedQuery::parse("\" 4k \"").unwrap().root,
+            quoted_term(" 4k ")
+        );
+        assert_eq!(
+            ParsedQuery::parse("\"   \"").unwrap().root,
+            quoted_term("   ")
+        );
         assert_eq!(
             ParsedQuery::parse("\"a \\\"quoted\\\" \\\\ slash\"")
                 .unwrap()
                 .root,
-            term("a \"quoted\" \\ slash")
+            quoted_term("a \"quoted\" \\ slash")
         );
 
         // Quoted operators and parentheses are literals.
@@ -528,7 +608,12 @@ mod tests {
             ParsedQuery::parse("\"AND\" \"OR\" \"NOT\" \"(a)\"")
                 .unwrap()
                 .root,
-            QueryExpr::And(vec![term("AND"), term("OR"), term("NOT"), term("(a)")])
+            QueryExpr::And(vec![
+                quoted_term("AND"),
+                quoted_term("OR"),
+                quoted_term("NOT"),
+                quoted_term("(a)"),
+            ])
         );
 
         // Lowercase keywords are literals.
@@ -784,7 +869,7 @@ mod tests {
         ];
 
         for (needle, haystack) in cases {
-            let term = CompiledTerm::new(needle);
+            let term = CompiledTerm::new(needle, false);
             let compiled_haystack = Haystack::new(haystack);
             let expected = haystack.to_lowercase().contains(&needle.to_lowercase());
             assert_eq!(
@@ -838,7 +923,7 @@ mod tests {
                 haystack.push_str(ALPHABET[rng.gen_range(ALPHABET.len())]);
             }
 
-            let compiled = CompiledTerm::new(&needle);
+            let compiled = CompiledTerm::new(&needle, false);
             let compiled_haystack = Haystack::new(&haystack);
             let actual = compiled.matches(&compiled_haystack);
             let expected = haystack.to_lowercase().contains(&needle.to_lowercase());
@@ -858,5 +943,193 @@ mod tests {
 
         assert!(ascii_hits > 0 || unicode_hits > 0);
         assert!(unicode_hits > 0);
+    }
+
+    fn ast_term(value: &str, quoted: bool) -> QueryAstNode {
+        QueryAstNode::Term {
+            value: value.to_owned(),
+            quoted,
+        }
+    }
+
+    fn assert_ast_round_trip(raw: &str, expected_ast: &QueryAstNode, expected_json: &str) {
+        let parsed = ParsedQuery::parse(raw).expect("valid query");
+        let ast = parsed.to_ast();
+        assert_eq!(&ast, expected_ast, "AST mismatch for query {raw:?}");
+
+        let json = serde_json::to_string(&ast).expect("serialize AST");
+        assert_eq!(json, expected_json, "JSON mismatch for query {raw:?}");
+
+        let decoded: QueryAstNode = serde_json::from_str(&json).expect("deserialize AST");
+        assert_eq!(decoded, ast, "round-trip mismatch for query {raw:?}");
+    }
+
+    #[test]
+    fn to_ast_terms_and_negation_round_trip() {
+        // Single unquoted term.
+        assert_ast_round_trip(
+            "ubuntu",
+            &ast_term("ubuntu", false),
+            r#"{"type":"term","value":"ubuntu","quoted":false}"#,
+        );
+
+        // Quoted phrase with escaped quotes.
+        assert_ast_round_trip(
+            r#""a \"sample\"""#,
+            &ast_term(r#"a "sample""#, true),
+            r#"{"type":"term","value":"a \"sample\"","quoted":true}"#,
+        );
+
+        // Single NOT and double NOT NOT.
+        assert_ast_round_trip(
+            "NOT cam",
+            &QueryAstNode::Not {
+                child: Box::new(ast_term("cam", false)),
+            },
+            r#"{"type":"not","child":{"type":"term","value":"cam","quoted":false}}"#,
+        );
+        assert_ast_round_trip(
+            "NOT NOT a",
+            &QueryAstNode::Not {
+                child: Box::new(QueryAstNode::Not {
+                    child: Box::new(ast_term("a", false)),
+                }),
+            },
+            r#"{"type":"not","child":{"type":"not","child":{"type":"term","value":"a","quoted":false}}}"#,
+        );
+    }
+
+    #[test]
+    fn to_ast_casing_unicode_escapes_and_quoting_round_trip() {
+        // Original casing preservation (would fail if emitted from needle_lower).
+        assert_ast_round_trip(
+            "Ubuntu",
+            &ast_term("Ubuntu", false),
+            r#"{"type":"term","value":"Ubuntu","quoted":false}"#,
+        );
+        assert_ast_round_trip(
+            "4K",
+            &ast_term("4K", false),
+            r#"{"type":"term","value":"4K","quoted":false}"#,
+        );
+        assert_ast_round_trip(
+            r#""AND""#,
+            &ast_term("AND", true),
+            r#"{"type":"term","value":"AND","quoted":true}"#,
+        );
+
+        // Escaped backslash and Unicode/CJK terms.
+        assert_ast_round_trip(
+            r#""東京 \\ Café""#,
+            &ast_term(r"東京 \ Café", true),
+            r#"{"type":"term","value":"東京 \\ Café","quoted":true}"#,
+        );
+        assert_ast_round_trip(
+            "東京",
+            &ast_term("東京", false),
+            r#"{"type":"term","value":"東京","quoted":false}"#,
+        );
+
+        // Identical term text contrasting quoted: false vs quoted: true.
+        let unquoted = ParsedQuery::parse("ubuntu").expect("valid query").to_ast();
+        let quoted = ParsedQuery::parse(r#""ubuntu""#).expect("valid query").to_ast();
+        assert_ne!(unquoted, quoted);
+        assert_ne!(
+            serde_json::to_string(&unquoted).expect("serialize unquoted"),
+            serde_json::to_string(&quoted).expect("serialize quoted")
+        );
+        assert_ast_round_trip(
+            r#""ubuntu""#,
+            &ast_term("ubuntu", true),
+            r#"{"type":"term","value":"ubuntu","quoted":true}"#,
+        );
+
+        // Bare parenthesized single-term transparency.
+        assert_ast_round_trip(
+            "(Ubuntu)",
+            &ast_term("Ubuntu", false),
+            r#"{"type":"term","value":"Ubuntu","quoted":false}"#,
+        );
+    }
+
+    #[test]
+    fn to_ast_and_or_precedence_round_trip() {
+        // Implicit AND and explicit AND produce identical ASTs.
+        let expected_and = QueryAstNode::And {
+            children: vec![ast_term("ubuntu", false), ast_term("24.04", false)],
+        };
+        let expected_and_json =
+            r#"{"type":"and","children":[{"type":"term","value":"ubuntu","quoted":false},{"type":"term","value":"24.04","quoted":false}]}"#;
+        assert_ast_round_trip("ubuntu 24.04", &expected_and, expected_and_json);
+        assert_ast_round_trip("ubuntu AND 24.04", &expected_and, expected_and_json);
+
+        // 3+-child OR flattening.
+        assert_ast_round_trip(
+            "a OR b OR c",
+            &QueryAstNode::Or {
+                children: vec![
+                    ast_term("a", false),
+                    ast_term("b", false),
+                    ast_term("c", false),
+                ],
+            },
+            r#"{"type":"or","children":[{"type":"term","value":"a","quoted":false},{"type":"term","value":"b","quoted":false},{"type":"term","value":"c","quoted":false}]}"#,
+        );
+
+        // OR and nested precedence: a OR b c NOT (d OR "e f").
+        assert_ast_round_trip(
+            r#"a OR b c NOT (d OR "e f")"#,
+            &QueryAstNode::Or {
+                children: vec![
+                    ast_term("a", false),
+                    QueryAstNode::And {
+                        children: vec![
+                            ast_term("b", false),
+                            ast_term("c", false),
+                            QueryAstNode::Not {
+                                child: Box::new(QueryAstNode::Or {
+                                    children: vec![ast_term("d", false), ast_term("e f", true)],
+                                }),
+                            },
+                        ],
+                    },
+                ],
+            },
+            r#"{"type":"or","children":[{"type":"term","value":"a","quoted":false},{"type":"and","children":[{"type":"term","value":"b","quoted":false},{"type":"term","value":"c","quoted":false},{"type":"not","child":{"type":"or","children":[{"type":"term","value":"d","quoted":false},{"type":"term","value":"e f","quoted":true}]}}]}]}"#,
+        );
+    }
+
+    #[test]
+    fn query_ast_node_deserialization_malformed_and_forward_compat() {
+        let invalid_cases = [
+            // Unknown or missing tag.
+            r#"{"type":"unknown","value":"a"}"#,
+            r#"{"value":"a","quoted":false}"#,
+            // Missing or null required fields across all four variants.
+            r#"{"type":"term","value":"a"}"#,
+            r#"{"type":"term","quoted":false}"#,
+            r#"{"type":"term","value":null,"quoted":false}"#,
+            r#"{"type":"term","value":"a","quoted":null}"#,
+            r#"{"type":"not"}"#,
+            r#"{"type":"not","child":null}"#,
+            r#"{"type":"and"}"#,
+            r#"{"type":"and","children":null}"#,
+            r#"{"type":"or"}"#,
+            r#"{"type":"or","children":null}"#,
+        ];
+
+        for raw in invalid_cases {
+            assert!(
+                serde_json::from_str::<QueryAstNode>(raw).is_err(),
+                "expected deserialization error for {raw}"
+            );
+        }
+
+        // Extra unknown fields are ignored for forward compatibility.
+        let forward_compat: QueryAstNode = serde_json::from_str(
+            r#"{"type":"term","value":"a","quoted":false,"future_field":123}"#,
+        )
+        .expect("unknown fields should be ignored");
+        assert_eq!(forward_compat, ast_term("a", false));
     }
 }

@@ -28,7 +28,7 @@ pub use indexer::{
     SearchIndexSource, SearchIndexerHandle, SearchIndexerTask, StepOutcome, rebuild_search_index,
 };
 pub use linear::LinearScanEngine;
-pub use query::{MAX_QUERY_BYTES, MAX_QUERY_DEPTH, MAX_QUERY_TERMS, ParsedQuery};
+pub use query::{MAX_QUERY_BYTES, MAX_QUERY_DEPTH, MAX_QUERY_TERMS, ParsedQuery, QueryAstNode};
 pub use query_compiler::{MAX_COMPILED_CLAUSES, SearchFields, compile_query};
 pub use tantivy_engine::{CompositeSearchEngine, TantivySearchEngine};
 pub use tokenizer::{
