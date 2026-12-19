@@ -323,6 +323,13 @@ mod tests {
                 }))
             })
         }
+
+        fn lookup_by_id(
+            &self,
+            _id: TorrentId,
+        ) -> ServiceFuture<'_, Result<Option<TorrentWithStats>, LookupError>> {
+            Box::pin(async { Ok(None) })
+        }
     }
 
     fn loopback_zero() -> SocketAddr {

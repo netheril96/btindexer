@@ -552,6 +552,31 @@ fn assert_uds_search_only_lookups_and_stats(uds_path: &Path) {
         "HTTP/1.1 404 Not Found",
     );
     assert!(missing_body.contains("not_found"));
+
+    // GET /v1/torrents/by-id/{id}: 200 (with files & stats), 404, 400 invalid_torrent_id, /by-id 404.
+    let by_id_1_body = uds_get_body(uds_path, "/v1/torrents/by-id/1", "HTTP/1.1 200 OK");
+    let by_id_1_json: serde_json::Value =
+        serde_json::from_str(&by_id_1_body).expect("by-id 1 json");
+    assert_eq!(by_id_1_json["id"], 1);
+    assert_eq!(by_id_1_json["name"], "Ubuntu 24.04 LTS");
+    assert_eq!(by_id_1_json["stats"]["discovery_peers"], 12);
+    assert_eq!(by_id_1_json["files"].as_array().expect("files").len(), 2);
+
+    let by_id_missing = uds_get_body(uds_path, "/v1/torrents/by-id/999", "HTTP/1.1 404 Not Found");
+    assert!(by_id_missing.contains("not_found"));
+
+    for bad_id in ["0", "01", "abc", "%FF", "9223372036854775808"] {
+        let bad_body = uds_get_body(
+            uds_path,
+            &format!("/v1/torrents/by-id/{bad_id}"),
+            "HTTP/1.1 400 Bad Request",
+        );
+        let bad_json: serde_json::Value = serde_json::from_str(&bad_body).expect("bad id json");
+        assert_eq!(bad_json["code"], "invalid_torrent_id");
+    }
+
+    let by_id_root_404 = uds_get_body(uds_path, "/v1/torrents/by-id", "HTTP/1.1 404 Not Found");
+    assert!(by_id_root_404.contains("not_found"));
 }
 
 #[cfg(unix)]

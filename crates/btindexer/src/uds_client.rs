@@ -633,6 +633,19 @@ mod tests {
                 let item = self.items.get(&hash).cloned();
                 Box::pin(async move { Ok(item) })
             }
+
+            fn lookup_by_id(
+                &self,
+                id: TorrentId,
+            ) -> ServiceFuture<'_, Result<Option<TorrentWithStats>, crate::error::LookupError>>
+            {
+                let item = self
+                    .items
+                    .values()
+                    .find(|entry| entry.torrent.id == id)
+                    .cloned();
+                Box::pin(async move { Ok(item) })
+            }
         }
 
         struct MockStats;

@@ -303,6 +303,34 @@ impl LookupService for ReadOnlyDerivedLookupService {
                 .map_err(LookupError::from)
         })
     }
+
+    fn lookup_by_id(
+        &self,
+        id: TorrentId,
+    ) -> ServiceFuture<'_, Result<Option<TorrentWithStats>, LookupError>> {
+        let store = Arc::clone(&self.store);
+        let mut shutdown_rx = self.shutdown_rx.clone();
+        Box::pin(async move {
+            if *shutdown_rx.borrow() {
+                return Err(LookupError::Cancelled);
+            }
+
+            let now_unix = current_unix_secs();
+            let mut join = tokio::task::spawn_blocking(move || store.get_by_id(id, now_unix));
+
+            let res = tokio::select! {
+                biased;
+                () = crate::api::wait_for_shutdown(&mut shutdown_rx) => {
+                    let _ = join.await;
+                    return Err(LookupError::Cancelled);
+                }
+                res = &mut join => res,
+            };
+
+            res.map_err(|err| LookupError::Store(StoreError::Io(io::Error::other(err))))?
+                .map_err(LookupError::from)
+        })
+    }
 }
 
 struct LiveLookupService {
@@ -324,6 +352,20 @@ impl LookupService for LiveLookupService {
             .await
             .map_err(|err| LookupError::Store(StoreError::Io(io::Error::other(err))))?
             .map_err(LookupError::from)
+        })
+    }
+
+    fn lookup_by_id(
+        &self,
+        id: TorrentId,
+    ) -> ServiceFuture<'_, Result<Option<TorrentWithStats>, LookupError>> {
+        let store = Arc::clone(&self.store);
+        Box::pin(async move {
+            let now_unix = current_unix_secs();
+            tokio::task::spawn_blocking(move || store.get_by_id(id, now_unix))
+                .await
+                .map_err(|err| LookupError::Store(StoreError::Io(io::Error::other(err))))?
+                .map_err(LookupError::from)
         })
     }
 }
@@ -3591,5 +3633,103 @@ mod tests {
             .expect_err("cli with disabled api must fail");
         assert!(matches!(err, AppError::Usage(_)));
         assert_eq!(err.exit_code_u8(), 2);
+    }
+
+    #[tokio::test]
+    async fn live_and_read_only_lookup_services_support_lookup_by_id_and_cancellation() {
+        use std::num::NonZeroU64;
+
+        use bt_protocol::metainfo::TorrentFile;
+        use bt_store::TriageDecision;
+
+        let dir = TempDir::new().expect("tempdir");
+        let cfg_path = write_test_config(&dir, false);
+        let cfg = bt_config::load_from_file(&cfg_path)
+            .expect("load config")
+            .config;
+
+        let v1: InfoHashV1 = "11223344556677889900aabbccddeeff00112233"
+            .parse()
+            .expect("v1");
+        let now = current_unix_secs();
+        let rec = NewTorrentRecord::new(
+            InfoHash::V1(v1),
+            "Arch Linux".to_owned(),
+            20_000,
+            StoredFilesLayout::MultiFile {
+                total_files: NonZeroU64::new(2).expect("nz"),
+                top_files: vec![
+                    TorrentFile {
+                        path: "arch.iso".to_owned(),
+                        size: 19_000,
+                    },
+                    TorrentFile {
+                        path: "arch.iso.sig".to_owned(),
+                        size: 1_000,
+                    },
+                ],
+            },
+            false,
+            Some("dht".to_owned()),
+            now,
+            4,
+        )
+        .expect("record");
+
+        let (store, _) = TorrentStore::open(&cfg.storage).expect("open store");
+        let outcome = store.persist_batch(&[rec]).expect("persist");
+        let id = outcome.inserted[0].0;
+        let missing_id = TorrentId::try_from_u64(999).expect("missing id");
+
+        // Record an un-flushed passive hit into SwarmStatsBuffer so live lookup sees merged stats.
+        let decisions = store
+            .triage_batch(&[v1.to_dht_hash()], now)
+            .expect("triage_batch");
+        assert_eq!(decisions, vec![(v1.to_dht_hash(), TriageDecision::SkipKnown(id))]);
+        assert_eq!(store.stats().expect("stats").dirty_stats_entries, 1);
+
+        let live_store = Arc::new(store);
+        let live_lookup = LiveLookupService {
+            store: Arc::clone(&live_store),
+        };
+        let live_found = live_lookup
+            .lookup_by_id(id)
+            .await
+            .expect("live lookup_by_id ok")
+            .expect("live torrent present");
+        assert_eq!(live_found.torrent.id, id);
+        assert_eq!(live_found.torrent.files.len(), 2);
+        let live_stats = live_found.stats.expect("merged live stats");
+        assert_eq!(live_stats.passive_hits_total, 1);
+        assert!(live_stats.recent_activity_milli > 0);
+        assert!(live_lookup.lookup_by_id(missing_id).await.expect("missing").is_none());
+
+        live_store.sync().expect("sync store");
+        drop(live_lookup);
+        drop(live_store);
+
+        let ro_store = Arc::new(
+            ReadOnlyLookupStore::open_existing(&cfg.storage).expect("open ReadOnlyLookupStore"),
+        );
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let ro_lookup = ReadOnlyDerivedLookupService {
+            store: Arc::clone(&ro_store),
+            shutdown_rx,
+        };
+        let ro_found = ro_lookup
+            .lookup_by_id(id)
+            .await
+            .expect("ro lookup_by_id ok")
+            .expect("ro torrent present");
+        assert_eq!(ro_found.torrent.id, id);
+        assert_eq!(ro_found.torrent.files.len(), 2);
+        assert!(ro_found.stats.is_some());
+        assert!(ro_lookup.lookup_by_id(missing_id).await.expect("missing").is_none());
+
+        let _ = shutdown_tx.send(true);
+        assert!(matches!(
+            ro_lookup.lookup_by_id(id).await,
+            Err(LookupError::Cancelled)
+        ));
     }
 }

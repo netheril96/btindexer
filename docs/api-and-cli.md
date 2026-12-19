@@ -65,9 +65,22 @@ Exposes all `StatsDto` gauges and counters in standard Prometheus `0.0.4` text e
 
 Point lookup by case-insensitive 40-hex v1 or 64-hex v2 info-hash.
 
-- `200 OK`: `TorrentDto` JSON (with `files` populated and `stats` populated when available).
+- `200 OK` (also `HEAD`): `TorrentDto` JSON (with `files` populated and `stats` populated when available).
 - `400 Bad Request` (`code: "invalid_infohash"`): `{hash}` is not 40 or 64 valid hex characters.
 - `404 Not Found` (`code: "not_found"`): torrent not present in index.
+- `405 Method Not Allowed`: non-`GET`/`HEAD` HTTP method.
+- `503 Service Unavailable` (`code: "service_unavailable"`): lookup cancelled due to server shutdown or client disconnect.
+- `501 Not Implemented` (`code: "lookup_unavailable"`): point lookup is unavailable on the configured `LookupService`.
+- `500 Internal Server Error` (`code: "internal_error"`): sanitized storage failure.
+
+#### `GET /v1/torrents/by-id/{id}`
+
+`O(1)` SQLite primary-key point lookup by permanent canonical positive decimal `TorrentId` (`1..=9223372036854775807`), returning hydrated metadata and live or read-time-decayed `SwarmStats`.
+
+- `200 OK` (also `HEAD`): `TorrentDto` JSON (with `files` populated and `stats` populated when available).
+- `400 Bad Request` (`code: "invalid_torrent_id"`): `{id}` contains non-ASCII digits (or invalid UTF-8 percent-encoding), is `0` or has leading zeros (e.g. `01`), or is outside `1..=9223372036854775807`.
+- `404 Not Found` (`code: "not_found"`): torrent ID not found, or missing/extra path segments (such as `/v1/torrents/by-id` or `/v1/torrents/by-id/`).
+- `405 Method Not Allowed`: non-`GET`/`HEAD` HTTP method.
 - `503 Service Unavailable` (`code: "service_unavailable"`): lookup cancelled due to server shutdown or client disconnect.
 - `501 Not Implemented` (`code: "lookup_unavailable"`): point lookup is unavailable on the configured `LookupService`.
 - `500 Internal Server Error` (`code: "internal_error"`): sanitized storage failure.
@@ -103,6 +116,7 @@ Streams matching `TorrentDto` records as `Content-Type: application/x-ndjson` (o
 curl -fsS http://127.0.0.1:8080/healthz
 curl -fsS http://127.0.0.1:8080/v1/stats
 curl -fsS http://127.0.0.1:8080/v1/torrents/0123456789abcdef0123456789abcdef01234567
+curl -fsS http://127.0.0.1:8080/v1/torrents/by-id/1
 curl -fsS -G --data-urlencode 'q=ubuntu NOT beta' --data-urlencode 'limit=5' \
   http://127.0.0.1:8080/v1/search
 
@@ -129,7 +143,7 @@ Invalid `search` queries and invalid `lookup` hashes always fail fast with exit 
 | Command | Mode / Locking | Description |
 | --- | --- | --- |
 | `btindexer serve [--web-ui-dir <PATH>]` | Holds `<derived_dir>.lock` and (if enabled) `<search_index_dir>.lock` | Runs DHT crawler, `TorrentStore`, background `SearchIndexerTask`, and HTTP/UDS API (plus optional static WebUI on `/` when `api.web_ui_dir` or `--web-ui-dir` is set; `--web-ui-dir` overrides `api.web_ui_dir`). |
-| `btindexer serve --search-only [--web-ui-dir <PATH>]` | Read-only SQLite WAL + lock-free `search_index/` + holds `<derived_dir>.lock` | Serves `O(1)` `/v1/torrents/{hash}`, `/v1/search` (all modes), `/v1/stats`, `/metrics`, `/healthz`, and optional static WebUI on `/` from existing `metadata.db`, `derived/`, and `search_index/` (when enabled) without binding DHT/uTP sockets or acquiring `<search_index_dir>.lock`. Aborts fast (exit `1`) if `web_ui_dir` is invalid/missing/unreadable/overlapping or if `metadata.db`, `derived/`, or enabled `search_index/` is missing/incompatible or `<derived_dir>.lock` is held; fails with exit `2` if `api.disable_api` is `true` or `--web-ui-dir` is malformed/overlapping. |
+| `btindexer serve --search-only [--web-ui-dir <PATH>]` | Read-only SQLite WAL + lock-free `search_index/` + holds `<derived_dir>.lock` | Serves `O(1)` `/v1/torrents/{hash}`, `/v1/torrents/by-id/{id}`, `/v1/search` (all modes), `/v1/stats`, `/metrics`, `/healthz`, and optional static WebUI on `/` from existing `metadata.db`, `derived/`, and `search_index/` (when enabled) without binding DHT/uTP sockets or acquiring `<search_index_dir>.lock`. Aborts fast (exit `1`) if `web_ui_dir` is invalid/missing/unreadable/overlapping or if `metadata.db`, `derived/`, or enabled `search_index/` is missing/incompatible or `<derived_dir>.lock` is held; fails with exit `2` if `api.disable_api` is `true` or `--web-ui-dir` is malformed/overlapping. |
 | `btindexer search <QUERY>` | Online UDS (default) or `--offline` concurrent SQLite WAL + lock-free `search_index/` | Searches indexed torrents (`--mode stream\|ranked\|linear`, default `stream`, `--include-files`, `--limit <N>`, `--format text\|ndjson`, `--socket <PATH>`, `--offline`). Concurrent `--offline --mode stream\|ranked` reads work without acquiring `<search_index_dir>.lock` even while `btindexer serve` is running. |
 | `btindexer lookup <HASH>` | Online UDS (default) or `--offline` (`<derived_dir>.lock`) | Looks up 40-hex v1 or 64-hex v2 hash (`--format text\|json`, `--socket <PATH>`, `--offline`). In `--offline` mode, fails with exit `1` if `serve` holds `<derived_dir>.lock`. |
 | `btindexer stats` | Online UDS (default) or `--offline` SQLite + lock/index check | Prints server, store, search index, and (online daemon) DHT/metainfo/crawler stats (`--format text\|json`, `--socket <PATH>`, `--offline`). |

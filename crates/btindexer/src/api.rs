@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::rejection::QueryRejection;
+use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{FromRequestParts, Path, Query, Request, State};
 use axum::handler::HandlerWithoutStateExt as _;
 use axum::http::header::{
@@ -21,7 +21,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{any, get};
 use bt_search::{ParsedQuery, SearchEngine, SearchError, SearchMode, SearchRequest, SearchStream};
-use bt_store::TorrentWithStats;
+use bt_store::{TorrentId, TorrentWithStats};
 use futures_util::stream;
 use serde::Deserialize;
 use tokio::sync::watch;
@@ -41,12 +41,18 @@ const STREAM_ERROR_NDJSON: &[u8] = br#"{"error":"search stream failed","code":"s
 /// Object-safe boxed future type alias for API service traits.
 pub type ServiceFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Narrow asynchronous point-lookup boundary for `GET /v1/torrents/{hash}`.
+/// Narrow asynchronous point-lookup boundary for `GET /v1/torrents/{hash}` and `GET /v1/torrents/by-id/{id}`.
 pub trait LookupService: Send + Sync + 'static {
     /// Looks up a single torrent by v1 or v2 info-hash.
     fn lookup(
         &self,
         hash: LookupHash,
+    ) -> ServiceFuture<'_, Result<Option<TorrentWithStats>, LookupError>>;
+
+    /// Looks up a single torrent by permanent SQLite [`TorrentId`].
+    fn lookup_by_id(
+        &self,
+        id: TorrentId,
     ) -> ServiceFuture<'_, Result<Option<TorrentWithStats>, LookupError>>;
 }
 
@@ -141,6 +147,34 @@ fn query_rejection_response(rejection: &QueryRejection) -> Response {
         rejection.body_text(),
         "invalid_query_params",
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum ParseTorrentIdError {
+    #[error("torrent ID must not be empty")]
+    Empty,
+    #[error("torrent ID must contain only ASCII digits")]
+    NonAsciiDigits,
+    #[error("torrent ID must be a positive canonical integer without leading zeros")]
+    LeadingZeroOrZero,
+    #[error("torrent ID out of range (1..=9223372036854775807)")]
+    OutOfRange,
+}
+
+pub(crate) fn parse_torrent_id_param(raw: &str) -> Result<TorrentId, ParseTorrentIdError> {
+    if raw.is_empty() {
+        return Err(ParseTorrentIdError::Empty);
+    }
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ParseTorrentIdError::NonAsciiDigits);
+    }
+    if raw.starts_with('0') {
+        return Err(ParseTorrentIdError::LeadingZeroOrZero);
+    }
+    let parsed = raw
+        .parse::<u64>()
+        .map_err(|_| ParseTorrentIdError::OutOfRange)?;
+    TorrentId::try_from_u64(parsed).map_err(|_| ParseTorrentIdError::OutOfRange)
 }
 
 fn api_error_response(
@@ -371,6 +405,31 @@ fn render_lookup_result(result: Result<Option<TorrentWithStats>, LookupError>) -
     }
 }
 
+async fn lookup_torrent_by_id_handler(
+    State(state): State<ApiState>,
+    raw_id: Result<Path<String>, PathRejection>,
+) -> Response {
+    let Ok(Path(raw_id)) = raw_id else {
+        return api_error_response(
+            StatusCode::BAD_REQUEST,
+            ParseTorrentIdError::NonAsciiDigits.to_string(),
+            "invalid_torrent_id",
+        );
+    };
+    let id = match parse_torrent_id_param(&raw_id) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return api_error_response(
+                StatusCode::BAD_REQUEST,
+                err.to_string(),
+                "invalid_torrent_id",
+            );
+        }
+    };
+
+    render_lookup_result(state.lookup.lookup_by_id(id).await)
+}
+
 async fn lookup_torrent_handler(
     State(state): State<ApiState>,
     Path(raw_hash): Path<String>,
@@ -436,6 +495,9 @@ async fn healthz_handler(State(state): State<ApiState>) -> Response {
 pub fn build_router(state: ApiState) -> Router {
     let base = Router::new()
         .route("/v1/search", get(search_handler))
+        .route("/v1/torrents/by-id/{id}", get(lookup_torrent_by_id_handler))
+        .route("/v1/torrents/by-id", any(not_found_handler))
+        .route("/v1/torrents/by-id/", any(not_found_handler))
         .route("/v1/torrents/{hash}", get(lookup_torrent_handler))
         .route("/v1/stats", get(stats_handler))
         .route("/v1", any(not_found_handler))
@@ -528,14 +590,20 @@ mod tests {
     }
 
     struct FakeLookup {
+        recorded_ids: Mutex<Vec<TorrentId>>,
         result: Mutex<Option<Result<Option<TorrentWithStats>, LookupError>>>,
     }
 
     impl FakeLookup {
         fn new(res: Result<Option<TorrentWithStats>, LookupError>) -> Self {
             Self {
+                recorded_ids: Mutex::new(Vec::new()),
                 result: Mutex::new(Some(res)),
             }
+        }
+
+        fn recorded_ids(&self) -> Vec<TorrentId> {
+            self.recorded_ids.lock().expect("lock").clone()
         }
     }
 
@@ -544,6 +612,20 @@ mod tests {
             &self,
             _hash: LookupHash,
         ) -> ServiceFuture<'_, Result<Option<TorrentWithStats>, LookupError>> {
+            let res = self
+                .result
+                .lock()
+                .expect("lock")
+                .take()
+                .expect("single call");
+            Box::pin(async move { res })
+        }
+
+        fn lookup_by_id(
+            &self,
+            id: TorrentId,
+        ) -> ServiceFuture<'_, Result<Option<TorrentWithStats>, LookupError>> {
+            self.recorded_ids.lock().expect("lock").push(id);
             let res = self
                 .result
                 .lock()
@@ -1567,5 +1649,279 @@ mod tests {
         let shadow_dto: ApiErrorDto =
             serde_json::from_str(&response_text(v1_shadow).await).expect("ApiErrorDto");
         assert_eq!(shadow_dto.code, "not_found");
+    }
+
+    #[test]
+    fn parse_torrent_id_param_validates_canonical_bounds_and_rejects_malformed_inputs() {
+        assert_eq!(
+            parse_torrent_id_param("1"),
+            Ok(TorrentId::try_from_u64(1).expect("id 1"))
+        );
+        assert_eq!(
+            parse_torrent_id_param("9223372036854775807"),
+            Ok(TorrentId::try_from_i64(i64::MAX).expect("max id"))
+        );
+
+        assert_eq!(parse_torrent_id_param(""), Err(ParseTorrentIdError::Empty));
+        for non_ascii in ["-1", "+1", " 1", "1 ", "1_000", "0abc", "abc", "١", "१"] {
+            assert_eq!(
+                parse_torrent_id_param(non_ascii),
+                Err(ParseTorrentIdError::NonAsciiDigits),
+                "input={non_ascii:?}"
+            );
+        }
+        for leading_zero in ["0", "00", "01"] {
+            assert_eq!(
+                parse_torrent_id_param(leading_zero),
+                Err(ParseTorrentIdError::LeadingZeroOrZero),
+                "input={leading_zero:?}"
+            );
+        }
+        let too_long = "9".repeat(100);
+        for out_of_range in ["9223372036854775808", "18446744073709551615", &too_long] {
+            assert_eq!(
+                parse_torrent_id_param(out_of_range),
+                Err(ParseTorrentIdError::OutOfRange),
+                "input={out_of_range:?}"
+            );
+        }
+    }
+
+    fn sample_by_id_stored_torrent() -> TorrentWithStats {
+        TorrentWithStats {
+            torrent: StoredTorrent {
+                id: TorrentId::try_from_u64(42).expect("id"),
+                info_hash: InfoHash::Hybrid {
+                    v1: sample_v1(),
+                    v2: sample_v2(),
+                },
+                name: "Fedora Workstation".to_owned(),
+                total_size: 2_500_000,
+                file_count: 1,
+                source: Some("dht".to_owned()),
+                flags: TorrentFlags::IS_HYBRID,
+                discovered_at: 1_700_000_000,
+                files: vec![TorrentFile {
+                    path: "fedora.iso".to_owned(),
+                    size: 2_500_000,
+                }],
+            },
+            stats: Some(SwarmStats {
+                last_seen_at: 1_700_000_100,
+                discovery_peers: 8,
+                passive_hits_total: 4,
+                recent_activity_milli: 2_500,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_by_id_route_covers_200_head_404_405_501_503_and_sanitized_500() {
+        let state_for = |lookup: Arc<FakeLookup>| {
+            test_state(
+                Arc::new(FakeSearch::with_hits(Vec::new())),
+                lookup,
+                Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
+                Arc::new(FakeHealth { healthy: true }),
+            )
+            .0
+        };
+
+        // 200 OK with files + stats + recorded TorrentId
+        let lookup_200 = Arc::new(FakeLookup::new(Ok(Some(sample_by_id_stored_torrent()))));
+        let resp_200 = send_get(
+            build_router(state_for(Arc::clone(&lookup_200))),
+            "/v1/torrents/by-id/42",
+        )
+        .await;
+        assert_eq!(resp_200.status(), StatusCode::OK);
+        assert_security_headers(&resp_200);
+        assert_eq!(
+            lookup_200.recorded_ids(),
+            vec![TorrentId::try_from_u64(42).expect("id 42")]
+        );
+        let json_200: serde_json::Value =
+            serde_json::from_str(&response_text(resp_200).await).expect("json 200");
+        assert_eq!(json_200["id"], 42);
+        assert_eq!(json_200["files"][0]["path"], "fedora.iso");
+        assert_eq!(json_200["stats"]["discovery_peers"], 8);
+
+        // HEAD /v1/torrents/by-id/1 -> 200 empty body
+        let lookup_head = Arc::new(FakeLookup::new(Ok(Some(sample_by_id_stored_torrent()))));
+        let resp_head = send_method(
+            build_router(state_for(Arc::clone(&lookup_head))),
+            axum::http::Method::HEAD,
+            "/v1/torrents/by-id/1",
+        )
+        .await;
+        assert_eq!(resp_head.status(), StatusCode::OK);
+        assert_security_headers(&resp_head);
+        assert_eq!(response_text(resp_head).await, "");
+        assert_eq!(
+            lookup_head.recorded_ids(),
+            vec![TorrentId::try_from_u64(1).expect("id 1")]
+        );
+
+        // 404 not_found (records TorrentId)
+        let lookup_404 = Arc::new(FakeLookup::new(Ok(None)));
+        let resp_404 = send_get(
+            build_router(state_for(Arc::clone(&lookup_404))),
+            "/v1/torrents/by-id/99",
+        )
+        .await;
+        assert_eq!(resp_404.status(), StatusCode::NOT_FOUND);
+        assert_security_headers(&resp_404);
+        assert_eq!(
+            lookup_404.recorded_ids(),
+            vec![TorrentId::try_from_u64(99).expect("id 99")]
+        );
+        let json_404: ApiErrorDto =
+            serde_json::from_str(&response_text(resp_404).await).expect("json 404");
+        assert_eq!(json_404.code, "not_found");
+
+        // 405 Method Not Allowed
+        let lookup_405 = Arc::new(FakeLookup::new(Ok(None)));
+        let resp_405 = send_method(
+            build_router(state_for(Arc::clone(&lookup_405))),
+            axum::http::Method::POST,
+            "/v1/torrents/by-id/1",
+        )
+        .await;
+        assert_eq!(resp_405.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_security_headers(&resp_405);
+        assert_eq!(lookup_405.recorded_ids(), [] as [TorrentId; 0]);
+
+        // 501, 503, and sanitized 500
+        for (err, expected_status, expected_code) in [
+            (
+                LookupError::Unavailable,
+                StatusCode::NOT_IMPLEMENTED,
+                "lookup_unavailable",
+            ),
+            (
+                LookupError::Cancelled,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+            ),
+            (
+                LookupError::Store(StoreError::DerivedMissing(PathBuf::from(
+                    "/secret/derived/dir",
+                ))),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+            ),
+        ] {
+            let lookup_err = Arc::new(FakeLookup::new(Err(err)));
+            let resp = send_get(
+                build_router(state_for(lookup_err)),
+                "/v1/torrents/by-id/1",
+            )
+            .await;
+            assert_eq!(resp.status(), expected_status);
+            assert_security_headers(&resp);
+            let body = response_text(resp).await;
+            assert!(!body.contains("/secret/derived"));
+            let dto: ApiErrorDto = serde_json::from_str(&body).expect("err dto");
+            assert_eq!(dto.code, expected_code);
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_by_id_rejects_invalid_ids_and_non_matching_subpaths_and_preserves_hash_route()
+    {
+        for raw_bad in [
+            "0",
+            "01",
+            "-1",
+            "abc",
+            "9223372036854775808",
+            "%FF",
+            "%201",
+            "%2B1",
+        ] {
+            let lookup = Arc::new(FakeLookup::new(Ok(None)));
+            let (state, _tx) = test_state(
+                Arc::new(FakeSearch::with_hits(Vec::new())),
+                Arc::clone(&lookup) as Arc<dyn LookupService>,
+                Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
+                Arc::new(FakeHealth { healthy: true }),
+            );
+            let resp = send_get(build_router(state), &format!("/v1/torrents/by-id/{raw_bad}"))
+                .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "bad={raw_bad}");
+            assert_eq!(
+                resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+                Some("application/json")
+            );
+            assert_security_headers(&resp);
+            assert_eq!(lookup.recorded_ids(), [] as [TorrentId; 0], "bad={raw_bad}");
+            let dto: ApiErrorDto =
+                serde_json::from_str(&response_text(resp).await).expect("bad dto");
+            assert_eq!(dto.code, "invalid_torrent_id", "bad={raw_bad}");
+        }
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let web_ui = tmp.path().join("webui");
+        std::fs::create_dir_all(&web_ui).expect("create webui");
+        std::fs::write(web_ui.join("index.html"), "<!doctype html><h1>ui</h1>")
+            .expect("index.html");
+        let verified =
+            VerifiedWebUiDir::open_existing(&web_ui, &[], tmp.path()).expect("verified webui");
+
+        for web_ui_opt in [None, Some(verified)] {
+            for (method, uri) in [
+                (axum::http::Method::GET, "/v1/torrents/by-id"),
+                (axum::http::Method::POST, "/v1/torrents/by-id"),
+                (axum::http::Method::GET, "/v1/torrents/by-id/"),
+                (axum::http::Method::POST, "/v1/torrents/by-id/"),
+                (axum::http::Method::GET, "/v1/torrents/by-id/1/"),
+                (axum::http::Method::POST, "/v1/torrents/by-id/1/"),
+                (axum::http::Method::GET, "/v1/torrents/by-id/1/extra"),
+                (axum::http::Method::POST, "/v1/torrents/by-id/1/extra"),
+            ] {
+                let lookup = Arc::new(FakeLookup::new(Ok(None)));
+                let (mut state, _tx) = test_state(
+                    Arc::new(FakeSearch::with_hits(Vec::new())),
+                    Arc::clone(&lookup) as Arc<dyn LookupService>,
+                    Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
+                    Arc::new(FakeHealth { healthy: true }),
+                );
+                state.web_ui_dir = web_ui_opt.clone();
+                let resp = send_method(build_router(state), method.clone(), uri).await;
+                assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+                assert_security_headers(&resp);
+                assert_eq!(
+                    lookup.recorded_ids(),
+                    [] as [TorrentId; 0],
+                    "{method} {uri}"
+                );
+                let dto: ApiErrorDto =
+                    serde_json::from_str(&response_text(resp).await).expect("404 dto");
+                assert_eq!(dto.code, "not_found", "{method} {uri}");
+            }
+        }
+
+        // Existing /v1/torrents/{hash} route stays intact for valid hash and numeric invalid_infohash.
+        let (state_bad_hash, _tx) = test_state(
+            Arc::new(FakeSearch::with_hits(Vec::new())),
+            Arc::new(FakeLookup::new(Ok(None))),
+            Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
+            Arc::new(FakeHealth { healthy: true }),
+        );
+        let resp_bad_hash = send_get(build_router(state_bad_hash), "/v1/torrents/123").await;
+        assert_eq!(resp_bad_hash.status(), StatusCode::BAD_REQUEST);
+        let bad_hash_dto: ApiErrorDto =
+            serde_json::from_str(&response_text(resp_bad_hash).await).expect("bad hash dto");
+        assert_eq!(bad_hash_dto.code, "invalid_infohash");
+
+        let (state_ok_hash, _tx) = test_state(
+            Arc::new(FakeSearch::with_hits(Vec::new())),
+            Arc::new(FakeLookup::new(Ok(Some(sample_by_id_stored_torrent())))),
+            Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
+            Arc::new(FakeHealth { healthy: true }),
+        );
+        let resp_ok_hash =
+            send_get(build_router(state_ok_hash), &format!("/v1/torrents/{}", sample_v1())).await;
+        assert_eq!(resp_ok_hash.status(), StatusCode::OK);
     }
 }
