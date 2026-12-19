@@ -881,6 +881,19 @@ impl SqliteMetadataReader {
         &self.path
     }
 
+    /// Returns `true` when the underlying SQLite connection is in autocommit mode (no open
+    /// transaction).
+    #[must_use]
+    pub(crate) fn is_autocommit(&self) -> bool {
+        self.conn.is_autocommit()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_uncommitted_tx_for_test(&self) -> Result<(), StoreError> {
+        self.conn.execute_batch("BEGIN")?;
+        Ok(())
+    }
+
     /// Sequentially scans `id, v1_hash, v2_hash` from `torrents` and returns the set of active
     /// [`DhtHash`] keys needed for duplicate suppression.
     ///

@@ -7,8 +7,10 @@ use std::fs::{self, OpenOptions, TryLockError};
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use bt_config::path_safety::{
@@ -34,6 +36,7 @@ use crate::types::{
 
 const TAIL_SYNC_CHUNK_SIZE: NonZeroUsize = NonZeroUsize::new(4096).expect("non-zero");
 const REBUILD_CHUNK_SIZE: NonZeroUsize = NonZeroUsize::new(4096).expect("non-zero");
+const DEFAULT_READ_POOL_MAX_IDLE: usize = 4;
 const SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 /// Summary returned by [`TorrentStore::open`] describing initial watermark state and crash replay.
@@ -147,19 +150,124 @@ impl StoreLock {
     }
 }
 
+#[derive(Debug)]
+struct PooledReader {
+    reader: SqliteMetadataReader,
+    #[cfg(unix)]
+    file_id: (u64, u64),
+}
+
+fn stat_db_file(path: &Path) -> Result<fs::Metadata, StoreError> {
+    match fs::metadata(path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                return Err(StoreError::InvalidPath(path.to_path_buf()));
+            }
+            Ok(meta)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(StoreError::NotFound(path.to_path_buf()))
+        }
+        Err(err) => Err(StoreError::Io(err)),
+    }
+}
+
+#[derive(Debug)]
+struct ReadOnlySqlitePool {
+    db_path: PathBuf,
+    max_idle: usize,
+    idle: Mutex<Vec<PooledReader>>,
+    #[cfg(test)]
+    open_count: AtomicUsize,
+}
+
+impl ReadOnlySqlitePool {
+    fn new(db_path: PathBuf) -> Self {
+        Self::with_max_idle(db_path, DEFAULT_READ_POOL_MAX_IDLE)
+    }
+
+    fn with_max_idle(db_path: PathBuf, max_idle: usize) -> Self {
+        Self {
+            db_path,
+            max_idle,
+            idle: Mutex::new(Vec::with_capacity(max_idle)),
+            #[cfg(test)]
+            open_count: AtomicUsize::new(0),
+        }
+    }
+
+    fn open_fresh(&self) -> Result<PooledReader, StoreError> {
+        #[cfg(unix)]
+        let file_id = {
+            let meta = stat_db_file(&self.db_path)?;
+            (meta.dev(), meta.ino())
+        };
+        let reader = SqliteMetadataReader::open_readonly(&self.db_path)?;
+        #[cfg(test)]
+        self.open_count.fetch_add(1, Ordering::Relaxed);
+        Ok(PooledReader {
+            reader,
+            #[cfg(unix)]
+            file_id,
+        })
+    }
+
+    fn with_reader<T>(
+        &self,
+        f: impl FnOnce(&SqliteMetadataReader) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let pooled_opt = {
+            let mut guard = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.pop()
+        };
+        let pooled = match pooled_opt {
+            Some(existing) => {
+                // Fail closed if `metadata.db` was deleted or atomically replaced while idle.
+                let meta = stat_db_file(&self.db_path)?;
+                #[cfg(unix)]
+                let same_file = (meta.dev(), meta.ino()) == existing.file_id;
+                #[cfg(not(unix))]
+                let same_file = {
+                    let _ = meta;
+                    true
+                };
+                if same_file {
+                    existing
+                } else {
+                    drop(existing);
+                    self.open_fresh()?
+                }
+            }
+            None => self.open_fresh()?,
+        };
+
+        let result = f(&pooled.reader);
+        let should_return = !matches!(result, Err(StoreError::Sqlite(_) | StoreError::Cancelled))
+            && pooled.reader.is_autocommit();
+        if should_return {
+            let mut guard = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.len() < self.max_idle {
+                guard.push(pooled);
+            }
+        }
+        result
+    }
+}
+
 /// Unified storage engine coordinating permanent SQLite metadata, disposable Fjall derived state,
 /// S3-FIFO triage cache, and passive swarm stats buffering.
 #[derive(Debug)]
 pub struct TorrentStore {
     metadata_db_path: PathBuf,
     sqlite: Mutex<SqliteMetadataStore>,
+    reader_pool: ReadOnlySqlitePool,
     derived: DerivedStore,
     triage_cache: TriageCache,
     stats_buffer: SwarmStatsBuffer,
     persist_lock: Mutex<PersistState>,
     #[cfg(test)]
     fail_next_derived_commit: AtomicBool,
-    /// Drop `sqlite`, `derived`, and all internal handles before releasing `<derived_dir>.lock`.
+    /// Drop `sqlite`, `reader_pool`, `derived`, and all internal handles before releasing `<derived_dir>.lock`.
     _lock: StoreLock,
 }
 
@@ -197,6 +305,7 @@ impl TorrentStore {
         let store = Self {
             metadata_db_path: cfg.metadata_db_path.clone(),
             sqlite: Mutex::new(sqlite),
+            reader_pool: ReadOnlySqlitePool::new(cfg.metadata_db_path.clone()),
             derived,
             triage_cache,
             stats_buffer: SwarmStatsBuffer::new(),
@@ -587,14 +696,15 @@ impl TorrentStore {
         SqliteMetadataReader::open_readonly(&self.metadata_db_path)
     }
 
-    /// Performs an `O(1)` SQLite readability check (`SELECT MAX(id) FROM torrents`) on an
-    /// independent read-only WAL reader without acquiring `self.sqlite`.
+    /// Performs an `O(1)` SQLite readability check (`SELECT MAX(id) FROM torrents`) on a
+    /// pooled read-only WAL reader without acquiring `self.sqlite`.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] if opening the read-only WAL reader or `health_check` fails.
     pub fn health_check(&self) -> Result<(), StoreError> {
-        self.open_metadata_reader()?.health_check()
+        self.reader_pool
+            .with_reader(SqliteMetadataReader::health_check)
     }
 
     /// Runs the one-time non-blocking `v1 -> v2` `torrent_count` backfill if `metadata_stats`
@@ -640,9 +750,10 @@ impl TorrentStore {
         v1: InfoHashV1,
         now_unix: u64,
     ) -> Result<Option<TorrentWithStats>, StoreError> {
-        let reader = self.open_metadata_reader()?;
-        lookup_v1_inner(&self.derived, &reader, v1, |id| {
-            self.stats_buffer.read_merged(id, &self.derived, now_unix)
+        self.reader_pool.with_reader(|reader| {
+            lookup_v1_inner(&self.derived, reader, v1, |id| {
+                self.stats_buffer.read_merged(id, &self.derived, now_unix)
+            })
         })
     }
 
@@ -657,9 +768,10 @@ impl TorrentStore {
         v2: InfoHashV2,
         now_unix: u64,
     ) -> Result<Option<TorrentWithStats>, StoreError> {
-        let reader = self.open_metadata_reader()?;
-        lookup_v2_inner(&self.derived, &reader, v2, |id| {
-            self.stats_buffer.read_merged(id, &self.derived, now_unix)
+        self.reader_pool.with_reader(|reader| {
+            lookup_v2_inner(&self.derived, reader, v2, |id| {
+                self.stats_buffer.read_merged(id, &self.derived, now_unix)
+            })
         })
     }
 
@@ -673,8 +785,7 @@ impl TorrentStore {
         id: TorrentId,
         now_unix: u64,
     ) -> Result<Option<TorrentWithStats>, StoreError> {
-        let reader = self.open_metadata_reader()?;
-        let Some(torrent) = reader.get_by_id(id)? else {
+        let Some(torrent) = self.reader_pool.with_reader(|reader| reader.get_by_id(id))? else {
             return Ok(None);
         };
         let stats = self.stats_buffer.read_merged(id, &self.derived, now_unix)?;
@@ -700,8 +811,7 @@ impl TorrentStore {
     ///
     /// Returns [`StoreError`] on SQLite or Fjall read failure.
     pub fn stats(&self) -> Result<StoreStats, StoreError> {
-        let reader = self.open_metadata_reader()?;
-        let metadata = reader.stats()?;
+        let metadata = self.reader_pool.with_reader(SqliteMetadataReader::stats)?;
         let last_indexed_id = self.derived.last_indexed_id()?;
         Ok(StoreStats {
             metadata,
@@ -797,7 +907,8 @@ impl TorrentStore {
 pub struct ReadOnlyLookupStore {
     derived: DerivedStore,
     metadata_db_path: PathBuf,
-    /// Drop `derived` (and its Fjall handles/threads) before releasing `<derived_dir>.lock`.
+    reader_pool: ReadOnlySqlitePool,
+    /// Drop `derived` (and its Fjall handles/threads) and `reader_pool` before releasing `<derived_dir>.lock`.
     _lock: StoreLock,
 }
 
@@ -829,6 +940,7 @@ impl ReadOnlyLookupStore {
         Ok(Self {
             derived: handles.derived,
             metadata_db_path: cfg.metadata_db_path.clone(),
+            reader_pool: ReadOnlySqlitePool::new(cfg.metadata_db_path.clone()),
             _lock: handles.lock,
         })
     }
@@ -870,21 +982,22 @@ impl ReadOnlyLookupStore {
         now_unix: u64,
         cancel: &BackfillCancellation,
     ) -> Result<Option<TorrentWithStats>, StoreError> {
-        let reader = self.open_metadata_reader()?;
-        if let Some(found) = lookup_v1_inner(&self.derived, &reader, v1, |id| {
-            read_decayed_offline_stats(&self.derived, id, now_unix)
-        })? {
-            return Ok(Some(found));
-        }
+        self.reader_pool.with_reader(|reader| {
+            if let Some(found) = lookup_v1_inner(&self.derived, reader, v1, |id| {
+                read_decayed_offline_stats(&self.derived, id, now_unix)
+            })? {
+                return Ok(Some(found));
+            }
 
-        let TailRange::UnindexedAfter(after_id) = self.tail_range(&reader)? else {
-            return Ok(None);
-        };
-        let torrent = reader.find_by_v1_after(v1, after_id, cancel)?;
-        Ok(torrent.map(|torrent| TorrentWithStats {
-            torrent,
-            stats: None,
-        }))
+            let TailRange::UnindexedAfter(after_id) = self.tail_range(reader)? else {
+                return Ok(None);
+            };
+            let torrent = reader.find_by_v1_after(v1, after_id, cancel)?;
+            Ok(torrent.map(|torrent| TorrentWithStats {
+                torrent,
+                stats: None,
+            }))
+        })
     }
 
     /// Looks up a torrent by 32-byte v2 info-hash in `O(1)` via Fjall `dht_hash_to_id` with full
@@ -901,21 +1014,22 @@ impl ReadOnlyLookupStore {
         now_unix: u64,
         cancel: &BackfillCancellation,
     ) -> Result<Option<TorrentWithStats>, StoreError> {
-        let reader = self.open_metadata_reader()?;
-        if let Some(found) = lookup_v2_inner(&self.derived, &reader, v2, |id| {
-            read_decayed_offline_stats(&self.derived, id, now_unix)
-        })? {
-            return Ok(Some(found));
-        }
+        self.reader_pool.with_reader(|reader| {
+            if let Some(found) = lookup_v2_inner(&self.derived, reader, v2, |id| {
+                read_decayed_offline_stats(&self.derived, id, now_unix)
+            })? {
+                return Ok(Some(found));
+            }
 
-        let TailRange::UnindexedAfter(after_id) = self.tail_range(&reader)? else {
-            return Ok(None);
-        };
-        let torrent = reader.find_by_v2_after(v2, after_id, cancel)?;
-        Ok(torrent.map(|torrent| TorrentWithStats {
-            torrent,
-            stats: None,
-        }))
+            let TailRange::UnindexedAfter(after_id) = self.tail_range(reader)? else {
+                return Ok(None);
+            };
+            let torrent = reader.find_by_v2_after(v2, after_id, cancel)?;
+            Ok(torrent.map(|torrent| TorrentWithStats {
+                torrent,
+                stats: None,
+            }))
+        })
     }
 
     /// Fetches a hydrated torrent and read-time decayed [`SwarmStats`] by permanent [`TorrentId`]
@@ -929,8 +1043,7 @@ impl ReadOnlyLookupStore {
         id: TorrentId,
         now_unix: u64,
     ) -> Result<Option<TorrentWithStats>, StoreError> {
-        let reader = self.open_metadata_reader()?;
-        let Some(torrent) = reader.get_by_id(id)? else {
+        let Some(torrent) = self.reader_pool.with_reader(|reader| reader.get_by_id(id))? else {
             return Ok(None);
         };
         let stats = read_decayed_offline_stats(&self.derived, id, now_unix)?;
@@ -957,19 +1070,19 @@ impl ReadOnlyLookupStore {
     ///
     /// Returns [`StoreError`] on SQLite or Fjall metadata read failure.
     pub fn stats(&self) -> Result<(MetadataDbStats, u64), StoreError> {
-        let reader = self.open_metadata_reader()?;
-        let meta = reader.stats()?;
+        let meta = self.reader_pool.with_reader(SqliteMetadataReader::stats)?;
         let last_indexed_id = self.derived.last_indexed_id()?;
         Ok((meta, last_indexed_id))
     }
 
-    /// Performs an `O(1)` SQLite readability check on an independent read-only WAL reader.
+    /// Performs an `O(1)` SQLite readability check on a pooled read-only WAL reader.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] if opening the read-only WAL reader or `health_check` fails.
     pub fn health_check(&self) -> Result<(), StoreError> {
-        self.open_metadata_reader()?.health_check()
+        self.reader_pool
+            .with_reader(SqliteMetadataReader::health_check)
     }
 }
 
@@ -3845,5 +3958,176 @@ mod tests {
         let (reopened, _) =
             TorrentStore::open(&cfg).expect("TorrentStore::open succeeds after ro drop");
         drop(reopened);
+    }
+
+    #[test]
+    fn read_only_sqlite_pool_reuses_connections_and_enforces_max_idle() {
+        use std::sync::Barrier;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = test_storage_cfg(tmp.path());
+        let (store, _) = TorrentStore::open(&cfg).expect("open store");
+        store
+            .persist_batch(&[make_record(InfoHash::V1(v1_hash(201)), "pool-reuse", 1_000)])
+            .expect("persist");
+
+        let pool = ReadOnlySqlitePool::with_max_idle(cfg.metadata_db_path.clone(), 2);
+
+        // Sequential calls reuse a single opened connection.
+        for _ in 0..8 {
+            let max_id = pool.with_reader(SqliteMetadataReader::max_id).expect("max_id");
+            assert_eq!(max_id, 1);
+        }
+        assert_eq!(pool.open_count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            pool.idle.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            1
+        );
+
+        // 5 concurrent checkouts exceed max_idle=2 -> opens 4 more (total 5), caps idle at 2.
+        let barrier = Barrier::new(5);
+        std::thread::scope(|s| {
+            for _ in 0..5 {
+                s.spawn(|| {
+                    pool.with_reader(|reader| {
+                        barrier.wait();
+                        reader.max_id()
+                    })
+                    .expect("concurrent read");
+                });
+            }
+        });
+        assert_eq!(pool.open_count.load(Ordering::Relaxed), 5);
+        assert_eq!(
+            pool.idle.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            2
+        );
+
+        // Subsequent sequential reads reuse the 2 idle readers without opening new ones.
+        for _ in 0..4 {
+            pool.with_reader(SqliteMetadataReader::health_check)
+                .expect("health_check");
+        }
+        assert_eq!(pool.open_count.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn read_only_sqlite_pool_evicts_errored_cancelled_and_non_autocommit_readers() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = test_storage_cfg(tmp.path());
+        let (_store, _) = TorrentStore::open(&cfg).expect("open store");
+        let pool = ReadOnlySqlitePool::with_max_idle(cfg.metadata_db_path, 4);
+
+        // Ok(_) returns reader cleanly.
+        pool.with_reader(SqliteMetadataReader::health_check).expect("ok");
+        assert_eq!(
+            pool.idle.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            1
+        );
+
+        // Err(StoreError::Sqlite(_)) evicts reader.
+        let err = pool
+            .with_reader::<()>(|_| Err(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows)))
+            .expect_err("sqlite err");
+        assert!(matches!(err, StoreError::Sqlite(_)));
+        assert_eq!(
+            pool.idle.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            0
+        );
+
+        // Re-populate idle, then Err(StoreError::Cancelled) evicts reader.
+        pool.with_reader(SqliteMetadataReader::health_check).expect("ok");
+        assert_eq!(
+            pool.idle.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            1
+        );
+        let err = pool
+            .with_reader::<()>(|_| Err(StoreError::Cancelled))
+            .expect_err("cancelled");
+        assert!(matches!(err, StoreError::Cancelled));
+        assert_eq!(
+            pool.idle.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            0
+        );
+
+        // Uncommitted transaction (!is_autocommit()) evicts reader even on Ok(()).
+        pool.with_reader(SqliteMetadataReader::health_check).expect("ok");
+        assert_eq!(
+            pool.idle.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            1
+        );
+        pool.with_reader(|reader| {
+            reader.begin_uncommitted_tx_for_test()?;
+            assert!(!reader.is_autocommit());
+            Ok(())
+        })
+        .expect("ok after BEGIN");
+        assert_eq!(
+            pool.idle.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            0
+        );
+    }
+
+    #[test]
+    fn idle_pooled_readers_do_not_block_wal_checkpoint_and_drop_releases_lock() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = test_storage_cfg(tmp.path());
+        let (store, _) = TorrentStore::open(&cfg).expect("open store");
+
+        let v1_a = v1_hash(202);
+        let v1_b = v1_hash(203);
+        store
+            .persist_batch(&[make_record(InfoHash::V1(v1_a), "wal-ckpt-1", 1_000)])
+            .expect("persist a");
+
+        // Warm up reader_pool with idle pooled readers on TorrentStore.
+        assert!(store.lookup_by_v1(v1_a, 1_000).expect("lookup a").is_some());
+        store.health_check().expect("health");
+        assert_eq!(store.stats().expect("stats").metadata.max_id, 1);
+        assert!(
+            !store
+                .reader_pool
+                .idle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+
+        // Persist another batch into WAL while idle pooled readers sit in reader_pool, then checkpoint.
+        store
+            .persist_batch(&[make_record(InfoHash::V1(v1_b), "wal-ckpt-2", 2_000)])
+            .expect("persist b");
+        let ckpt = store.wal_checkpoint_passive().expect("wal_checkpoint_passive");
+        assert_eq!(
+            ckpt.busy, 0,
+            "idle pooled readers must not block WAL checkpoint"
+        );
+        assert_eq!(ckpt.checkpointed_frames, ckpt.log_frames);
+
+        // Drop TorrentStore with warm pooled readers and verify immediate lock release.
+        drop(store);
+        let lock = StoreLock::acquire(&cfg.derived_dir).expect("TorrentStore drop releases lock");
+        drop(lock);
+
+        // Populate ReadOnlyLookupStore's reader_pool, drop it, and reopen TorrentStore cleanly.
+        let ro = ReadOnlyLookupStore::open_existing(&cfg).expect("open ReadOnlyLookupStore");
+        assert!(
+            ro.lookup_by_v1(v1_b, 2_000, &BackfillCancellation::new())
+                .expect("ro lookup b")
+                .is_some()
+        );
+        assert_eq!(ro.stats().expect("ro stats").0.max_id, 2);
+        assert!(
+            !ro.reader_pool
+                .idle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+        drop(ro);
+
+        let (reopened, _) =
+            TorrentStore::open(&cfg).expect("TorrentStore::open succeeds after ro pool drop");
+        assert_eq!(reopened.stats().expect("reopened stats").metadata.max_id, 2);
     }
 }
