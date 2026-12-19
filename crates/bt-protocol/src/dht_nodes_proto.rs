@@ -7,6 +7,7 @@ use prost::bytes::Buf as _;
 use prost::encoding::{DecodeContext, decode_key, skip_field};
 
 use crate::id::NodeId;
+use crate::net::canonicalize_ip;
 
 #[allow(clippy::all, clippy::pedantic)]
 pub(crate) mod dht_nodes_pb {
@@ -206,12 +207,9 @@ fn encode_entry(
 }
 
 fn canonical_ip_bytes(ip: IpAddr) -> Vec<u8> {
-    match ip {
+    match canonicalize_ip(ip) {
         IpAddr::V4(v4) => v4.octets().to_vec(),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => v4.octets().to_vec(),
-            None => v6.octets().to_vec(),
-        },
+        IpAddr::V6(v6) => v6.octets().to_vec(),
     }
 }
 

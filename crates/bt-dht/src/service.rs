@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::num::{NonZeroU8, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -22,8 +22,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::addr::{CanonicalAddr, IpFamily, VirtualNodeId};
 use crate::error::{DhtError, RpcError};
 use crate::node::{
-    DhtMetrics, DhtMetricsSnapshot, DhtNode, DhtNodeConfig, DhtNodeHandle, LocalCompactTx,
-    PassiveEvent, PassiveGetPeers, PassiveSenders, SiblingSnapshots,
+    DEFAULT_MAX_CONSECUTIVE_FAILURES, DhtMetrics, DhtMetricsSnapshot, DhtNode, DhtNodeConfig,
+    DhtNodeHandle, LocalCompactTx, PassiveEvent, PassiveGetPeers, PassiveSenders, SiblingSnapshots,
 };
 use crate::routing::{Bep51Outcome, Bep51Support, NodeSnapshot};
 use crate::transport::{TokioUdpTransport, UdpTransport};
@@ -31,7 +31,6 @@ use crate::transport::{TokioUdpTransport, UdpTransport};
 const DEFAULT_FIND_NODE_COOLDOWN: Duration = Duration::from_secs(15);
 const DEFAULT_STALE_AFTER: Duration = Duration::from_mins(15);
 const DEFAULT_PING_COOLDOWN: Duration = Duration::from_secs(30);
-const DEFAULT_NODE_MAX_FAILURES: NonZeroU8 = NonZeroU8::new(3).unwrap();
 
 /// Candidate routing-table entry tagged with the owning [`VirtualNodeId`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -492,7 +491,7 @@ impl DhtService {
     ) -> Result<bool, RpcError> {
         let handle = self.handle_for(vnode)?;
         handle
-            .record_failure_by_id(id, DEFAULT_NODE_MAX_FAILURES)
+            .record_failure_by_id(id, DEFAULT_MAX_CONSECUTIVE_FAILURES)
             .await
     }
 
@@ -508,7 +507,7 @@ impl DhtService {
     ) -> Result<Option<NodeId>, RpcError> {
         let handle = self.handle_for(vnode)?;
         handle
-            .record_failure_by_addr(addr, DEFAULT_NODE_MAX_FAILURES)
+            .record_failure_by_addr(addr, DEFAULT_MAX_CONSECUTIVE_FAILURES)
             .await
     }
 

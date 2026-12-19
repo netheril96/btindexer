@@ -47,7 +47,7 @@ const MAX_BEP32_REPLY_NODES: usize = 8;
 const MAX_SAMPLE_REPLY_HASHES: usize = 20;
 const MAX_GET_PEERS_REPLY_VALUES: usize = 64;
 const IO_ERR_LOG_COOLDOWN: Duration = Duration::from_secs(5);
-const DEFAULT_MAX_CONSECUTIVE_FAILURES: NonZeroU8 = NonZeroU8::new(3).unwrap();
+pub(crate) const DEFAULT_MAX_CONSECUTIVE_FAILURES: NonZeroU8 = NonZeroU8::new(3).unwrap();
 const _: () =
     assert!(BUCKET_REPLACEMENT_FAILURE_THRESHOLD < DEFAULT_MAX_CONSECUTIVE_FAILURES.get());
 

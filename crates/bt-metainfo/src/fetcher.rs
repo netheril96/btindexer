@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bt_config::{PeerTransports, RateLimit, ResolvedConfig};
+use bt_protocol::bep42::DEFAULT_CLIENT_SUFFIX;
 use bt_protocol::id::{DhtHash, NodeId};
 use bt_protocol::metainfo::{MetainfoError, ParseOptions, ParsedTorrent};
 use bt_protocol::wire::WireError;
@@ -30,7 +31,7 @@ const DEFAULT_MAX_IP_ENTRIES_NZ: NonZeroUsize =
 #[must_use]
 pub fn random_peer_id() -> NodeId {
     let mut bytes = [0u8; 20];
-    bytes[..8].copy_from_slice(b"-BI0001-");
+    bytes[..8].copy_from_slice(&DEFAULT_CLIENT_SUFFIX);
     rand::rng().fill_bytes(&mut bytes[8..]);
     NodeId::new(bytes)
 }

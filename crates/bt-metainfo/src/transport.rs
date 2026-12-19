@@ -11,6 +11,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bt_config::IpFamilies;
+use bt_protocol::net::canonicalize_socket_addr;
 use librqbit_dualstack_sockets::{BindOpts, UdpSocket as DualstackUdpSocket};
 use librqbit_utp::{SocketOpts, UtpSocketUdp, UtpStream};
 use socket2::SockRef;
@@ -170,13 +171,7 @@ impl From<&IpFamilies> for EnabledFamilies {
 pub const fn canonicalize_and_validate_peer_addr(
     addr: SocketAddr,
 ) -> Result<SocketAddr, TransportError> {
-    let canonical = match addr {
-        SocketAddr::V4(v4) => SocketAddr::V4(v4),
-        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
-            Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, v6.port())),
-            None => SocketAddr::V6(SocketAddrV6::new(*v6.ip(), v6.port(), 0, v6.scope_id())),
-        },
-    };
+    let canonical = canonicalize_socket_addr(addr);
 
     if canonical.port() == 0 {
         return Err(TransportError::InvalidPeerAddr(canonical));

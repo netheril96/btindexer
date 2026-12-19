@@ -3,6 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::id::NodeId;
+use crate::net::canonicalize_ip;
 
 /// Default 8-byte client suffix placed at `id[11..19]` when requested in [`generate_bep42_node_id`].
 pub const DEFAULT_CLIENT_SUFFIX: [u8; 8] = *b"-BI0001-";
@@ -10,19 +11,12 @@ pub const DEFAULT_CLIENT_SUFFIX: [u8; 8] = *b"-BI0001-";
 const V4_MASK: [u8; 4] = [0x03, 0x0f, 0x3f, 0xff];
 const V6_MASK: [u8; 8] = [0x01, 0x03, 0x07, 0x0f, 0x1f, 0x3f, 0x7f, 0xff];
 
-fn unmap_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-        v4 @ IpAddr::V4(_) => v4,
-    }
-}
-
 /// Computes the BEP 42 CRC32C checksum for `ip` and `rand` (using only `rand & 0x07`).
 ///
 /// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are unmapped to IPv4 before masking.
 #[must_use]
 pub fn bep42_crc32c(ip: IpAddr, rand: u8) -> u32 {
-    match unmap_ip(ip) {
+    match canonicalize_ip(ip) {
         IpAddr::V4(v4) => {
             let mut buf = v4.octets();
             for (dst, mask) in buf.iter_mut().zip(V4_MASK) {
@@ -106,7 +100,7 @@ const fn is_bep42_exempt_v6(v6: Ipv6Addr) -> bool {
 /// and multicast (`224.0.0.0/4`, `ff00::/8`).
 #[must_use]
 pub fn is_bep42_exempt(ip: IpAddr) -> bool {
-    match unmap_ip(ip) {
+    match canonicalize_ip(ip) {
         IpAddr::V4(v4) => is_bep42_exempt_v4(v4),
         IpAddr::V6(v6) => is_bep42_exempt_v6(v6),
     }

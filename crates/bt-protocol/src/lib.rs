@@ -9,6 +9,7 @@ pub mod infohash;
 pub mod krpc;
 pub mod metadata_proto;
 pub mod metainfo;
+pub mod net;
 pub mod wire;
 
 pub use id::SliceLengthError;

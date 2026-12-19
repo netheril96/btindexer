@@ -1,9 +1,10 @@
 //! Bounded, shard-atomic negative peer-reachability cache for repeated connect timeouts.
 
-use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::SocketAddr;
 use std::num::{NonZeroU8, NonZeroUsize};
 use std::time::{Duration, Instant};
 
+use bt_protocol::net::canonicalize_socket_addr;
 use quick_cache::sync::{Cache, EntryAction, EntryResult};
 
 /// Default capacity of [`PeerReachabilityCache`] (`65_536` peer `(IP, port)` entries).
@@ -75,7 +76,7 @@ impl PeerReachabilityCache {
     /// Lazily removes expired entries TOCTOU-safely via `remove_if`.
     #[must_use]
     pub fn is_suppressed(&self, addr: SocketAddr, now: Instant) -> bool {
-        let addr = canonicalize_peer_socket_addr(addr);
+        let addr = canonicalize_socket_addr(addr);
         if self.cooldown.is_zero() {
             return false;
         }
@@ -97,7 +98,7 @@ impl PeerReachabilityCache {
     /// Records a transport connect timeout for `addr` at `now`, updating consecutive timeout state
     /// shard-atomically.
     pub fn record_connect_timeout(&self, addr: SocketAddr, now: Instant) {
-        let addr = canonicalize_peer_socket_addr(addr);
+        let addr = canonicalize_socket_addr(addr);
         if self.cooldown.is_zero() {
             return;
         }
@@ -116,18 +117,8 @@ impl PeerReachabilityCache {
 
     /// Clears any recorded failure/suppression state for `addr` after a reachable response.
     pub fn record_reachable(&self, addr: SocketAddr) {
-        let addr = canonicalize_peer_socket_addr(addr);
+        let addr = canonicalize_socket_addr(addr);
         let _ = self.entries.remove(&addr);
-    }
-}
-
-const fn canonicalize_peer_socket_addr(addr: SocketAddr) -> SocketAddr {
-    match addr {
-        SocketAddr::V4(v4) => SocketAddr::V4(v4),
-        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
-            Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, v6.port())),
-            None => SocketAddr::V6(SocketAddrV6::new(*v6.ip(), v6.port(), 0, v6.scope_id())),
-        },
     }
 }
 
@@ -166,7 +157,7 @@ fn next_failure_state(
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
     use std::sync::{Arc, Barrier};
 
     use super::*;

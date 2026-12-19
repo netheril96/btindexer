@@ -1,153 +1,58 @@
 //! Token-bucket rate limiter and O(1)-amortized two-generation per-IP limiter.
 
-use std::collections::HashMap;
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
 use bt_config::RateLimit;
+pub use bt_config::rate_limit::{DEFAULT_MAX_IP_ENTRIES, TokenBucket};
 
 use crate::addr::canonicalize_ip;
 
-/// Default maximum total IP entries tracked across both generations in [`KeyedIpLimiter`].
-pub const DEFAULT_MAX_IP_ENTRIES: usize = 16_384;
-
-/// Token-bucket rate limiter parameterized by [`bt_config::RateLimit`].
-#[derive(Debug, Clone)]
-pub struct TokenBucket {
-    rps: f64,
-    burst: f64,
-    tokens: f64,
-    last_refill: Instant,
-}
-
-impl TokenBucket {
-    /// Creates a full [`TokenBucket`] from `limit` initialized at `now`.
-    #[must_use]
-    pub fn new(limit: RateLimit, now: Instant) -> Self {
-        let burst = f64::from(limit.burst().get());
-        Self {
-            rps: limit.rps().get(),
-            burst,
-            tokens: burst,
-            last_refill: now,
-        }
-    }
-
-    /// Returns the estimated available tokens at `now` without consuming any.
-    #[must_use]
-    pub fn available_tokens(&self, now: Instant) -> f64 {
-        self.refilled_tokens(now)
-    }
-
-    /// Refills up to `burst` based on monotonic elapsed time and consumes one token if available.
-    ///
-    /// Backward clock jumps (`now < last_refill`) do not advance `last_refill` or lose tokens.
-    pub fn try_acquire(&mut self, now: Instant) -> bool {
-        if now > self.last_refill {
-            self.tokens = self.refilled_tokens(now);
-            self.last_refill = now;
-        }
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn refilled_tokens(&self, now: Instant) -> f64 {
-        let elapsed = now.saturating_duration_since(self.last_refill);
-        if elapsed.is_zero() {
-            return self.tokens;
-        }
-        let added = elapsed.as_secs_f64() * self.rps;
-        let refilled = self.tokens + added;
-        if refilled.is_finite() {
-            refilled.min(self.burst)
-        } else {
-            self.burst
-        }
-    }
-}
-
 /// Bounded O(1)-amortized two-generation per-IP token-bucket rate limiter.
 ///
-/// Maintains `current` and `previous` maps, each capped at `(max_entries / 2).max(1)` entries
-/// (default `8_192` per generation, `16_384` total). Lookups hit `current` directly,
-/// promote hits from `previous` into `current`, and rotate `previous = current; current = new`
-/// when `current` reaches its cap—avoiding O(N) eviction scans under spoofed-IP floods.
+/// Wraps [`bt_config::rate_limit::KeyedIpLimiter`] with IPv4-mapped IPv6 canonicalization
+/// (`::ffff:a.b.c.d` -> `a.b.c.d`).
 #[derive(Debug)]
-pub struct KeyedIpLimiter {
-    limit: RateLimit,
-    generation_cap: usize,
-    current: HashMap<IpAddr, TokenBucket>,
-    previous: HashMap<IpAddr, TokenBucket>,
-}
+pub struct KeyedIpLimiter(bt_config::rate_limit::KeyedIpLimiter<IpAddr>);
 
 impl KeyedIpLimiter {
     /// Creates a [`KeyedIpLimiter`] with [`DEFAULT_MAX_IP_ENTRIES`] (`16_384`) total capacity.
     #[must_use]
     pub fn new(limit: RateLimit) -> Self {
-        Self::with_max_entries(
-            limit,
-            const { NonZeroUsize::new(DEFAULT_MAX_IP_ENTRIES).unwrap() },
-        )
+        Self(bt_config::rate_limit::KeyedIpLimiter::new(limit))
     }
 
     /// Creates a [`KeyedIpLimiter`] bounded to at most `2 * (max_entries / 2).max(1)` entries.
     #[must_use]
     pub fn with_max_entries(limit: RateLimit, max_entries: NonZeroUsize) -> Self {
-        let generation_cap = (max_entries.get() / 2).max(1);
-        Self {
+        Self(bt_config::rate_limit::KeyedIpLimiter::with_max_entries(
             limit,
-            generation_cap,
-            current: HashMap::with_capacity(generation_cap.min(1024)),
-            previous: HashMap::new(),
-        }
+            max_entries,
+        ))
     }
 
     /// Returns the per-generation capacity (`(max_entries / 2).max(1)`).
     #[must_use]
     pub const fn generation_cap(&self) -> usize {
-        self.generation_cap
+        self.0.generation_cap()
     }
 
     /// Returns the total number of IP buckets currently tracked across both generations.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.current.len() + self.previous.len()
+        self.0.len()
     }
 
     /// Returns `true` if no IP buckets are currently stored.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.current.is_empty() && self.previous.is_empty()
+        self.0.is_empty()
     }
 
     /// Attempts to acquire one token for `ip` at `now` (unmapping IPv4-mapped IPv6 first).
     pub fn try_acquire(&mut self, ip: IpAddr, now: Instant) -> bool {
-        let ip = canonicalize_ip(ip);
-        if let Some(bucket) = self.current.get_mut(&ip) {
-            return bucket.try_acquire(now);
-        }
-        if let Some(mut bucket) = self.previous.remove(&ip) {
-            let allowed = bucket.try_acquire(now);
-            self.insert_current(ip, bucket);
-            return allowed;
-        }
-        let mut bucket = TokenBucket::new(self.limit, now);
-        let allowed = bucket.try_acquire(now);
-        self.insert_current(ip, bucket);
-        allowed
-    }
-
-    fn insert_current(&mut self, ip: IpAddr, bucket: TokenBucket) {
-        if self.current.len() >= self.generation_cap {
-            self.previous = std::mem::take(&mut self.current);
-            self.current.reserve(self.generation_cap.min(1024));
-        }
-        self.current.insert(ip, bucket);
+        self.0.try_acquire(canonicalize_ip(ip), now)
     }
 }
 
@@ -244,8 +149,8 @@ mod tests {
         assert!((avail - 3.0).abs() < 1e-9);
 
         assert!(bucket.try_acquire(t_far));
-        assert!(bucket.tokens.is_finite());
-        assert!(bucket.tokens <= 2.0 + 1e-9);
+        assert!(bucket.tokens().is_finite());
+        assert!(bucket.tokens() <= 2.0 + 1e-9);
     }
 
     #[test]

@@ -3,6 +3,8 @@
 use std::fmt;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
+pub use bt_protocol::net::canonicalize_ip;
+
 /// Supported IP address families for dual-stack DHT operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IpFamily {
@@ -53,19 +55,6 @@ impl fmt::Display for IpFamily {
     }
 }
 
-/// Canonicalizes an [`IpAddr`] by unmapping IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`)
-/// into [`IpAddr::V4`].
-#[must_use]
-pub const fn canonicalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(v6),
-        },
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum CanonicalAddrInner {
     V4(SocketAddrV4),
@@ -81,17 +70,9 @@ impl CanonicalAddr {
     /// Canonicalizes an arbitrary [`SocketAddr`].
     #[must_use]
     pub const fn from_socket_addr(addr: SocketAddr) -> Self {
-        match addr {
+        match bt_protocol::net::canonicalize_socket_addr(addr) {
             SocketAddr::V4(v4) => Self(CanonicalAddrInner::V4(v4)),
-            SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
-                Some(v4) => Self(CanonicalAddrInner::V4(SocketAddrV4::new(v4, v6.port()))),
-                None => Self(CanonicalAddrInner::V6(SocketAddrV6::new(
-                    *v6.ip(),
-                    v6.port(),
-                    0,
-                    v6.scope_id(),
-                ))),
-            },
+            SocketAddr::V6(v6) => Self(CanonicalAddrInner::V6(v6)),
         }
     }
 
