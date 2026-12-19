@@ -40,11 +40,15 @@ export interface SearchState {
   results: IndexedTorrent[];
   sort: SortSpec;
   selectedId: number | null;
-  nextRunId: number;
 }
 
 export type SearchAction =
-  | { type: "START_SEARCH"; query: SearchRequestParams; startedAtMs: number }
+  | {
+      type: "START_SEARCH";
+      readonly runId: number;
+      query: SearchRequestParams;
+      startedAtMs: number;
+    }
   | { type: "APPEND_BATCH"; runId: number; hits: readonly TorrentDto[] }
   | { type: "RECORD_MALFORMED"; runId: number; count?: number }
   | {
@@ -63,7 +67,6 @@ export const INITIAL_SEARCH_STATE: SearchState = {
   results: [],
   sort: { field: "default", direction: "asc" },
   selectedId: null,
-  nextRunId: 1,
 };
 
 /** Sorting is unlocked only once the active search has reached a completed terminal state. */
@@ -75,11 +78,10 @@ export function canSort(phase: SearchPhase): boolean {
 export function searchReducer(state: SearchState, action: SearchAction): SearchState {
   switch (action.type) {
     case "START_SEARCH": {
-      const runId = state.nextRunId;
       return {
         phase: {
           kind: "streaming",
-          runId,
+          runId: action.runId,
           startedAtMs: action.startedAtMs,
           query: action.query,
           malformedLineCount: 0,
@@ -87,7 +89,6 @@ export function searchReducer(state: SearchState, action: SearchAction): SearchS
         results: [],
         sort: { field: "default", direction: "asc" },
         selectedId: null,
-        nextRunId: runId + 1,
       };
     }
 

@@ -361,6 +361,7 @@ export function App({
 
       dispatch({
         type: "START_SEARCH",
+        runId,
         query: params,
         startedAtMs: nowMsRef.current(),
       });
