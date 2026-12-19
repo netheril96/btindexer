@@ -360,7 +360,22 @@ async fn search_handler(
                 "service_unavailable",
             );
         }
-        Err(err) => {
+        Err(
+            err @ (SearchError::InvalidConcurrency { .. }
+            | SearchError::NonMonotonicScan { .. }
+            | SearchError::TaskJoin
+            | SearchError::IndexMissing(_)
+            | SearchError::IndexCorrupt { .. }
+            | SearchError::IndexIncompatibleVersion { .. }
+            | SearchError::IndexIncompatibleConfig { .. }
+            | SearchError::IndexAheadOfMetadata { .. }
+            | SearchError::NonMonotonicWatermark { .. }
+            | SearchError::IndexLocked(_)
+            | SearchError::InvalidIndexPath { .. }
+            | SearchError::Tantivy(_)
+            | SearchError::Io(_)
+            | SearchError::Store(_)),
+        ) => {
             tracing::error!(error = %err, "search request failed");
             return internal_error_response();
         }

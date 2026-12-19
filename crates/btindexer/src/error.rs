@@ -122,7 +122,24 @@ impl AppError {
             | Self::SerializeTextproto(_)
             | Self::Io(_)
             | Self::Store(_)
-            | Self::Search(_)
+            | Self::Search(
+                SearchError::TooManyConcurrentSearches
+                | SearchError::InvalidConcurrency { .. }
+                | SearchError::NonMonotonicScan { .. }
+                | SearchError::TaskJoin
+                | SearchError::SearchIndexDisabled
+                | SearchError::IndexMissing(_)
+                | SearchError::IndexCorrupt { .. }
+                | SearchError::IndexIncompatibleVersion { .. }
+                | SearchError::IndexIncompatibleConfig { .. }
+                | SearchError::IndexAheadOfMetadata { .. }
+                | SearchError::NonMonotonicWatermark { .. }
+                | SearchError::IndexLocked(_)
+                | SearchError::InvalidIndexPath { .. }
+                | SearchError::Tantivy(_)
+                | SearchError::Io(_)
+                | SearchError::Store(_),
+            )
             | Self::Dht(_)
             | Self::Transport(_)
             | Self::Crawler(_)

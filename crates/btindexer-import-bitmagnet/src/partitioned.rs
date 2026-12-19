@@ -22,12 +22,44 @@ pub const DEFAULT_COPY_BUCKETS: u16 = 32;
 pub const MAX_COPY_BUCKETS: u16 = 256;
 
 const SPILL_MAGIC: &[u8; 8] = b"BTISPL01";
-const SPILL_KIND_TORRENTS: u8 = 1;
-const SPILL_KIND_SOURCES: u8 = 2;
-const SPILL_KIND_FILES: u8 = 3;
 const SPILL_HEADER_LEN: usize = 9;
 const SPILL_IO_BUFFER_BYTES: usize = 256 * 1024;
 const MAX_SPILL_FIELD_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum SpillKind {
+    Torrents = 1,
+    Sources = 2,
+    Files = 3,
+}
+
+impl SpillKind {
+    const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Torrents => "torrents",
+            Self::Sources => "sources",
+            Self::Files => "files",
+        }
+    }
+}
+
+impl TryFrom<u8> for SpillKind {
+    type Error = u8;
+
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
+        match raw {
+            1 => Ok(Self::Torrents),
+            2 => Ok(Self::Sources),
+            3 => Ok(Self::Files),
+            other => Err(other),
+        }
+    }
+}
 
 /// Validated power-of-two bucket count in `1..=256` partitioning `info_hash[0]` prefixes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,7 +184,7 @@ impl PartitionSpillWriter {
                 "start_torrents_pass called in invalid spill phase".to_owned(),
             ));
         }
-        self.open_pass_writers(SPILL_KIND_TORRENTS)?;
+        self.open_pass_writers(SpillKind::Torrents)?;
         self.phase = SpillPhase::TorrentsOpen;
         Ok(())
     }
@@ -215,7 +247,7 @@ impl PartitionSpillWriter {
             ));
         }
         if !self.skip_sources {
-            self.open_pass_writers(SPILL_KIND_SOURCES)?;
+            self.open_pass_writers(SpillKind::Sources)?;
         }
         self.phase = SpillPhase::SourcesOpen;
         Ok(())
@@ -286,7 +318,7 @@ impl PartitionSpillWriter {
                 "start_files_pass called in invalid spill phase".to_owned(),
             ));
         }
-        self.open_pass_writers(SPILL_KIND_FILES)?;
+        self.open_pass_writers(SpillKind::Files)?;
         self.phase = SpillPhase::FilesOpen;
         Ok(())
     }
@@ -358,12 +390,12 @@ impl PartitionSpillWriter {
         })
     }
 
-    fn open_pass_writers(&mut self, kind: u8) -> Result<(), ImportError> {
+    fn open_pass_writers(&mut self, kind: SpillKind) -> Result<(), ImportError> {
         let k = self.buckets.as_usize();
         let mut writers = Vec::with_capacity(k);
         let mut header = [0u8; SPILL_HEADER_LEN];
         header[..8].copy_from_slice(SPILL_MAGIC);
-        header[8] = kind;
+        header[8] = kind.as_u8();
 
         for b in 0..k {
             let path = spill_file_path(self.temp_dir.path(), kind, b);
@@ -507,13 +539,13 @@ impl PartitionBucketMerger {
 
     fn load_bucket(&mut self, b: usize) -> Result<(), ImportError> {
         let dir = self.spill.temp_dir.path();
-        let torrents_path = spill_file_path(dir, SPILL_KIND_TORRENTS, b);
+        let torrents_path = spill_file_path(dir, SpillKind::Torrents, b);
         let mut entries: Vec<BucketEntry> = Vec::new();
         let mut index: HashMap<[u8; 20], usize> = HashMap::new();
         let mut invalid_hash_rows: Vec<RawBitmagnetTorrent> = Vec::new();
 
         {
-            let mut reader = open_spill_reader(&torrents_path, SPILL_KIND_TORRENTS)?;
+            let mut reader = open_spill_reader(&torrents_path, SpillKind::Torrents)?;
             while let Some(torrent) = read_torrent_spill(&mut reader)? {
                 if let Ok(v1) = InfoHashV1::try_from(torrent.info_hash.as_slice()) {
                     let idx = entries.len();
@@ -545,8 +577,8 @@ impl PartitionBucketMerger {
 
         if !entries.is_empty() {
             if !self.spill.skip_sources {
-                let sources_path = spill_file_path(dir, SPILL_KIND_SOURCES, b);
-                let mut reader = open_spill_reader(&sources_path, SPILL_KIND_SOURCES)?;
+                let sources_path = spill_file_path(dir, SpillKind::Sources, b);
+                let mut reader = open_spill_reader(&sources_path, SpillKind::Sources)?;
                 while let Some((hash, src)) = read_source_spill(&mut reader)? {
                     if let Some(&idx) = index.get(&hash) {
                         entries[idx].source_acc.push(&src);
@@ -554,8 +586,8 @@ impl PartitionBucketMerger {
                 }
             }
 
-            let files_path = spill_file_path(dir, SPILL_KIND_FILES, b);
-            let mut reader = open_spill_reader(&files_path, SPILL_KIND_FILES)?;
+            let files_path = spill_file_path(dir, SpillKind::Files, b);
+            let mut reader = open_spill_reader(&files_path, SpillKind::Files)?;
             let mut path_buf = Vec::new();
             while let Some(file_row) = read_file_spill(&mut reader, &mut path_buf)? {
                 if let Some(&idx) = index.get(&file_row.info_hash)
@@ -577,23 +609,17 @@ impl PartitionBucketMerger {
 
     fn delete_bucket_files(&self, b: usize) -> Result<(), ImportError> {
         let dir = self.spill.temp_dir.path();
-        fs::remove_file(spill_file_path(dir, SPILL_KIND_TORRENTS, b))?;
+        fs::remove_file(spill_file_path(dir, SpillKind::Torrents, b))?;
         if !self.spill.skip_sources {
-            fs::remove_file(spill_file_path(dir, SPILL_KIND_SOURCES, b))?;
+            fs::remove_file(spill_file_path(dir, SpillKind::Sources, b))?;
         }
-        fs::remove_file(spill_file_path(dir, SPILL_KIND_FILES, b))?;
+        fs::remove_file(spill_file_path(dir, SpillKind::Files, b))?;
         Ok(())
     }
 }
 
-fn spill_file_path(dir: &Path, kind: u8, bucket: usize) -> PathBuf {
-    let prefix = match kind {
-        SPILL_KIND_TORRENTS => "torrents",
-        SPILL_KIND_SOURCES => "sources",
-        SPILL_KIND_FILES => "files",
-        _ => "unknown",
-    };
-    dir.join(format!("{prefix}_{bucket:03}.bin"))
+fn spill_file_path(dir: &Path, kind: SpillKind, bucket: usize) -> PathBuf {
+    dir.join(format!("{}_{bucket:03}.bin", kind.as_str()))
 }
 
 fn encode_len_prefixed_bytes<W: Write>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
@@ -662,12 +688,12 @@ fn encode_file_spill<W: Write>(
     Ok(())
 }
 
-fn open_spill_reader(path: &Path, expected_kind: u8) -> Result<BufReader<File>, ImportError> {
+fn open_spill_reader(path: &Path, expected_kind: SpillKind) -> Result<BufReader<File>, ImportError> {
     let file = File::open(path)?;
     let mut reader = BufReader::with_capacity(SPILL_IO_BUFFER_BYTES, file);
     let mut header = [0u8; SPILL_HEADER_LEN];
     read_exact_spill(&mut reader, &mut header, "spill header")?;
-    if &header[..8] != SPILL_MAGIC || header[8] != expected_kind {
+    if &header[..8] != SPILL_MAGIC || SpillKind::try_from(header[8]) != Ok(expected_kind) {
         return Err(ImportError::SpillCorrupt(format!(
             "invalid spill header in '{}': {header:02x?}",
             path.display()
@@ -1061,7 +1087,7 @@ mod tests {
         if skip_sources {
             for b_idx in 0..buckets.as_usize() {
                 assert!(
-                    !spill_file_path(writer.temp_dir_path(), SPILL_KIND_SOURCES, b_idx).exists()
+                    !spill_file_path(writer.temp_dir_path(), SpillKind::Sources, b_idx).exists()
                 );
             }
         }
@@ -1207,8 +1233,8 @@ mod tests {
         assert_eq!(chunk0.len(), 1);
         assert_eq!(boundary0, None);
         // Bucket 0 deleted, bucket 2 still present!
-        assert!(!spill_file_path(&dir, SPILL_KIND_TORRENTS, 0).exists());
-        assert!(spill_file_path(&dir, SPILL_KIND_TORRENTS, 2).exists());
+        assert!(!spill_file_path(&dir, SpillKind::Torrents, 0).exists());
+        assert!(spill_file_path(&dir, SpillKind::Torrents, 2).exists());
 
         // Drop merger early before reading bucket 2 -> RAII cleans up TempDir completely!
         drop(merger);
@@ -1256,7 +1282,7 @@ mod tests {
         // 1. Bad magic header in torrents_000.bin.
         let spill1 = make_valid_spill();
         fs::write(
-            spill_file_path(spill1.temp_dir_path(), SPILL_KIND_TORRENTS, 0),
+            spill_file_path(spill1.temp_dir_path(), SpillKind::Torrents, 0),
             b"BADMAGIC\x01",
         )
         .unwrap();
@@ -1271,9 +1297,9 @@ mod tests {
         let spill2 = make_valid_spill();
         let mut hdr = [0u8; 9];
         hdr[..8].copy_from_slice(SPILL_MAGIC);
-        hdr[8] = SPILL_KIND_FILES;
+        hdr[8] = SpillKind::Files.as_u8();
         fs::write(
-            spill_file_path(spill2.temp_dir_path(), SPILL_KIND_SOURCES, 0),
+            spill_file_path(spill2.temp_dir_path(), SpillKind::Sources, 0),
             hdr,
         )
         .unwrap();
@@ -1286,7 +1312,7 @@ mod tests {
 
         // 3. Truncated record in files_000.bin.
         let spill3 = make_valid_spill();
-        let fpath = spill_file_path(spill3.temp_dir_path(), SPILL_KIND_FILES, 0);
+        let fpath = spill_file_path(spill3.temp_dir_path(), SpillKind::Files, 0);
         let len = fs::metadata(&fpath).unwrap().len();
         OpenOptions::new()
             .write(true)
@@ -1300,5 +1326,23 @@ mod tests {
             TransformOptions::default(),
         );
         assert!(matches!(m3.next_chunk(), Err(ImportError::SpillCorrupt(_))));
+    }
+
+    #[test]
+    fn spill_kind_try_from_round_trips_valid_and_rejects_invalid() {
+        for (raw, expected, prefix) in [
+            (1_u8, SpillKind::Torrents, "torrents"),
+            (2_u8, SpillKind::Sources, "sources"),
+            (3_u8, SpillKind::Files, "files"),
+        ] {
+            let parsed = SpillKind::try_from(raw).expect("valid SpillKind");
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_u8(), raw);
+            assert_eq!(parsed.as_str(), prefix);
+        }
+
+        for invalid in [0_u8, 4_u8, 255_u8] {
+            assert_eq!(SpillKind::try_from(invalid), Err(invalid));
+        }
     }
 }

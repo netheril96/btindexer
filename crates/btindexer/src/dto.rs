@@ -668,11 +668,23 @@ fn write_opt_metric<T: std::fmt::Display>(out: &mut String, label: &str, value: 
 }
 
 fn write_store_stats(out: &mut String, store: &StoreStatsDto) {
+    let StoreStatsDto {
+        max_id,
+        torrent_count,
+        db_size_bytes,
+        last_indexed_id,
+        derived_locked,
+        dirty_stats_entries,
+        dropped_stats_updates,
+        triage_cache_len,
+        in_flight_count,
+    } = store;
+
     let _ = writeln!(out, "Store:");
-    let _ = writeln!(out, "  max_id: {}", store.max_id);
-    let _ = writeln!(out, "  torrent_count: {}", store.torrent_count);
-    let _ = writeln!(out, "  db_size_bytes: {}", store.db_size_bytes);
-    match store.last_indexed_id {
+    let _ = writeln!(out, "  max_id: {max_id}");
+    let _ = writeln!(out, "  torrent_count: {torrent_count}");
+    let _ = writeln!(out, "  db_size_bytes: {db_size_bytes}");
+    match last_indexed_id {
         Some(id) => {
             let _ = writeln!(out, "  last_indexed_id: {id}");
         }
@@ -680,169 +692,211 @@ fn write_store_stats(out: &mut String, store: &StoreStatsDto) {
             let _ = writeln!(out, "  last_indexed_id: unavailable");
         }
     }
-    let _ = writeln!(out, "  derived_locked: {}", store.derived_locked);
-    write_opt_metric(out, "dirty_stats_entries", store.dirty_stats_entries);
-    write_opt_metric(out, "dropped_stats_updates", store.dropped_stats_updates);
-    write_opt_metric(out, "triage_cache_len", store.triage_cache_len);
-    write_opt_metric(out, "in_flight_count", store.in_flight_count);
+    let _ = writeln!(out, "  derived_locked: {derived_locked}");
+    write_opt_metric(out, "dirty_stats_entries", *dirty_stats_entries);
+    write_opt_metric(out, "dropped_stats_updates", *dropped_stats_updates);
+    write_opt_metric(out, "triage_cache_len", *triage_cache_len);
+    write_opt_metric(out, "in_flight_count", *in_flight_count);
 }
 
 fn write_dht_stats(out: &mut String, dht: DhtStatsDto) {
+    let DhtStatsDto {
+        packets_sent,
+        packets_received,
+        malformed_dropped,
+        rate_limited_dropped,
+        passive_announces_emitted,
+        passive_announces_dropped,
+        outbound_timeouts,
+        bep42_rekeys,
+        routing_nodes_v4,
+        routing_nodes_v6,
+    } = dht;
+
     let _ = writeln!(out, "DHT:");
-    let _ = writeln!(out, "  packets_sent: {}", dht.packets_sent);
-    let _ = writeln!(out, "  packets_received: {}", dht.packets_received);
-    let _ = writeln!(out, "  malformed_dropped: {}", dht.malformed_dropped);
-    let _ = writeln!(out, "  rate_limited_dropped: {}", dht.rate_limited_dropped);
+    let _ = writeln!(out, "  packets_sent: {packets_sent}");
+    let _ = writeln!(out, "  packets_received: {packets_received}");
+    let _ = writeln!(out, "  malformed_dropped: {malformed_dropped}");
+    let _ = writeln!(out, "  rate_limited_dropped: {rate_limited_dropped}");
     let _ = writeln!(
         out,
-        "  passive_announces_emitted: {}",
-        dht.passive_announces_emitted
+        "  passive_announces_emitted: {passive_announces_emitted}"
     );
     let _ = writeln!(
         out,
-        "  passive_announces_dropped: {}",
-        dht.passive_announces_dropped
+        "  passive_announces_dropped: {passive_announces_dropped}"
     );
-    let _ = writeln!(out, "  outbound_timeouts: {}", dht.outbound_timeouts);
-    let _ = writeln!(out, "  bep42_rekeys: {}", dht.bep42_rekeys);
-    let _ = writeln!(out, "  routing_nodes_v4: {}", dht.routing_nodes_v4);
-    let _ = writeln!(out, "  routing_nodes_v6: {}", dht.routing_nodes_v6);
+    let _ = writeln!(out, "  outbound_timeouts: {outbound_timeouts}");
+    let _ = writeln!(out, "  bep42_rekeys: {bep42_rekeys}");
+    let _ = writeln!(out, "  routing_nodes_v4: {routing_nodes_v4}");
+    let _ = writeln!(out, "  routing_nodes_v6: {routing_nodes_v6}");
 }
 
 fn write_metainfo_stats(out: &mut String, metainfo: MetainfoStatsDto) {
+    let MetainfoStatsDto {
+        tcp_attempts,
+        utp_attempts,
+        tcp_success,
+        utp_success,
+        v4_attempts,
+        v4_success,
+        v6_attempts,
+        v6_success,
+        rate_limited,
+        timeouts,
+        connect_errors,
+        handshake_errors,
+        missing_metadata,
+        protocol_errors,
+        peer_rejects,
+        hash_mismatches,
+        invalid_metainfo,
+    } = metainfo;
+
     let _ = writeln!(out, "Metainfo:");
-    let _ = writeln!(out, "  tcp_attempts: {}", metainfo.tcp_attempts);
-    let _ = writeln!(out, "  utp_attempts: {}", metainfo.utp_attempts);
-    let _ = writeln!(out, "  tcp_success: {}", metainfo.tcp_success);
-    let _ = writeln!(out, "  utp_success: {}", metainfo.utp_success);
-    let _ = writeln!(out, "  v4_attempts: {}", metainfo.v4_attempts);
-    let _ = writeln!(out, "  v4_success: {}", metainfo.v4_success);
-    let _ = writeln!(out, "  v6_attempts: {}", metainfo.v6_attempts);
-    let _ = writeln!(out, "  v6_success: {}", metainfo.v6_success);
-    let _ = writeln!(out, "  rate_limited: {}", metainfo.rate_limited);
-    let _ = writeln!(out, "  timeouts: {}", metainfo.timeouts);
-    let _ = writeln!(out, "  connect_errors: {}", metainfo.connect_errors);
-    let _ = writeln!(out, "  handshake_errors: {}", metainfo.handshake_errors);
-    let _ = writeln!(out, "  missing_metadata: {}", metainfo.missing_metadata);
-    let _ = writeln!(out, "  protocol_errors: {}", metainfo.protocol_errors);
-    let _ = writeln!(out, "  peer_rejects: {}", metainfo.peer_rejects);
-    let _ = writeln!(out, "  hash_mismatches: {}", metainfo.hash_mismatches);
-    let _ = writeln!(out, "  invalid_metainfo: {}", metainfo.invalid_metainfo);
+    let _ = writeln!(out, "  tcp_attempts: {tcp_attempts}");
+    let _ = writeln!(out, "  utp_attempts: {utp_attempts}");
+    let _ = writeln!(out, "  tcp_success: {tcp_success}");
+    let _ = writeln!(out, "  utp_success: {utp_success}");
+    let _ = writeln!(out, "  v4_attempts: {v4_attempts}");
+    let _ = writeln!(out, "  v4_success: {v4_success}");
+    let _ = writeln!(out, "  v6_attempts: {v6_attempts}");
+    let _ = writeln!(out, "  v6_success: {v6_success}");
+    let _ = writeln!(out, "  rate_limited: {rate_limited}");
+    let _ = writeln!(out, "  timeouts: {timeouts}");
+    let _ = writeln!(out, "  connect_errors: {connect_errors}");
+    let _ = writeln!(out, "  handshake_errors: {handshake_errors}");
+    let _ = writeln!(out, "  missing_metadata: {missing_metadata}");
+    let _ = writeln!(out, "  protocol_errors: {protocol_errors}");
+    let _ = writeln!(out, "  peer_rejects: {peer_rejects}");
+    let _ = writeln!(out, "  hash_mismatches: {hash_mismatches}");
+    let _ = writeln!(out, "  invalid_metainfo: {invalid_metainfo}");
 }
 
 fn write_crawler_stats(out: &mut String, crawler: CrawlerStatsDto) {
+    let CrawlerStatsDto {
+        bootstrap_runs,
+        bootstrap_errors,
+        discovered_nodes_dropped,
+        samples_received,
+        passive_announces_received,
+        triaged_new,
+        triaged_known,
+        triaged_skipped,
+        triage_errors,
+        get_peers_ok,
+        get_peers_empty,
+        get_peers_fanout_queries,
+        get_peers_fanout_peers_found,
+        metadata_fetched,
+        metadata_failed,
+        metadata_rate_limited,
+        filter_rejected_private,
+        filter_rejected_name_short,
+        filter_rejected_size_small,
+        invalid_record_errors,
+        torrents_persisted,
+        persist_errors,
+        failed_batch_errors,
+        banned_batch_errors,
+        stats_flushed,
+        stats_flush_errors,
+        wal_checkpoint_errors,
+    } = crawler;
+
     let _ = writeln!(out, "Crawler:");
-    let _ = writeln!(out, "  bootstrap_runs: {}", crawler.bootstrap_runs);
-    let _ = writeln!(out, "  bootstrap_errors: {}", crawler.bootstrap_errors);
+    let _ = writeln!(out, "  bootstrap_runs: {bootstrap_runs}");
+    let _ = writeln!(out, "  bootstrap_errors: {bootstrap_errors}");
+    let _ = writeln!(out, "  discovered_nodes_dropped: {discovered_nodes_dropped}");
+    let _ = writeln!(out, "  samples_received: {samples_received}");
     let _ = writeln!(
         out,
-        "  discovered_nodes_dropped: {}",
-        crawler.discovered_nodes_dropped
+        "  passive_announces_received: {passive_announces_received}"
     );
-    let _ = writeln!(out, "  samples_received: {}", crawler.samples_received);
+    let _ = writeln!(out, "  triaged_new: {triaged_new}");
+    let _ = writeln!(out, "  triaged_known: {triaged_known}");
+    let _ = writeln!(out, "  triaged_skipped: {triaged_skipped}");
+    let _ = writeln!(out, "  triage_errors: {triage_errors}");
+    let _ = writeln!(out, "  get_peers_ok: {get_peers_ok}");
+    let _ = writeln!(out, "  get_peers_empty: {get_peers_empty}");
+    let _ = writeln!(out, "  get_peers_fanout_queries: {get_peers_fanout_queries}");
     let _ = writeln!(
         out,
-        "  passive_announces_received: {}",
-        crawler.passive_announces_received
+        "  get_peers_fanout_peers_found: {get_peers_fanout_peers_found}"
     );
-    let _ = writeln!(out, "  triaged_new: {}", crawler.triaged_new);
-    let _ = writeln!(out, "  triaged_known: {}", crawler.triaged_known);
-    let _ = writeln!(out, "  triaged_skipped: {}", crawler.triaged_skipped);
-    let _ = writeln!(out, "  triage_errors: {}", crawler.triage_errors);
-    let _ = writeln!(out, "  get_peers_ok: {}", crawler.get_peers_ok);
-    let _ = writeln!(out, "  get_peers_empty: {}", crawler.get_peers_empty);
+    let _ = writeln!(out, "  metadata_fetched: {metadata_fetched}");
+    let _ = writeln!(out, "  metadata_failed: {metadata_failed}");
+    let _ = writeln!(out, "  metadata_rate_limited: {metadata_rate_limited}");
+    let _ = writeln!(out, "  filter_rejected_private: {filter_rejected_private}");
     let _ = writeln!(
         out,
-        "  get_peers_fanout_queries: {}",
-        crawler.get_peers_fanout_queries
-    );
-    let _ = writeln!(
-        out,
-        "  get_peers_fanout_peers_found: {}",
-        crawler.get_peers_fanout_peers_found
-    );
-    let _ = writeln!(out, "  metadata_fetched: {}", crawler.metadata_fetched);
-    let _ = writeln!(out, "  metadata_failed: {}", crawler.metadata_failed);
-    let _ = writeln!(
-        out,
-        "  metadata_rate_limited: {}",
-        crawler.metadata_rate_limited
+        "  filter_rejected_name_short: {filter_rejected_name_short}"
     );
     let _ = writeln!(
         out,
-        "  filter_rejected_private: {}",
-        crawler.filter_rejected_private
+        "  filter_rejected_size_small: {filter_rejected_size_small}"
     );
-    let _ = writeln!(
-        out,
-        "  filter_rejected_name_short: {}",
-        crawler.filter_rejected_name_short
-    );
-    let _ = writeln!(
-        out,
-        "  filter_rejected_size_small: {}",
-        crawler.filter_rejected_size_small
-    );
-    let _ = writeln!(
-        out,
-        "  invalid_record_errors: {}",
-        crawler.invalid_record_errors
-    );
-    let _ = writeln!(out, "  torrents_persisted: {}", crawler.torrents_persisted);
-    let _ = writeln!(out, "  persist_errors: {}", crawler.persist_errors);
-    let _ = writeln!(
-        out,
-        "  failed_batch_errors: {}",
-        crawler.failed_batch_errors
-    );
-    let _ = writeln!(
-        out,
-        "  banned_batch_errors: {}",
-        crawler.banned_batch_errors
-    );
-    let _ = writeln!(out, "  stats_flushed: {}", crawler.stats_flushed);
-    let _ = writeln!(out, "  stats_flush_errors: {}", crawler.stats_flush_errors);
-    let _ = writeln!(
-        out,
-        "  wal_checkpoint_errors: {}",
-        crawler.wal_checkpoint_errors
-    );
+    let _ = writeln!(out, "  invalid_record_errors: {invalid_record_errors}");
+    let _ = writeln!(out, "  torrents_persisted: {torrents_persisted}");
+    let _ = writeln!(out, "  persist_errors: {persist_errors}");
+    let _ = writeln!(out, "  failed_batch_errors: {failed_batch_errors}");
+    let _ = writeln!(out, "  banned_batch_errors: {banned_batch_errors}");
+    let _ = writeln!(out, "  stats_flushed: {stats_flushed}");
+    let _ = writeln!(out, "  stats_flush_errors: {stats_flush_errors}");
+    let _ = writeln!(out, "  wal_checkpoint_errors: {wal_checkpoint_errors}");
 }
 
 fn write_search_index_stats(out: &mut String, search_index: SearchIndexStatsDto) {
+    let SearchIndexStatsDto {
+        last_indexed_id,
+        lag_rows,
+        docs,
+        segments,
+        disk_bytes,
+        commits_total,
+        docs_indexed_total,
+        last_commit_duration_ms,
+        catching_up,
+    } = search_index;
+
     let _ = writeln!(out, "Search Index:");
-    let _ = writeln!(out, "  last_indexed_id: {}", search_index.last_indexed_id);
-    let _ = writeln!(out, "  lag_rows: {}", search_index.lag_rows);
-    let _ = writeln!(out, "  docs: {}", search_index.docs);
-    let _ = writeln!(out, "  segments: {}", search_index.segments);
-    let _ = writeln!(out, "  disk_bytes: {}", search_index.disk_bytes);
-    write_opt_metric(out, "commits_total", search_index.commits_total);
-    write_opt_metric(out, "docs_indexed_total", search_index.docs_indexed_total);
-    write_opt_metric(
-        out,
-        "last_commit_duration_ms",
-        search_index.last_commit_duration_ms,
-    );
-    write_opt_metric(out, "catching_up", search_index.catching_up);
+    let _ = writeln!(out, "  last_indexed_id: {last_indexed_id}");
+    let _ = writeln!(out, "  lag_rows: {lag_rows}");
+    let _ = writeln!(out, "  docs: {docs}");
+    let _ = writeln!(out, "  segments: {segments}");
+    let _ = writeln!(out, "  disk_bytes: {disk_bytes}");
+    write_opt_metric(out, "commits_total", commits_total);
+    write_opt_metric(out, "docs_indexed_total", docs_indexed_total);
+    write_opt_metric(out, "last_commit_duration_ms", last_commit_duration_ms);
+    write_opt_metric(out, "catching_up", catching_up);
 }
 
 /// Formats a [`StatsDto`] into a deterministic human-readable text report.
 #[must_use]
 pub fn format_stats_text(stats: &StatsDto) -> String {
-    let mut out = String::with_capacity(512);
-    let _ = writeln!(out, "Mode: {}", stats.mode.as_str());
-    write_store_stats(&mut out, &stats.store);
+    let StatsDto {
+        mode,
+        store,
+        search_index,
+        dht,
+        metainfo,
+        crawler,
+    } = stats;
 
-    if let Some(search_index) = stats.search_index {
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(out, "Mode: {}", mode.as_str());
+    write_store_stats(&mut out, store);
+
+    if let Some(search_index) = *search_index {
         write_search_index_stats(&mut out, search_index);
     }
-    if let Some(dht) = stats.dht {
+    if let Some(dht) = *dht {
         write_dht_stats(&mut out, dht);
     }
-    if let Some(metainfo) = stats.metainfo {
+    if let Some(metainfo) = *metainfo {
         write_metainfo_stats(&mut out, metainfo);
     }
-    if let Some(crawler) = stats.crawler {
+    if let Some(crawler) = *crawler {
         write_crawler_stats(&mut out, crawler);
     }
 

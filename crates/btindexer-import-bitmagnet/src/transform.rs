@@ -139,14 +139,25 @@ impl TransformOptions {
         include_no_info: bool,
         no_filter: bool,
     ) -> Self {
+        let FilterConfigResolved {
+            max_files_per_torrent,
+            min_name_length,
+            min_total_size_bytes,
+            // PostgreSQL TEXT/VARCHAR columns decoded as Rust `String`/`&str` are already
+            // guaranteed valid UTF-8 at decode time.
+            reject_invalid_utf8: _,
+            enable_bep47_padding_filter,
+            allow_private,
+        } = filter;
+
         Self {
             include_no_info,
             no_filter,
-            max_files: filter.max_files_per_torrent,
-            min_name_length: filter.min_name_length,
-            min_total_size_bytes: filter.min_total_size_bytes,
-            allow_private: filter.allow_private,
-            disable_bep47_padding_filter: !filter.enable_bep47_padding_filter,
+            max_files: *max_files_per_torrent,
+            min_name_length: *min_name_length,
+            min_total_size_bytes: *min_total_size_bytes,
+            allow_private: *allow_private,
+            disable_bep47_padding_filter: !*enable_bep47_padding_filter,
         }
     }
 }
