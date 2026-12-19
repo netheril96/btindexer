@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { fetchParsedQuery } from "./api/queryParse";
 import { streamSearch } from "./api/searchStream";
 import { DetailCache, fetchTorrentDetailById } from "./api/torrentLookup";
 import {
@@ -16,6 +17,7 @@ import {
   isValidTorrentId,
 } from "./api/types";
 import { DetailsPane } from "./components/DetailsPane";
+import { QueryAstPanel, type QueryAstState } from "./components/QueryAstPanel";
 import { ResultListPane } from "./components/ResultListPane";
 import {
   INITIAL_FORM_DRAFT,
@@ -42,6 +44,7 @@ import type { SortSpec } from "./state/sort";
 import { copyToClipboard } from "./utils/clipboard";
 
 const DEFAULT_DETAIL_DEBOUNCE_MS = 80;
+const DEFAULT_AST_DEBOUNCE_MS = 200;
 
 const defaultFetchFn: FetchLike = (input, init) => fetch(input, init);
 const defaultNowMs = (): number => performance.now();
@@ -54,6 +57,7 @@ export interface AppProps {
   storage?: StorageLike | null;
   copyFn?: (text: string) => Promise<boolean>;
   detailDebounceMs?: number;
+  astDebounceMs?: number;
 }
 
 export function App({
@@ -63,6 +67,7 @@ export function App({
   storage,
   copyFn = copyToClipboard,
   detailDebounceMs = DEFAULT_DETAIL_DEBOUNCE_MS,
+  astDebounceMs = DEFAULT_AST_DEBOUNCE_MS,
 }: AppProps): ReactElement {
   const [theme, setTheme] = useState<ThemePreference>(() =>
     storage !== undefined ? loadTheme(storage) : loadTheme(),
@@ -74,6 +79,8 @@ export function App({
   const [validationError, setValidationError] = useState<string | null>(null);
   const [searchState, dispatch] = useReducer(searchReducer, INITIAL_SEARCH_STATE);
   const [detailState, setDetailState] = useState<DetailLoadState>({ kind: "idle" });
+  const [astOpen, setAstOpen] = useState(false);
+  const [astState, setAstState] = useState<QueryAstState>({ kind: "empty" });
 
   const fetchFnRef = useRef(fetchFn);
   fetchFnRef.current = fetchFn;
@@ -84,6 +91,12 @@ export function App({
   const storageRef = useRef(storage);
   storageRef.current = storage;
 
+  const astOpenRef = useRef(astOpen);
+  astOpenRef.current = astOpen;
+
+  const draftQueryRef = useRef(draft.q);
+  draftQueryRef.current = draft.q;
+
   const searchAbortRef = useRef<AbortController | null>(null);
   const activeRunIdRef = useRef(0);
   const nextRunIdRef = useRef(1);
@@ -92,6 +105,11 @@ export function App({
   const detailAbortRef = useRef<AbortController | null>(null);
   const detailTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lookupSeqRef = useRef(0);
+
+  const astAbortRef = useRef<AbortController | null>(null);
+  const astTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const astSeqRef = useRef(0);
+  const astForceImmediateRef = useRef(false);
 
   useEffect(() => {
     applyTheme(theme);
@@ -117,6 +135,15 @@ export function App({
       if (detailAbortRef.current !== null) {
         detailAbortRef.current.abort();
         detailAbortRef.current = null;
+      }
+      astSeqRef.current += 1;
+      if (astTimerRef.current !== null) {
+        clearTimeout(astTimerRef.current);
+        astTimerRef.current = null;
+      }
+      if (astAbortRef.current !== null) {
+        astAbortRef.current.abort();
+        astAbortRef.current = null;
       }
     };
   }, []);
@@ -228,6 +255,87 @@ export function App({
     };
   }, [searchState.selectedId, cancelPendingDetailLookup, triggerDetailFetch]);
 
+  const cancelPendingAstParse = useCallback((): void => {
+    if (astTimerRef.current !== null) {
+      clearTimeout(astTimerRef.current);
+      astTimerRef.current = null;
+    }
+    if (astAbortRef.current !== null) {
+      astAbortRef.current.abort();
+      astAbortRef.current = null;
+    }
+    astSeqRef.current += 1;
+  }, []);
+
+  const triggerAstParse = useCallback(
+    (query: string, bypassDebounce: boolean): void => {
+      cancelPendingAstParse();
+      const seq = astSeqRef.current;
+
+      if (query.trim().length === 0) {
+        setAstState({ kind: "empty" });
+        return;
+      }
+
+      setAstState({ kind: "loading" });
+
+      const runParse = (): void => {
+        if (seq !== astSeqRef.current) {
+          return;
+        }
+        const controller = new AbortController();
+        astAbortRef.current = controller;
+        void fetchParsedQuery(query, {
+          fetchFn: fetchFnRef.current,
+          signal: controller.signal,
+        }).then((res) => {
+          if (seq !== astSeqRef.current) {
+            return;
+          }
+          if (astAbortRef.current === controller) {
+            astAbortRef.current = null;
+          }
+          if (res.kind === "aborted") {
+            return;
+          }
+          if (res.kind === "ok") {
+            setAstState({ kind: "loaded", ast: res.ast });
+          } else {
+            setAstState({
+              kind: "error",
+              error: res.error,
+              ...(res.httpStatus !== undefined ? { httpStatus: res.httpStatus } : {}),
+            });
+          }
+        });
+      };
+
+      if (bypassDebounce || astDebounceMs <= 0) {
+        runParse();
+      } else {
+        astTimerRef.current = setTimeout(() => {
+          astTimerRef.current = null;
+          runParse();
+        }, astDebounceMs);
+      }
+    },
+    [cancelPendingAstParse, astDebounceMs],
+  );
+
+  useEffect(() => {
+    if (!astOpen) {
+      astForceImmediateRef.current = false;
+      cancelPendingAstParse();
+      return;
+    }
+    const immediate = astForceImmediateRef.current;
+    astForceImmediateRef.current = false;
+    triggerAstParse(draft.q, immediate);
+    return () => {
+      cancelPendingAstParse();
+    };
+  }, [astOpen, draft.q, cancelPendingAstParse, triggerAstParse]);
+
   const executeSearch = useCallback(
     (params: SearchRequestParams): void => {
       if (searchAbortRef.current !== null) {
@@ -235,6 +343,14 @@ export function App({
       }
       cancelPendingDetailLookup();
       setDetailState({ kind: "idle" });
+
+      if (
+        astOpenRef.current &&
+        !astForceImmediateRef.current &&
+        draftQueryRef.current.trim().length > 0
+      ) {
+        triggerAstParse(draftQueryRef.current, true);
+      }
 
       const controller = new AbortController();
       searchAbortRef.current = controller;
@@ -295,7 +411,7 @@ export function App({
         }
       });
     },
-    [cancelPendingDetailLookup],
+    [cancelPendingDetailLookup, triggerAstParse],
   );
 
   const handleStop = useCallback((): void => {
@@ -312,27 +428,45 @@ export function App({
     dispatch({ type: "SELECT_TORRENT", id });
   }, []);
 
+  const handleRetryMode = useCallback(
+    (targetMode: "linear" | "stream"): void => {
+      if (searchState.phase.kind !== "error") {
+        return;
+      }
+      const failedQuery = searchState.phase.query;
+      const retryParams: SearchRequestParams = {
+        q: failedQuery.q,
+        mode: targetMode,
+        limit: failedQuery.limit,
+        includeFiles: failedQuery.includeFiles,
+      };
+      if (astOpenRef.current && draftQueryRef.current !== failedQuery.q) {
+        astForceImmediateRef.current = true;
+      }
+      setDraft((prev) => ({
+        q: failedQuery.q,
+        mode: targetMode,
+        limitInput: failedQuery.limit !== null ? String(failedQuery.limit) : prev.limitInput,
+        unlimited: failedQuery.limit === null,
+        includeFiles: failedQuery.includeFiles,
+      }));
+      setValidationError(null);
+      executeSearch(retryParams);
+    },
+    [searchState.phase, executeSearch],
+  );
+
   const handleRetryLinear = useCallback((): void => {
-    if (searchState.phase.kind !== "error") {
-      return;
-    }
-    const failedQuery = searchState.phase.query;
-    const retryParams: SearchRequestParams = {
-      q: failedQuery.q,
-      mode: "linear",
-      limit: failedQuery.limit,
-      includeFiles: failedQuery.includeFiles,
-    };
-    setDraft((prev) => ({
-      q: failedQuery.q,
-      mode: "linear",
-      limitInput: failedQuery.limit !== null ? String(failedQuery.limit) : prev.limitInput,
-      unlimited: failedQuery.limit === null,
-      includeFiles: failedQuery.includeFiles,
-    }));
-    setValidationError(null);
-    executeSearch(retryParams);
-  }, [searchState.phase, executeSearch]);
+    handleRetryMode("linear");
+  }, [handleRetryMode]);
+
+  const handleRetryStream = useCallback((): void => {
+    handleRetryMode("stream");
+  }, [handleRetryMode]);
+
+  const handleToggleAst = useCallback((): void => {
+    setAstOpen((prev) => !prev);
+  }, []);
 
   const handleRetryLookup = useCallback((): void => {
     if (selectedTorrentRef.current !== null) {
@@ -358,7 +492,11 @@ export function App({
         onValidationErrorChange={setValidationError}
         theme={theme}
         onThemeChange={setTheme}
+        astOpen={astOpen}
+        onToggleAst={handleToggleAst}
       />
+
+      {astOpen && <QueryAstPanel state={astState} mode={draft.mode} />}
 
       <StatusSortBar
         phase={searchState.phase}
@@ -367,6 +505,7 @@ export function App({
         onStop={handleStop}
         onSortChange={handleSortChange}
         onRetryLinear={handleRetryLinear}
+        onRetryStream={handleRetryStream}
         nowMs={nowMs}
       />
 

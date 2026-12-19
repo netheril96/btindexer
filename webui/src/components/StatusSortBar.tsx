@@ -33,6 +33,7 @@ export interface StatusSortBarProps {
   onStop: () => void;
   onSortChange: (next: SortSpec) => void;
   onRetryLinear: () => void;
+  onRetryStream: () => void;
   nowMs: () => number;
 }
 
@@ -43,6 +44,7 @@ export function StatusSortBar({
   onStop,
   onSortChange,
   onRetryLinear,
+  onRetryStream,
   nowMs,
 }: StatusSortBarProps): ReactElement {
   const [tickMs, setTickMs] = useState<number>(() => nowMs());
@@ -68,6 +70,8 @@ export function StatusSortBar({
   const canRetryLinear =
     phase.kind === "error" &&
     (phase.error.code === "unindexable_query" || phase.error.code === "search_index_disabled");
+  const canRetryStream =
+    phase.kind === "error" && phase.error.code === "unsupported_in_linear_mode";
 
   const showUnlimitedSoftWarning =
     phase.kind === "streaming" &&
@@ -223,6 +227,11 @@ export function StatusSortBar({
           {canRetryLinear && (
             <button type="button" className="btn-secondary btn-xs" onClick={onRetryLinear}>
               Retry in linear mode
+            </button>
+          )}
+          {canRetryStream && (
+            <button type="button" className="btn-secondary btn-xs" onClick={onRetryStream}>
+              Retry in stream mode
             </button>
           )}
         </div>

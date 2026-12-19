@@ -924,4 +924,316 @@ describe("App", () => {
     fireEvent.pointerUp(separator, { pointerId: 1 });
     expect(Number(storage.dump()["btindexer.splitRatio"])).toBeCloseTo(0.4, 5);
   });
+
+  it("emits zero /v1/search/parse requests when AST panel is collapsed or query is empty/whitespace, and documents new syntax in Query Syntax Help", async () => {
+    const user = userEvent.setup();
+    const parseCalls: string[] = [];
+
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/v1/search/parse")) {
+        parseCalls.push(url);
+        return new Response(
+          JSON.stringify({ ast: { type: "term", value: "ubuntu", quoted: false } }),
+          { status: 200 },
+        );
+      }
+      return makeNdjsonResponse([]);
+    });
+
+    render(
+      <App
+        fetchFn={fetchFn}
+        nowMs={() => 100}
+        nowSecs={() => NOW_SECS}
+        storage={makeMemoryStorage()}
+        astDebounceMs={50}
+      />,
+    );
+
+    const astToggle = screen.getByRole("button", { name: "Query AST" });
+    expect(astToggle).toHaveAttribute("aria-expanded", "false");
+    expect(astToggle).toHaveAttribute("aria-controls", "query-ast-panel");
+
+    // Typing and submitting while collapsed emits zero /v1/search/parse calls.
+    const queryInput = screen.getByLabelText("Search query");
+    await user.type(queryInput, "ubuntu");
+    await user.click(screen.getByRole("button", { name: "Search" }));
+    await new Promise((r) => setTimeout(r, 80));
+    expect(parseCalls).toEqual([]);
+
+    // Clear query to whitespace, then expand Query AST -> still 0 parse requests and shows empty prompt.
+    await user.clear(queryInput);
+    await user.type(queryInput, "   ");
+    await user.click(astToggle);
+    expect(astToggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("region", { name: "Query AST inspector" })).toHaveTextContent(
+      "Type a query to inspect its parsed AST.",
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    expect(parseCalls).toEqual([]);
+
+    // Query Syntax Help documents new syntax rules.
+    await user.click(screen.getByRole("button", { name: "Query Syntax Help" }));
+    const helpRegion = screen.getByRole("region", { name: "Query syntax help" });
+    expect(helpRegion).toHaveTextContent(/name:<expr>/);
+    expect(helpRegion).toHaveTextContent(/files:<expr>/);
+    expect(helpRegion).toHaveTextContent(/NEAR@N\(t1 t2 \.\.\.\)/);
+    expect(helpRegion).toHaveTextContent(/ANY@N\(c1 c2 \.\.\.\)/);
+    expect(helpRegion).toHaveTextContent(/\^weight/);
+    expect(helpRegion).toHaveTextContent(/Non-negation rule/i);
+    expect(helpRegion).toHaveTextContent(/"name:foo"/);
+  });
+
+  it("debounces /v1/search/parse while typing, refreshes immediately on submit without duplicate request, discards stale responses, and updates mode notices", async () => {
+    vi.useFakeTimers();
+    const parseUrls: string[] = [];
+    let resolveDelayedFirst: ((res: Response) => void) | null = null;
+    let firstParse = true;
+
+    const fetchFn = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/v1/search/parse")) {
+        parseUrls.push(url);
+        if (firstParse) {
+          firstParse = false;
+          return new Promise<Response>((resolve) => {
+            resolveDelayedFirst = resolve;
+          });
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ast: {
+                type: "boost",
+                weight: 3,
+                child: {
+                  type: "near",
+                  slop: 2,
+                  terms: [
+                    { value: "ubuntu", quoted: false },
+                    { value: "24.04", quoted: true },
+                  ],
+                },
+              },
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      return Promise.resolve(makeNdjsonResponse([]));
+    });
+
+    render(
+      <App
+        fetchFn={fetchFn}
+        nowMs={() => Date.now()}
+        nowSecs={() => NOW_SECS}
+        storage={makeMemoryStorage()}
+        astDebounceMs={200}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Query AST" }));
+    const queryInput = screen.getByLabelText("Search query");
+
+    // 1. Typing while open debounces /v1/search/parse by 200ms.
+    fireEvent.change(queryInput, { target: { value: "first" } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+    expect(parseUrls).toEqual([]);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60);
+    });
+    expect(parseUrls).toEqual(["/v1/search/parse?q=first"]);
+    expect(resolveDelayedFirst).not.toBeNull();
+
+    // 2. While first request is still pending, type new query and immediately submit Search
+    //    before 200ms debounce expires -> cancels pending timer and fires immediate parse with no duplicate.
+    fireEvent.change(queryInput, { target: { value: 'NEAR@2(ubuntu "24.04")^3' } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(parseUrls).toEqual(["/v1/search/parse?q=first"]);
+
+    fireEvent.submit(screen.getByRole("button", { name: "Search" }).closest("form")!);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(parseUrls).toEqual([
+      "/v1/search/parse?q=first",
+      `/v1/search/parse?q=${encodeURIComponent('NEAR@2(ubuntu "24.04")^3')}`,
+    ]);
+
+    // Advance well past 200ms debounce to prove no duplicate debounced parse fires.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(parseUrls).toHaveLength(2);
+
+    const astRegion = screen.getByRole("region", { name: "Query AST inspector" });
+    expect(within(astRegion).getByText("^3")).toBeInTheDocument();
+    expect(within(astRegion).getByText("NEAR@2")).toBeInTheDocument();
+
+    // 3. Out-of-order delayed response from first request must be discarded by astSeqRef.
+    await act(async () => {
+      resolveDelayedFirst!(
+        new Response(
+          JSON.stringify({ ast: { type: "term", value: "stale-first", quoted: false } }),
+          { status: 200 },
+        ),
+      );
+      await Promise.resolve();
+    });
+    expect(within(astRegion).queryByText("stale-first")).toBeNull();
+    expect(within(astRegion).getByText("NEAR@2")).toBeInTheDocument();
+
+    // 4. Switching draft.mode updates mode-contextual notices without firing extra parse calls.
+    expect(within(astRegion).getByText(/Per-clause boosts/i)).toBeInTheDocument();
+    expect(within(astRegion).queryByText(/not supported in/i)).toBeNull();
+
+    const modeSelect = screen.getByLabelText("Search mode");
+    fireEvent.change(modeSelect, { target: { value: "ranked" } });
+    expect(within(astRegion).queryByText(/Per-clause boosts/i)).toBeNull();
+    expect(within(astRegion).queryByText(/not supported in/i)).toBeNull();
+
+    fireEvent.change(modeSelect, { target: { value: "linear" } });
+    expect(within(astRegion).getByText(/Per-clause boosts/i)).toBeInTheDocument();
+    expect(within(astRegion).getByText(/not supported in/i)).toBeInTheDocument();
+    expect(parseUrls).toHaveLength(2);
+  });
+
+  it("shows inline 400 invalid_query errors and aborts in-flight /v1/search/parse on panel close and unmount", async () => {
+    const user = userEvent.setup();
+    const parseSignals: AbortSignal[] = [];
+    let mode: "invalid" | "hang" = "invalid";
+
+    const fetchFn = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith("/v1/search/parse")) {
+        if (init?.signal) {
+          parseSignals.push(init.signal);
+        }
+        if (mode === "invalid") {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ error: "unexpected operator AND", code: "invalid_query" }),
+              { status: 400 },
+            ),
+          );
+        }
+        return new Promise<Response>(() => {
+          // Hang until aborted.
+        });
+      }
+      return Promise.resolve(makeNdjsonResponse([]));
+    });
+
+    const { unmount } = render(
+      <App
+        fetchFn={fetchFn}
+        nowMs={() => 100}
+        nowSecs={() => NOW_SECS}
+        storage={makeMemoryStorage()}
+        astDebounceMs={0}
+      />,
+    );
+
+    const astToggle = screen.getByRole("button", { name: "Query AST" });
+    await user.click(astToggle);
+    const queryInput = screen.getByLabelText("Search query");
+
+    await user.type(queryInput, "AND");
+    const astRegion = screen.getByRole("region", { name: "Query AST inspector" });
+    await waitFor(() => {
+      expect(within(astRegion).getByRole("alert")).toHaveTextContent(
+        "HTTP 400 [invalid_query] unexpected operator AND",
+      );
+    });
+
+    // Closing the AST panel aborts an in-flight parse request.
+    mode = "hang";
+    await user.type(queryInput, " foo");
+    await waitFor(() => expect(parseSignals.at(-1)?.aborted).toBe(false));
+    const signalOnClose = parseSignals.at(-1)!;
+    await user.click(astToggle);
+    expect(signalOnClose.aborted).toBe(true);
+
+    // Reopening starts a new parse request; unmounting App aborts it.
+    await user.click(astToggle);
+    await waitFor(() => expect(parseSignals.length).toBeGreaterThan(1));
+    const signalOnUnmount = parseSignals.at(-1)!;
+    expect(signalOnUnmount.aborted).toBe(false);
+    unmount();
+    expect(signalOnUnmount.aborted).toBe(true);
+  });
+
+  it("shows 'Retry in stream mode' on 400 unsupported_in_linear_mode, retries using the failed submitted query, and syncs draft.mode", async () => {
+    const user = userEvent.setup();
+    const hit = makeTorrent(88, { name: "near-stream-hit.iso" });
+
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("mode=linear")) {
+        return new Response(
+          JSON.stringify({
+            error: "NEAR@N is not supported in linear mode",
+            code: "unsupported_in_linear_mode",
+          }),
+          { status: 400 },
+        );
+      }
+      if (url.includes("mode=stream")) {
+        return makeNdjsonResponse([hit]);
+      }
+      return new Response(JSON.stringify({ ast: { type: "term", value: "x", quoted: false } }), {
+        status: 200,
+      });
+    });
+
+    render(
+      <App
+        fetchFn={fetchFn}
+        nowMs={() => 100}
+        nowSecs={() => NOW_SECS}
+        storage={makeMemoryStorage()}
+      />,
+    );
+
+    const queryInput = screen.getByLabelText("Search query");
+    const limitInput = screen.getByLabelText("Result limit");
+    const modeSelect = screen.getByLabelText("Search mode");
+
+    await user.selectOptions(modeSelect, "linear");
+    await user.clear(limitInput);
+    await user.type(limitInput, "35");
+    await user.type(queryInput, "NEAR@2(ubuntu focal)");
+    await user.click(screen.getByRole("button", { name: "Search" }));
+
+    const retryStreamBtn = await screen.findByRole("button", { name: "Retry in stream mode" });
+    expect(screen.queryByRole("button", { name: "Retry in linear mode" })).toBeNull();
+
+    // Edit draft to invalid/different values before clicking Retry in stream mode.
+    await user.clear(queryInput);
+    await user.clear(limitInput);
+    await user.type(limitInput, "0");
+    await user.click(retryStreamBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText("near-stream-hit.iso")).toBeInTheDocument();
+    });
+    expect(modeSelect).toHaveValue("stream");
+    expect(queryInput).toHaveValue("NEAR@2(ubuntu focal)");
+    expect(limitInput).toHaveValue("35");
+    expect(fetchFn).toHaveBeenLastCalledWith(
+      `/v1/search?${new URLSearchParams({
+        q: "NEAR@2(ubuntu focal)",
+        mode: "stream",
+        limit: "35",
+      }).toString()}`,
+      expect.anything(),
+    );
+  });
 });

@@ -2,6 +2,9 @@ import { type FormEvent, type ReactElement, useEffect, useRef, useState } from "
 import { type SearchMode, type SearchRequestParams, parseLimitInput } from "../api/types";
 import type { ThemePreference } from "../state/preferences";
 import { isEditableEventTarget } from "../utils/dom";
+import { QUERY_AST_PANEL_ID } from "./QueryAstPanel";
+
+export const QUERY_HELP_PANEL_ID = "query-syntax-help-panel";
 
 export const DEFAULT_LIMIT_INPUT = "200";
 
@@ -72,6 +75,8 @@ export interface SearchHeaderProps {
   onValidationErrorChange: (error: string | null) => void;
   theme: ThemePreference;
   onThemeChange: (next: ThemePreference) => void;
+  astOpen: boolean;
+  onToggleAst: () => void;
 }
 
 export function SearchHeader({
@@ -82,6 +87,8 @@ export function SearchHeader({
   onValidationErrorChange,
   theme,
   onThemeChange,
+  astOpen,
+  onToggleAst,
 }: SearchHeaderProps): ReactElement {
   const [helpOpen, setHelpOpen] = useState(false);
   const queryInputRef = useRef<HTMLInputElement | null>(null);
@@ -143,7 +150,18 @@ export function SearchHeader({
           <button
             type="button"
             className="btn-ghost btn-xs"
+            aria-expanded={astOpen}
+            aria-controls={QUERY_AST_PANEL_ID}
+            onClick={onToggleAst}
+          >
+            Query AST
+          </button>
+
+          <button
+            type="button"
+            className="btn-ghost btn-xs"
             aria-expanded={helpOpen}
+            aria-controls={QUERY_HELP_PANEL_ID}
             onClick={() => setHelpOpen((prev) => !prev)}
           >
             Query Syntax Help
@@ -263,25 +281,56 @@ export function SearchHeader({
       )}
 
       {helpOpen && (
-        <section className="syntax-help-panel" aria-label="Query syntax help">
+        <section
+          id={QUERY_HELP_PANEL_ID}
+          className="syntax-help-panel"
+          aria-label="Query syntax help"
+        >
           <strong>Query syntax &amp; search modes</strong>
           <ul>
             <li>
               Boolean operators <code>AND</code>, <code>OR</code>, and <code>NOT</code> are{" "}
               <strong>uppercase only</strong> (lowercase <code>and</code>/<code>or</code>/
-              <code>not</code> match literal words).
+              <code>not</code> match literal words). Use <code>(...)</code> for grouping and{" "}
+              <code>&quot;exact phrase&quot;</code> for phrase matching.
             </li>
             <li>
-              Use parentheses <code>(...)</code> for grouping and quotes <code>&quot;exact phrase&quot;</code>{" "}
-              for phrase matching.
+              <strong>Field scopes:</strong> <code>name:&lt;expr&gt;</code> and{" "}
+              <code>files:&lt;expr&gt;</code> (exact lowercase prefix) restrict matching to torrent
+              name or stored file paths across all modes.
+            </li>
+            <li>
+              <strong>Proximity:</strong> <code>NEAR@N(t1 t2 ...)</code> (<code>0..=20</code>)
+              matches terms within token slop <code>N</code> in <code>stream</code> and{" "}
+              <code>ranked</code> modes only (rejected in <code>linear</code> mode).
+            </li>
+            <li>
+              <strong>Threshold:</strong> <code>ANY@N(c1 c2 ...)</code> (<code>1..=64</code>, 2+
+              clauses) requires at least <code>N</code> clauses to match across all modes.
+            </li>
+            <li>
+              <strong>Boost:</strong> <code>&lt;expr&gt;^weight</code> (<code>0 &lt; weight &lt;= 100</code>)
+              scales BM25 relevance in <code>ranked</code> mode only (ignored in <code>stream</code>{" "}
+              and <code>linear</code>).
+            </li>
+            <li>
+              <strong>Non-negation rule:</strong> <code>NOT</code> cannot wrap or appear inside{" "}
+              <code>name:</code>, <code>files:</code>, <code>NEAR@N(...)</code>, or{" "}
+              <code>ANY@N(...)</code>, and <code>NOT</code> cannot be boosted (use top-level
+              exclusions like <code>name:ubuntu NOT cam</code> or <code>(a NOT b)^2</code>).
+            </li>
+            <li>
+              <strong>Literal quoting:</strong> Wrap literal <code>^</code>, <code>name:</code>,{" "}
+              <code>files:</code>, <code>NEAR@</code>, or <code>ANY@</code> in double quotes (e.g.{" "}
+              <code>&quot;a^b&quot;</code>, <code>&quot;name:foo&quot;</code>,{" "}
+              <code>&quot;files:bar&quot;</code>, <code>&quot;NEAR@2&quot;</code>,{" "}
+              <code>&quot;ANY@2&quot;</code>).
             </li>
             <li>
               Indexed modes (<code>stream</code> / <code>ranked</code>) apply Unicode accent/case
-              folding and CJK character segmentation.
-            </li>
-            <li>
-              Use <code>linear</code> mode for literal substring matching, punctuation/short
-              unindexable queries, or when the search index is disabled.
+              folding and CJK character segmentation. Use <code>linear</code> mode for literal
+              substring matching, punctuation/short unindexable queries, or when the search index
+              is disabled.
             </li>
           </ul>
         </section>

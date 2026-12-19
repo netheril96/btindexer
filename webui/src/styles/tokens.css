@@ -33,6 +33,11 @@
   --status-warn: #b45309;
   --status-warn-bg: rgba(217, 119, 6, 0.12);
 
+  --ast-op: #7c3aed;
+  --ast-op-bg: rgba(124, 58, 237, 0.11);
+  --ast-field: #0f766e;
+  --ast-field-bg: rgba(15, 118, 110, 0.11);
+
   color-scheme: light;
 }
 
@@ -69,6 +74,11 @@
     --status-warn: #fbbf24;
     --status-warn-bg: rgba(251, 191, 36, 0.14);
 
+    --ast-op: #c4b5fd;
+    --ast-op-bg: rgba(196, 181, 253, 0.14);
+    --ast-field: #5eead4;
+    --ast-field-bg: rgba(94, 234, 212, 0.14);
+
     color-scheme: dark;
   }
 }
@@ -104,6 +114,11 @@
   --status-error-bg: rgba(248, 113, 113, 0.14);
   --status-warn: #fbbf24;
   --status-warn-bg: rgba(251, 191, 36, 0.14);
+
+  --ast-op: #c4b5fd;
+  --ast-op-bg: rgba(196, 181, 253, 0.14);
+  --ast-field: #5eead4;
+  --ast-field-bg: rgba(94, 234, 212, 0.14);
 
   color-scheme: dark;
 }
