@@ -37,11 +37,7 @@ impl TokenBucket {
     /// Returns the estimated available tokens at `now` without consuming any.
     #[must_use]
     pub fn available_tokens(&self, now: Instant) -> f64 {
-        let elapsed = now.saturating_duration_since(self.last_refill);
-        if elapsed.is_zero() {
-            return self.tokens;
-        }
-        (self.tokens + elapsed.as_secs_f64() * self.rps).min(self.burst)
+        self.refilled_tokens(now)
     }
 
     /// Refills up to `burst` based on monotonic elapsed time and consumes one token if available.
@@ -49,9 +45,7 @@ impl TokenBucket {
     /// Backward clock jumps (`now < last_refill`) do not advance `last_refill` or lose tokens.
     pub fn try_acquire(&mut self, now: Instant) -> bool {
         if now > self.last_refill {
-            let elapsed = now.saturating_duration_since(self.last_refill);
-            let added = elapsed.as_secs_f64() * self.rps;
-            self.tokens = (self.tokens + added).min(self.burst);
+            self.tokens = self.refilled_tokens(now);
             self.last_refill = now;
         }
         if self.tokens >= 1.0 {
@@ -59,6 +53,20 @@ impl TokenBucket {
             true
         } else {
             false
+        }
+    }
+
+    fn refilled_tokens(&self, now: Instant) -> f64 {
+        let elapsed = now.saturating_duration_since(self.last_refill);
+        if elapsed.is_zero() {
+            return self.tokens;
+        }
+        let added = elapsed.as_secs_f64() * self.rps;
+        let refilled = self.tokens + added;
+        if refilled.is_finite() {
+            refilled.min(self.burst)
+        } else {
+            self.burst
         }
     }
 }
@@ -217,6 +225,27 @@ mod tests {
         assert!(bucket.try_acquire(t1));
         assert!(!bucket.try_acquire(t1));
         assert!(bucket.available_tokens(t1).is_finite());
+    }
+
+    #[test]
+    fn token_bucket_huge_elapsed_duration_clamps_without_overflow() {
+        let t0 = Instant::now();
+        let mut bucket = TokenBucket::new(rate_limit(1e300, 3), t0);
+
+        assert!(bucket.try_acquire(t0));
+        assert!(bucket.try_acquire(t0));
+        assert!(bucket.try_acquire(t0));
+        assert!(!bucket.try_acquire(t0));
+
+        // Huge elapsed duration * 1e300 overflows `f64` to `+inf`; guard must clamp to burst (3.0).
+        let t_far = t0 + Duration::from_secs(1_000_000_000);
+        let avail = bucket.available_tokens(t_far);
+        assert!(avail.is_finite());
+        assert!((avail - 3.0).abs() < 1e-9);
+
+        assert!(bucket.try_acquire(t_far));
+        assert!(bucket.tokens.is_finite());
+        assert!(bucket.tokens <= 2.0 + 1e-9);
     }
 
     #[test]

@@ -603,7 +603,12 @@ impl DhtService {
             }
         }
 
-        build_persisted_snapshot(&all_snapshots, max_per_family, Instant::now(), now_unix)
+        build_persisted_snapshot(
+            &all_snapshots,
+            max_per_family,
+            tokio::time::Instant::now().into_std(),
+            now_unix,
+        )
     }
 
     const fn outbound_want(&self) -> Option<Want> {
@@ -1620,6 +1625,31 @@ mod tests {
         assert_eq!(snap.nodes.len(), 2);
         assert_eq!(snap.nodes[0].addr, b_v4.to_socket_addr());
         assert_eq!(snap.nodes[1].addr, b_v6.to_socket_addr());
+
+        svc_a.shutdown().await;
+        svc_b.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn snapshot_routing_nodes_uses_tokio_instant_under_paused_time() {
+        let cfg_a = loopback_dual_config(6881, 6881, 1);
+        let (svc_a, _passive_a, _a_v4, _a_v6) = spawn_ephemeral_dual_stack(&cfg_a);
+
+        let cfg_b = loopback_dual_config(6882, 6882, 1);
+        let (svc_b, _passive_b, b_v4, _b_v6) = spawn_ephemeral_dual_stack(&cfg_b);
+
+        svc_a
+            .query_ping_on(VirtualNodeId::new(IpFamily::V4, 0), b_v4)
+            .await
+            .expect("v4 ping");
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+
+        let now_unix = 1_700_001_234;
+        let snap = svc_a.snapshot_routing_nodes(nz(10), now_unix).await;
+        assert_eq!(snap.nodes.len(), 1);
+        assert_eq!(snap.nodes[0].addr, b_v4.to_socket_addr());
+        assert_eq!(snap.nodes[0].last_responded_unix, now_unix - 60);
 
         svc_a.shutdown().await;
         svc_b.shutdown().await;
