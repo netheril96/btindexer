@@ -25,7 +25,8 @@ pub use loader::{
     load_with_default_paths, load_with_default_paths_and_probe,
 };
 pub use resolved::{
-    ApiConfigResolved, ApiListeners, BackoffMultiplier, BackoffPolicy, BootstrapNode,
+    AdmissionDecision, AdmissionRejection, ApiConfigResolved, ApiListeners, BackoffMultiplier,
+    BackoffPolicy, BootstrapNode,
     BootstrapNodeKind, CrawlerConfigResolved, DEFAULT_BOOTSTRAP_NODES, DEFAULT_DATA_DIR,
     DEFAULT_DHT_PORT, DEFAULT_MAX_CONCURRENT_SEARCHES, DEFAULT_MAX_PERSISTED_NODES_CAP,
     DEFAULT_METADATA_SIZE_BYTES, DEFAULT_PERSISTED_NODES_FILENAME, DEFAULT_SCAN_CHUNK_SIZE,
@@ -80,6 +81,14 @@ pub fn config_descriptor() -> Option<MessageDescriptor> {
     descriptor_pool()
         .ok()
         .and_then(|pool| pool.get_message_by_name("btindexer.config.v1.Config"))
+}
+
+/// Returns the current Unix timestamp in seconds, clamping pre-epoch system clocks to `0`.
+#[must_use]
+pub fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]

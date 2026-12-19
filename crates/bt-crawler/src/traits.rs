@@ -4,7 +4,6 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use bt_config::{BackoffPolicy, BootstrapNode, IpFamilies};
 use bt_dht::{
@@ -439,16 +438,13 @@ pub trait Clock: Send + Sync + 'static {
     fn now_unix(&self) -> u64;
 }
 
-/// Production [`Clock`] backed by [`SystemTime::now`].
+/// Production [`Clock`] backed by [`bt_config::current_unix_secs`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_unix(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
+        bt_config::current_unix_secs()
     }
 }
 

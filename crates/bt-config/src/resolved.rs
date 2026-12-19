@@ -1145,6 +1145,52 @@ pub struct FilterConfigResolved {
     pub allow_private: bool,
 }
 
+/// Reason a torrent failed admission-policy evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionRejection {
+    /// Torrent sets BEP 27 `private = 1` while `allow_private` is `false`.
+    Private,
+    /// Trimmed display name has fewer Unicode scalar values than `min_name_length`.
+    NameTooShort,
+    /// Total byte size is strictly below `min_total_size_bytes`.
+    TotalSizeTooSmall,
+}
+
+/// Deterministic admission-policy evaluation result for a torrent candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionDecision {
+    /// Torrent satisfies all configured admission rules.
+    Admit,
+    /// Torrent violated an admission rule.
+    Reject(AdmissionRejection),
+}
+
+impl FilterConfigResolved {
+    /// Evaluates torrent admission policy rules against `(private, name, total_size_bytes)`
+    /// in deterministic precedence order:
+    /// 1. Private flag (`!self.allow_private && private`)
+    /// 2. Trimmed Unicode scalar length (`name.trim().chars().count() < self.min_name_length`)
+    /// 3. Total size (`total_size_bytes < self.min_total_size_bytes`)
+    #[must_use]
+    pub fn evaluate_admission(
+        &self,
+        private: bool,
+        name: &str,
+        total_size_bytes: u64,
+    ) -> AdmissionDecision {
+        if !self.allow_private && private {
+            return AdmissionDecision::Reject(AdmissionRejection::Private);
+        }
+        if name.trim().chars().count() < self.min_name_length {
+            return AdmissionDecision::Reject(AdmissionRejection::NameTooShort);
+        }
+        if total_size_bytes < self.min_total_size_bytes {
+            return AdmissionDecision::Reject(AdmissionRejection::TotalSizeTooSmall);
+        }
+        AdmissionDecision::Admit
+    }
+}
+
 /// Resolved crawler pipeline concurrency, backoff, and filter configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrawlerConfigResolved {
@@ -5698,5 +5744,62 @@ mod tests {
                 resolved
             );
         }
+    }
+
+    #[test]
+    fn filter_config_evaluate_admission_boundaries_unicode_and_precedence() {
+        let mut cfg = FilterConfigResolved {
+            max_files_per_torrent: 50,
+            min_name_length: 2,
+            min_total_size_bytes: 1024,
+            reject_invalid_utf8: false,
+            enable_bep47_padding_filter: true,
+            allow_private: false,
+        };
+
+        // Precedence: Private beats NameTooShort and TotalSizeTooSmall.
+        assert_eq!(
+            cfg.evaluate_admission(true, "", 0),
+            AdmissionDecision::Reject(AdmissionRejection::Private)
+        );
+        // Precedence: NameTooShort beats TotalSizeTooSmall.
+        assert_eq!(
+            cfg.evaluate_admission(false, "a", 0),
+            AdmissionDecision::Reject(AdmissionRejection::NameTooShort)
+        );
+        // Exact min_total_size_bytes boundary.
+        assert_eq!(
+            cfg.evaluate_admission(false, "ab", 1023),
+            AdmissionDecision::Reject(AdmissionRejection::TotalSizeTooSmall)
+        );
+        assert_eq!(
+            cfg.evaluate_admission(false, "ab", 1024),
+            AdmissionDecision::Admit
+        );
+
+        // Multi-byte Unicode scalar counting + trimming ("  电影  " is 6 bytes, 2 chars).
+        assert_eq!(
+            cfg.evaluate_admission(false, "  电影  ", 1024),
+            AdmissionDecision::Admit
+        );
+        assert_eq!(
+            cfg.evaluate_admission(false, "  电  ", 1024),
+            AdmissionDecision::Reject(AdmissionRejection::NameTooShort)
+        );
+
+        // allow_private = true admits private torrents.
+        cfg.allow_private = true;
+        assert_eq!(
+            cfg.evaluate_admission(true, "ok", 1024),
+            AdmissionDecision::Admit
+        );
+
+        // Zero thresholds disable name and size checks.
+        cfg.min_name_length = 0;
+        cfg.min_total_size_bytes = 0;
+        assert_eq!(
+            cfg.evaluate_admission(false, "   ", 0),
+            AdmissionDecision::Admit
+        );
     }
 }

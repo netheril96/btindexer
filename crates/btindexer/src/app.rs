@@ -6,13 +6,13 @@ use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use bt_config::{
     ApiConfigResolved, ApiListeners, ConfigSource, DEFAULT_MAX_CONCURRENT_SEARCHES,
     DEFAULT_SCAN_CHUNK_SIZE, DhtConfigResolved, HostResources, LoadOutcome, NodePersistenceConfig,
     ResolvedConfig, SearchConfigResolved, SearchIndexConfigResolved, StorageConfigResolved,
-    SysHostProbe, WebUiDir,
+    SysHostProbe, WebUiDir, current_unix_secs,
 };
 use bt_crawler::{
     Crawler, CrawlerMetrics, CrawlerShutdownReport, LiveCrawlerDht, LiveCrawlerFetcher,
@@ -50,12 +50,6 @@ use crate::logging::init_logging;
 use crate::server::{ApiServer, ApiServerHandle, BoundApiListeners};
 use crate::uds_client::UdsClient;
 use crate::web_ui::VerifiedWebUiDir;
-
-fn current_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
 
 fn map_write_err(err: io::Error) -> AppError {
     if err.kind() == io::ErrorKind::BrokenPipe {

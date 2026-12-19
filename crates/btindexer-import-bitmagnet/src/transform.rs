@@ -6,7 +6,7 @@
 use std::collections::BinaryHeap;
 use std::num::NonZeroU64;
 
-use bt_config::FilterConfigResolved;
+use bt_config::{AdmissionDecision, AdmissionRejection, FilterConfigResolved};
 use bt_protocol::infohash::{InfoHash, InfoHashV1};
 use bt_protocol::metainfo::{
     TorrentFile, is_bep47_padding_path, sanitize_file_path, sanitize_torrent_name,
@@ -452,16 +452,24 @@ fn check_admission_policy(
     if opts.no_filter {
         return Ok(());
     }
-    if !opts.allow_private && private {
-        return Err(SkipReason::Private);
+    let policy = FilterConfigResolved {
+        max_files_per_torrent: opts.max_files,
+        min_name_length: opts.min_name_length,
+        min_total_size_bytes: opts.min_total_size_bytes,
+        reject_invalid_utf8: false,
+        enable_bep47_padding_filter: !opts.disable_bep47_padding_filter,
+        allow_private: opts.allow_private,
+    };
+    match policy.evaluate_admission(private, name, total_size) {
+        AdmissionDecision::Admit => Ok(()),
+        AdmissionDecision::Reject(AdmissionRejection::Private) => Err(SkipReason::Private),
+        AdmissionDecision::Reject(AdmissionRejection::NameTooShort) => {
+            Err(SkipReason::NameTooShort)
+        }
+        AdmissionDecision::Reject(AdmissionRejection::TotalSizeTooSmall) => {
+            Err(SkipReason::BelowMinTotalSize)
+        }
     }
-    if name.trim().chars().count() < opts.min_name_length {
-        return Err(SkipReason::NameTooShort);
-    }
-    if total_size < opts.min_total_size_bytes {
-        return Err(SkipReason::BelowMinTotalSize);
-    }
-    Ok(())
 }
 
 /// Pure 10-step transformation of a bitmagnet `torrents` row plus pre-accumulated files and

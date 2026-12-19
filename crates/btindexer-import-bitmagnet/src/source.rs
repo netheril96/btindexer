@@ -304,6 +304,8 @@ fn rewrite_kv_dsn(dsn: &str) -> String {
 pub fn build_rustls_config(
     root_cert_path: Option<&Path>,
 ) -> Result<rustls::ClientConfig, ImportError> {
+    // `ring` is retained intentionally over `aws-lc-rs` so minimal Containerfile builds
+    // remain free of C/CMake/Clang/bindgen toolchains.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut root_store = rustls::RootCertStore::empty();

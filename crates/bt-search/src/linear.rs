@@ -3,7 +3,6 @@
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use bt_protocol::metainfo::TorrentFile;
 use bt_store::{RawScannedRow, StoreError, TorrentId};
@@ -49,10 +48,7 @@ where
 }
 
 pub(crate) fn default_unix_clock() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    bt_config::current_unix_secs()
 }
 
 pub(crate) fn validate_concurrency(

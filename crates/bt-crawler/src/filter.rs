@@ -1,6 +1,6 @@
 //! Pure content policy filter evaluated before persisting fetched torrents.
 
-use bt_config::FilterConfigResolved;
+use bt_config::{AdmissionDecision, AdmissionRejection, FilterConfigResolved};
 use bt_protocol::metainfo::ParsedTorrent;
 
 /// Reason a parsed torrent was rejected by [`evaluate_filter`].
@@ -29,19 +29,18 @@ pub enum FilterOutcome {
 /// 3. Total size (`torrent.total_size < cfg.min_total_size_bytes`)
 #[must_use]
 pub fn evaluate_filter(torrent: &ParsedTorrent, cfg: &FilterConfigResolved) -> FilterOutcome {
-    if !cfg.allow_private && torrent.private {
-        return FilterOutcome::Reject(FilterRejectReason::Private);
+    match cfg.evaluate_admission(torrent.private, &torrent.name, torrent.total_size) {
+        AdmissionDecision::Admit => FilterOutcome::Accept,
+        AdmissionDecision::Reject(AdmissionRejection::Private) => {
+            FilterOutcome::Reject(FilterRejectReason::Private)
+        }
+        AdmissionDecision::Reject(AdmissionRejection::NameTooShort) => {
+            FilterOutcome::Reject(FilterRejectReason::NameTooShort)
+        }
+        AdmissionDecision::Reject(AdmissionRejection::TotalSizeTooSmall) => {
+            FilterOutcome::Reject(FilterRejectReason::TotalSizeTooSmall)
+        }
     }
-
-    if torrent.name.trim().chars().count() < cfg.min_name_length {
-        return FilterOutcome::Reject(FilterRejectReason::NameTooShort);
-    }
-
-    if torrent.total_size < cfg.min_total_size_bytes {
-        return FilterOutcome::Reject(FilterRejectReason::TotalSizeTooSmall);
-    }
-
-    FilterOutcome::Accept
 }
 
 #[cfg(test)]
