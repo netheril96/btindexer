@@ -978,10 +978,14 @@ fn bin_search_help_renders_query_syntax_cheat_sheet() {
         "case-insensitive literal substring matching",
         "stored file paths",
         "implicit AND",
-        "(...) > NOT > AND / space > OR",
+        "(...) > name:/files: > ^weight > NOT > AND / space > OR",
         "Lowercase and, or, not",
-        "Must start after start/whitespace/( and end before",
-        "end/whitespace/).",
+        "name:<expr> and files:<expr>",
+        "NEAR@N(t1 t2 ...)",
+        "ANY@N(c1 c2 ...)",
+        "<expr>^weight scales BM25 relevance",
+        "Must start after start/whitespace/(/field/ANY@/NEAR@ and end before",
+        "end/whitespace/)/^.",
         r#"\" and \\"#,
         "ASCII control chars are rejected (except whitespace outside",
         "4 KiB",
@@ -989,7 +993,8 @@ fn bin_search_help_renders_query_syntax_cheat_sheet() {
         "terms: 64",
         "Examples:",
         "btindexer search 'ubuntu 24.04 NOT beta'",
-        "btindexer search --mode ranked 'ubuntu 24.04' --limit 20",
+        "btindexer search --mode ranked 'name:ubuntu^3 files:iso' --limit 20",
+        r#"btindexer search 'NEAR@2(ubuntu "24.04") ANY@2(mkv mp4 flac)'"#,
         r#"btindexer search --mode linear '"Ubuntu 24.04" (iso OR sha256sums)'"#,
         r#"btindexer search 'dungeons and dragons NOT "a \"sample\""' --limit 20"#,
     ] {
@@ -2284,6 +2289,143 @@ fn bin_live_serve_web_ui_from_config_serves_http_with_spaces_path() {
 
     wait_for_tcp_healthz(tcp_addr, &mut child_guard);
     assert_live_web_ui_and_api_endpoints(tcp_addr);
+
+    let pid_str = child_guard.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid_str])
+            .status()
+            .expect("kill")
+            .success()
+    );
+    assert_eq!(child_guard.wait_status().code(), Some(0));
+}
+
+#[test]
+fn bin_search_near_linear_fails_fast_exit_2_offline_and_online() {
+    let dir = temp_dir_with_spaces("btindexer near linear ");
+    let data_dir = dir.path().join("data");
+    let missing_sock = dir.path().join("missing.sock");
+    let cfg_path = write_config(dir.path(), &data_dir, None, None, false);
+    let cfg_str = cfg_path.to_str().expect("utf8");
+    let sock_str = missing_sock.to_str().expect("utf8");
+
+    let offline_out = btindexer_cmd()
+        .args(["--config", cfg_str, "search", "--offline", "--mode", "linear", "NEAR@2(a b)"])
+        .output()
+        .expect("offline linear NEAR");
+    assert_eq!(offline_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&offline_out.stderr).contains("NEAR@N"));
+    assert!(!data_dir.exists(), "must not create store on exit 2");
+
+    let online_out = btindexer_cmd()
+        .args([
+            "--config",
+            cfg_str,
+            "search",
+            "--mode",
+            "linear",
+            "--socket",
+            sock_str,
+            "NEAR@2(a b)",
+        ])
+        .output()
+        .expect("online linear NEAR");
+    assert_eq!(online_out.status.code(), Some(2));
+    let online_stderr = String::from_utf8_lossy(&online_out.stderr);
+    assert!(
+        online_stderr.contains("NEAR@N") && !online_stderr.contains("failed to connect"),
+        "must fail fast before dialing UDS, got:\n{online_stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bin_live_serve_parse_endpoint_and_advanced_search_syntax() {
+    let dir = temp_dir_with_spaces("btindexer adv search ");
+    let (cfg_path, _valid_ui, tcp_addr) = seed_web_ui_search_only_fixture(dir.path(), None);
+
+    let child = btindexer_cmd()
+        .args(["--config", cfg_path.to_str().expect("utf8"), "serve", "--search-only"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve --search-only");
+    let mut child_guard = ChildGuard::new(child);
+    wait_for_tcp_healthz(tcp_addr, &mut child_guard);
+
+    // 1. `GET /v1/search/parse` 200 AST + 400 `invalid_query`.
+    let (_, parse_ok) = tcp_get_response(
+        tcp_addr,
+        "/v1/search/parse?q=name%3ANEAR%402(ubuntu%20lts)%5E3",
+        "HTTP/1.1 200 OK",
+    );
+    let parse_json: serde_json::Value = serde_json::from_str(&parse_ok).expect("parse json");
+    assert_eq!(parse_json["ast"]["type"], "boost");
+    assert_eq!(parse_json["ast"]["child"]["type"], "field");
+    assert_eq!(parse_json["ast"]["child"]["child"]["type"], "near");
+
+    let (_, parse_err) = tcp_get_response(
+        tcp_addr,
+        "/v1/search/parse?q=NOT%20name%3Aubuntu",
+        "HTTP/1.1 400 Bad Request",
+    );
+    let err_json: serde_json::Value = serde_json::from_str(&parse_err).expect("err json");
+    assert_eq!(err_json["code"], "invalid_query");
+
+    // 2. `GET /v1/search` with `name:`, `files:`, `ANY@2`, `NEAR@2`, and `^weight`.
+    let (_, name_body) = tcp_get_response(
+        tcp_addr,
+        "/v1/search?q=name%3Alts%20AND%20files%3Asha256sums",
+        "HTTP/1.1 200 OK",
+    );
+    assert!(name_body.contains("Ubuntu 24.04 LTS") && !name_body.contains("beta"));
+
+    let (_, any_body) = tcp_get_response(
+        tcp_addr,
+        "/v1/search?q=ANY%402(ubuntu%20lts%20beta)",
+        "HTTP/1.1 200 OK",
+    );
+    assert!(any_body.contains("Ubuntu 24.04 LTS") && any_body.contains("Ubuntu 24.10 beta"));
+
+    let (_, near_body) = tcp_get_response(
+        tcp_addr,
+        "/v1/search?q=NEAR%402(ubuntu%20lts)",
+        "HTTP/1.1 200 OK",
+    );
+    assert!(near_body.contains("Ubuntu 24.04 LTS") && !near_body.contains("beta"));
+
+    let (_, ranked_lts) = tcp_get_response(
+        tcp_addr,
+        "/v1/search?q=lts%5E20%20OR%20beta%5E0.1&mode=ranked",
+        "HTTP/1.1 200 OK",
+    );
+    let first_lts = ranked_lts
+        .lines()
+        .find(|l| l.starts_with('{'))
+        .expect("first json");
+    assert!(first_lts.contains("Ubuntu 24.04 LTS"));
+
+    let (_, ranked_beta) = tcp_get_response(
+        tcp_addr,
+        "/v1/search?q=lts%5E0.1%20OR%20beta%5E20&mode=ranked",
+        "HTTP/1.1 200 OK",
+    );
+    let first_beta = ranked_beta
+        .lines()
+        .find(|l| l.starts_with('{'))
+        .expect("first json");
+    assert!(first_beta.contains("Ubuntu 24.10 beta"));
+
+    // 3. `GET /v1/search?mode=linear&q=NEAR@2(...)` -> 400 `unsupported_in_linear_mode`.
+    let (_, linear_err) = tcp_get_response(
+        tcp_addr,
+        "/v1/search?q=NEAR%402(ubuntu%20lts)&mode=linear",
+        "HTTP/1.1 400 Bad Request",
+    );
+    let linear_err_json: serde_json::Value =
+        serde_json::from_str(&linear_err).expect("linear err json");
+    assert_eq!(linear_err_json["code"], "unsupported_in_linear_mode");
 
     let pid_str = child_guard.id().to_string();
     assert!(

@@ -864,6 +864,9 @@ async fn run_search<W: Write>(
     }
 
     let search_mode = SearchMode::from(mode);
+    if search_mode == SearchMode::LinearScan {
+        let _ = parsed_query.prepare_linear()?;
+    }
     if !offline {
         let socket_path =
             resolve_uds_socket_path(socket, &cfg.api, env.xdg_runtime_dir.as_deref())?;

@@ -28,7 +28,7 @@ use tokio::sync::watch;
 use tower_http::services::ServeDir;
 
 use crate::cli::{LookupHash, parse_lookup_hash};
-use crate::dto::{ApiErrorDto, HealthDto, StatsDto, TorrentDto};
+use crate::dto::{ApiErrorDto, HealthDto, ParseQueryDto, StatsDto, TorrentDto};
 use crate::error::{ApiError, LookupError};
 use crate::metrics::{CONTENT_TYPE_PROMETHEUS, render_prometheus_metrics};
 use crate::web_ui::VerifiedWebUiDir;
@@ -123,6 +123,12 @@ pub struct SearchQueryParams {
     pub mode: ApiSearchMode,
 }
 
+/// Query parameters for `GET /v1/search/parse`.
+#[derive(Debug, Deserialize)]
+struct ParseQueryParams {
+    /// Raw boolean search query string.
+    q: String,
+}
 /// Custom `Query` extractor that returns `400 Bad Request` JSON (`ApiErrorDto`) instead of `text/plain`.
 pub struct JsonQuery<T>(pub T);
 
@@ -355,6 +361,13 @@ async fn search_handler(
                 "invalid_query_params",
             );
         }
+        Err(err @ SearchError::UnsupportedInLinearMode { .. }) => {
+            return api_error_response(
+                StatusCode::BAD_REQUEST,
+                err.to_string(),
+                "unsupported_in_linear_mode",
+            );
+        }
         Err(err @ SearchError::SearchIndexDisabled) => {
             return api_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -382,6 +395,19 @@ async fn search_handler(
         body,
     )
         .into_response()
+}
+
+async fn parse_query_handler(JsonQuery(params): JsonQuery<ParseQueryParams>) -> Response {
+    match ParsedQuery::parse(&params.q) {
+        Ok(parsed) => (
+            StatusCode::OK,
+            Json(ParseQueryDto {
+                ast: parsed.to_ast(),
+            }),
+        )
+            .into_response(),
+        Err(err) => api_error_response(StatusCode::BAD_REQUEST, err.to_string(), "invalid_query"),
+    }
 }
 
 fn render_lookup_result(result: Result<Option<TorrentWithStats>, LookupError>) -> Response {
@@ -495,6 +521,7 @@ async fn healthz_handler(State(state): State<ApiState>) -> Response {
 pub fn build_router(state: ApiState) -> Router {
     let base = Router::new()
         .route("/v1/search", get(search_handler))
+        .route("/v1/search/parse", get(parse_query_handler))
         .route("/v1/torrents/by-id/{id}", get(lookup_torrent_by_id_handler))
         .route("/v1/torrents/by-id", any(not_found_handler))
         .route("/v1/torrents/by-id/", any(not_found_handler))
@@ -1923,5 +1950,138 @@ mod tests {
         let resp_ok_hash =
             send_get(build_router(state_ok_hash), &format!("/v1/torrents/{}", sample_v1())).await;
         assert_eq!(resp_ok_hash.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn parse_query_endpoint_ast_methods_and_search_parity() {
+        // 1. 200 OK covering all 8 QueryAstNode variants + security headers + zero SearchEngine calls.
+        let search_disabled = Arc::new(FakeSearch::with_err(SearchError::SearchIndexDisabled));
+        let (state, _tx) = test_state(
+            Arc::clone(&search_disabled) as Arc<dyn SearchEngine>,
+            Arc::new(FakeLookup::new(Ok(None))),
+            Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
+            Arc::new(FakeHealth { healthy: true }),
+        );
+        let q = r#"NOT "alpha beta" OR (name:NEAR@2(ubuntu "24.04")^3 AND ANY@2(mkv mp4 flac))"#;
+        let encoded_q = "NOT%20%22alpha%20beta%22%20OR%20(name%3ANEAR%402(ubuntu%20%2224.04%22)%5E3%20AND%20ANY%402(mkv%20mp4%20flac))";
+        let resp = send_get(build_router(state), &format!("/v1/search/parse?q={encoded_q}")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_security_headers(&resp);
+        let dto: ParseQueryDto = serde_json::from_str(&response_text(resp).await).expect("dto");
+        assert_eq!(dto.ast, ParsedQuery::parse(q).unwrap().to_ast());
+        assert!(
+            search_disabled
+                .recorded_requests
+                .lock()
+                .expect("lock")
+                .is_empty(),
+            "/v1/search/parse must not invoke SearchEngine::search"
+        );
+
+        // 2. HEAD /v1/search/parse -> 200 OK with empty body + security headers.
+        let (state_head, _tx) = test_state(
+            Arc::new(FakeSearch::with_hits(Vec::new())),
+            Arc::new(FakeLookup::new(Ok(None))),
+            Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
+            Arc::new(FakeHealth { healthy: true }),
+        );
+        let head_resp = send_method(
+            build_router(state_head),
+            axum::http::Method::HEAD,
+            "/v1/search/parse?q=ubuntu",
+        )
+        .await;
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_security_headers(&head_resp);
+        assert_eq!(response_text(head_resp).await, "");
+
+        // 3. Invalid queries match /v1/search `error` and `code` identically.
+        for encoded_bad in ["NOT%20name%3Aubuntu", "%22unclosed"] {
+            let (s1, _tx1) = test_state(
+                Arc::new(FakeSearch::with_hits(Vec::new())),
+                Arc::new(FakeLookup::new(Ok(None))),
+                Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
+                Arc::new(FakeHealth { healthy: true }),
+            );
+            let (s2, _tx2) = test_state(
+                Arc::new(FakeSearch::with_hits(Vec::new())),
+                Arc::new(FakeLookup::new(Ok(None))),
+                Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
+                Arc::new(FakeHealth { healthy: true }),
+            );
+            let parse_err =
+                send_get(build_router(s1), &format!("/v1/search/parse?q={encoded_bad}")).await;
+            let search_err =
+                send_get(build_router(s2), &format!("/v1/search?q={encoded_bad}")).await;
+            assert_eq!(parse_err.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(search_err.status(), StatusCode::BAD_REQUEST);
+            assert_security_headers(&parse_err);
+            let parse_dto: ApiErrorDto =
+                serde_json::from_str(&response_text(parse_err).await).expect("parse error");
+            let search_dto: ApiErrorDto =
+                serde_json::from_str(&response_text(search_err).await).expect("search error");
+            assert_eq!(parse_dto.code, "invalid_query");
+            assert_eq!(parse_dto, search_dto);
+        }
+    }
+
+    #[tokio::test]
+    async fn parse_query_endpoint_routing_web_ui_and_linear_unsupported_error() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let web_ui = tmp.path().join("webui");
+        std::fs::create_dir_all(web_ui.join("v1/search")).expect("create v1/search");
+        std::fs::write(web_ui.join("index.html"), "<!doctype html><h1>ui</h1>")
+            .expect("index.html");
+        std::fs::write(web_ui.join("v1/search/parse"), "shadowed static file")
+            .expect("static v1/search/parse");
+
+        let verified =
+            VerifiedWebUiDir::open_existing(&web_ui, &[], tmp.path()).expect("verified webui");
+        let router = || build_router(test_state_with_web_ui(Some(verified.clone())));
+
+        // Static file in `web_ui_dir` must never shadow `GET /v1/search/parse`.
+        let ok = send_get(router(), "/v1/search/parse?q=ubuntu").await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        let dto: ParseQueryDto = serde_json::from_str(&response_text(ok).await).expect("dto");
+        assert_eq!(dto.ast, ParsedQuery::parse("ubuntu").unwrap().to_ast());
+
+        // Missing `q` -> 400 `invalid_query_params`.
+        let missing_q = send_get(router(), "/v1/search/parse").await;
+        assert_eq!(missing_q.status(), StatusCode::BAD_REQUEST);
+        assert_security_headers(&missing_q);
+        let missing_dto: ApiErrorDto =
+            serde_json::from_str(&response_text(missing_q).await).expect("missing q dto");
+        assert_eq!(missing_dto.code, "invalid_query_params");
+
+        // POST /v1/search/parse -> 405 Method Not Allowed with security headers.
+        let post_resp =
+            send_method(router(), axum::http::Method::POST, "/v1/search/parse?q=ubuntu").await;
+        assert_eq!(post_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_security_headers(&post_resp);
+
+        // Trailing slash `/v1/search/parse/` -> 404 `not_found`.
+        let slash_resp = send_get(router(), "/v1/search/parse/?q=ubuntu").await;
+        assert_eq!(slash_resp.status(), StatusCode::NOT_FOUND);
+        assert_security_headers(&slash_resp);
+        let slash_dto: ApiErrorDto =
+            serde_json::from_str(&response_text(slash_resp).await).expect("404 dto");
+        assert_eq!(slash_dto.code, "not_found");
+
+        // `GET /v1/search?q=NEAR@2(a+b)&mode=linear` -> 400 `unsupported_in_linear_mode`.
+        let (state_lin, _tx) = test_state(
+            Arc::new(FakeSearch::with_err(SearchError::UnsupportedInLinearMode {
+                feature: "NEAR@N",
+            })),
+            Arc::new(FakeLookup::new(Ok(None))),
+            Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
+            Arc::new(FakeHealth { healthy: true }),
+        );
+        let lin_resp =
+            send_get(build_router(state_lin), "/v1/search?q=NEAR%402(a+b)&mode=linear").await;
+        assert_eq!(lin_resp.status(), StatusCode::BAD_REQUEST);
+        assert_security_headers(&lin_resp);
+        let lin_dto: ApiErrorDto =
+            serde_json::from_str(&response_text(lin_resp).await).expect("linear err dto");
+        assert_eq!(lin_dto.code, "unsupported_in_linear_mode");
     }
 }

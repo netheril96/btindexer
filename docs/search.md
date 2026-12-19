@@ -46,16 +46,59 @@ Query parsing syntax is shared identically across all three modes:
 
 - **Uppercase-only keywords:** `AND`, `OR`, and `NOT` are boolean operators. Lowercase `and`, `or`, and `not` (or mixed case) are matched as literal terms.
 - **Parentheses:** `(...)` groups sub-expressions. Adjacent parenthesized expressions (for example `(a)(b)` or `foo(bar)`) also combine with implicit `AND`.
-- **Precedence (highest to lowest):** `(...)` > `NOT` > `AND` / implicit whitespace > `OR`. (`NOT` chains right-associatively, e.g., `NOT NOT a`.)
+- **Precedence (highest to lowest):** `(...)` > `name:`/`files:` > `^weight` > `NOT` > `AND` / implicit whitespace > `OR`. (`NOT` chains right-associatively, e.g., `NOT NOT a`.)
 - **Syntax errors:** Empty parentheses `()`, trailing/leading binary operators (`AND a`, `a OR`, `a AND`), or bare `NOT` without an operand are rejected.
 
-### Double-Quoted Phrases
+### Field Scopes (`name:` and `files:`)
 
-Use `"..."` to match adjacent word/bigram phrases (indexed modes) or literal space/operator substrings (linear mode), including spaces, parentheses, or uppercase operator keywords (`"AND"`, `"OR"`, `"NOT"`, `"(a)"`).
+Restrict an operand or parenthesized group to a single field across all modes (`stream`, `ranked`, and `linear`):
 
+- `name:<expr>`: matches only against the torrent's `name` (in `linear` mode, never decompresses `files_zstd` for a `name:`-only subtree).
+- `files:<expr>`: matches only against stored `TorrentFile.path` entries (not torrent `name`).
+- **Exact lowercase prefix:** Only exact lowercase `name:` and `files:` are field operators. Mixed/uppercase (`NAME:foo`, `FILES:foo`), other colons (`re:zero`, `http://example.com`), and quoted forms (`"name:foo"`) remain literal terms. (Inside a field scope, other colons also remain literal: `name:re:zero` matches `re:zero` in `name`.)
+- **Restrictions:** Must have an immediately attached operand (`name:ubuntu`, `name:"foo bar"`, `name:(a OR b)`—not `name:` or `name: ubuntu`), and cannot be nested (`name:files:mkv`, `name:(a name:b)` are rejected).
+
+### Proximity (`NEAR@N(...)`)
+
+Match two or more terms or quoted phrases within token slop `N` (`0 <= N <= 20`, `MAX_NEAR_SLOP = 20`) in indexed modes (`stream` and `ranked`):
+
+- **Syntax:** Case-sensitive `NEAR@N(t1 t2 ...)` where `N` is a canonical non-negative integer (`0..=20`, no leading zeros like `01`, no `+`/`-`) immediately followed by `(`. Contains 2 or more plain or quoted terms (e.g., `NEAR@2(ubuntu "24.04")`, `name:NEAR@3(a b c)`). Nested boolean/field/`ANY`/`^` operators inside `NEAR@N(...)` are rejected.
+- **Tantivy `PhraseQuery` slop semantics:**
+  - `slop` is bidirectional token edit distance (missing/intervening words or reordering).
+  - Exact ordered adjacency requires `NEAR@0(...)`.
+  - Swapping two adjacent tokens has **transposition cost `2`**: `NEAR@1(a b)` rejects `"b a"`, while `NEAR@2(a b)` matches `"b a"`.
+  - Multi-token terms (such as `"24.04"` or `re:zero`) and Mode-A CJK/unspaced terms concatenate their indexed token positions sequentially before applying `slop`.
+  - Repeated terms inside `NEAR@N(...)` (e.g. `NEAR@2(ubuntu ubuntu)`) require distinct matching document positions within the slop budget.
+  - Because `MAX_NEAR_SLOP = 20 < FILE_COMPONENT_POSITION_GAP = 100`, `files:NEAR@20(...)` never bleeds across `/` directory boundaries or sibling files.
+- **Mode support:** Supported identically in `stream` and `ranked` modes. **Rejected in `linear` mode** with HTTP `400` (`code: "unsupported_in_linear_mode"`) / CLI exit code `2` before opening storage or dialing UDS.
+
+### Threshold Disjunction (`ANY@N(...)`)
+
+Require at least `N` out of `M` clauses to match (`1 <= N <= M`, `1 <= N <= 64`, `M >= 2`) across all modes (`stream`, `ranked`, and `linear`):
+
+- **Syntax:** Case-sensitive `ANY@N(c1 c2 ...)` where `N` is a canonical positive integer (`1..=64`, no leading zeros) immediately followed by `(`. Lowercase `any@2`, mixed-case `Any@2`, and quoted `"ANY@2"` remain literal terms.
+- **Clauses:** Clauses are whitespace-separated primaries (`term`, `"phrase"`, `name:...`, `files:...`, `NEAR@N(...)`, nested `ANY@N(...)`, `(...)` groups, or boosted clauses). Bare `AND` / `OR` directly inside `ANY@N(...)` is rejected—use parentheses `(a OR b)` for a compound clause.
+
+### Per-Clause Relevance Boost (`^weight`)
+
+Scale BM25 relevance in `ranked` mode by attaching `^weight` immediately after a term, quoted phrase, or closing `)`:
+
+- **Syntax & range:** Decimal literal matching `^[0-9]+(\.[0-9]+)?$` with finite `0.0 < weight <= 100.0` (`MAX_QUERY_BOOST = 100.0`). For example: `ubuntu^3`, `"24.04"^2.5`, `name:ubuntu^4`, `(a OR b)^0.5`, `ANY@2(a^3 b^2 c)^4`, `NEAR@2(a b)^5`.
+- **Mode behavior:** Applied only in `ranked` mode, where nested boosts multiply and clamp to `[f32::MIN_POSITIVE, 10_000.0]` (`MAX_EFFECTIVE_BOOST = 10_000.0`) so BM25 scores never overflow to `Infinity`/`NaN`. Completely ignored in `stream` and `linear` modes.
+- **Invalid attachments:** Chained boosts (`a^2^3`), whitespace before `^` (`a ^2`), boosting `NOT` or any `AllQuery`-emitting subtree (`(NOT a)^2`, `(NOT a OR b)^2`), or non-decimal weights (`^0`, `^-1`, `^+2`, `^.5`, `^2.`, `^1e2`, `^100.01`) are rejected.
+
+### Non-Negation Rule for Advanced Syntax
+
+Advanced operators (`name:`, `files:`, `NEAR@N(...)`, `ANY@N(...)`, and `^weight`) **cannot** be negated with `NOT`. Additionally, `name:`, `files:`, `NEAR@N(...)`, and `ANY@N(...)` **cannot** contain `NOT` inside their scoped operands (e.g., `NOT name:ubuntu`, `NOT (a files:b)`, `name:NOT a`, `name:(a OR (NOT b))`, `NOT NEAR@2(a b)`, `NOT ANY@2(a b)`, `ANY@2(a NOT b)`, and `NOT a^2` are all rejected), while `^weight` rejects `NOT` and any `AllQuery`-emitting subtree (allowing positive `AND` exclusions like `(a NOT b)^2`). Use top-level exclusions outside advanced scopes, such as `name:ubuntu NOT cam` or `(a NOT b)^2`.
+
+### Double-Quoted Phrases & Breaking Literal Notice
+
+Use `"..."` to match adjacent word/bigram phrases (indexed modes) or literal space/operator substrings (linear mode), including spaces, parentheses, uppercase keywords (`"AND"`, `"OR"`, `"NOT"`), or reserved syntax characters.
+
+- **Reserved-syntax breaking notice:** Unquoted `^`, exact lowercase `name:` / `files:`, and exact uppercase `ANY@` / `NEAR@` are now reserved query syntax. Queries searching for literal strings containing these forms **must** wrap them in double quotes (e.g., `"a^b"`, `"name:foo"`, `"files:bar"`, `"ANY@2"`, `"NEAR@2"`).
 - **Asymmetric token-boundary rule:**
-  - An opening `"` is allowed only at the start of the query, immediately after whitespace, or immediately after `(`.
-  - A closing `"` is allowed only at the end of the query, immediately before whitespace, or immediately before `)`.
+  - An opening `"` is allowed only at the start of the query, immediately after whitespace, `(`, a field prefix (`name:"..."`), `ANY@N(`, or `NEAR@N(`.
+  - A closing `"` is allowed only at the end of the query, immediately before whitespace, `)`, or `^weight`.
   - Forms like `foo"bar"`, `"foo"bar`, `NOT"foo"`, `("a")"b"`, and `"foo"(bar)` are rejected.
 - **Escapes:** Inside `"..."`, only `\"` (literal `"`) and `\\` (literal `\`) are allowed. Any other `\x` escape or trailing `\` is rejected. Outside quotes, `\` is a literal character.
 - **Empty quotes:** `""` is rejected (`" 4k "` is syntactically valid, though punctuation/whitespace-only quotes fail unindexable-term validation in indexed modes unless `--mode linear` is passed).
@@ -64,8 +107,8 @@ Use `"..."` to match adjacent word/bigram phrases (indexed modes) or literal spa
 
 - **ASCII control characters (`0x00..=0x1F`, `0x7F`):** Rejected everywhere, except whitespace control characters (`\t`, `\n`, `\r`, etc.) outside quotes where they act as term separators. Inside `"..."`, all ASCII control characters are rejected.
 - **Max query length:** `4096` bytes (`4 KiB`) raw UTF-8 length.
-- **Max nesting depth:** `32` levels across `(` and `NOT` operators.
-- **Max leaf terms:** `64` terms per query.
+- **Max nesting depth:** `32` levels across `(`, `NOT`, field-scope, `ANY@N(...)`, and `NEAR@N(...)` operators.
+- **Max leaf terms:** `64` terms per query (including terms inside `NEAR@N(...)`).
 
 ## Examples
 
@@ -78,8 +121,12 @@ Wrap the query in POSIX single quotes so double quotes and `\"` escapes pass thr
 btindexer search 'ubuntu 24.04 NOT beta'
 btindexer search '進撃の巨人 论坛'
 
-# Ranked BM25 mode (`name` boosted over `files`, bounded by default_ranked_limit / max_ranked_limit)
-btindexer search --mode ranked 'ubuntu 24.04' --limit 20
+# Field-scoped, proximity (`NEAR@N`), and threshold (`ANY@N`) queries
+btindexer search 'name:ubuntu files:iso'
+btindexer search 'NEAR@2(ubuntu "24.04") ANY@2(mkv mp4 flac)'
+
+# Ranked BM25 mode with per-clause boost (`name` boosted over `files`)
+btindexer search --mode ranked 'name:ubuntu^3 files:iso' --limit 20
 
 # Literal substring fallback (`--mode linear`) for exact punctuation or intra-word substrings
 btindexer search --mode linear '"Ubuntu 24.04" (iso OR sha256sums)'
@@ -89,11 +136,15 @@ btindexer search --mode linear -- '---'
 btindexer search 'dungeons and dragons NOT "a \"sample\""' --include-files --format ndjson --limit 20
 ```
 
-### HTTP API (`GET /v1/search`)
+### HTTP API (`GET /v1/search` & `GET /v1/search/parse`)
 
-See [HTTP API & CLI Reference](api-and-cli.md) for listener, header, error code, and NDJSON details:
+See [HTTP API & CLI Reference](api-and-cli.md) for listener, header, error code, AST inspection, and NDJSON details:
 
 ```sh
+# Stateless AST validation & inspection (`GET /v1/search/parse`)
+curl -fsS -G --data-urlencode 'q=name:NEAR@2(ubuntu "24.04")^3' \
+  http://127.0.0.1:8080/v1/search/parse
+
 # Default indexed stream (`mode=stream`)
 curl -fsS -G \
   --data-urlencode 'q="Ubuntu 24.04" (iso OR sha256sums) NOT beta' \
@@ -102,7 +153,7 @@ curl -fsS -G \
   http://127.0.0.1:8080/v1/search
 
 # BM25 ranked search (`mode=ranked`) and literal fallback (`mode=linear`)
-curl -fsS -G --data-urlencode 'q=ubuntu 24.04' --data-urlencode 'mode=ranked' --data-urlencode 'limit=20' \
+curl -fsS -G --data-urlencode 'q=name:ubuntu^3 24.04' --data-urlencode 'mode=ranked' --data-urlencode 'limit=20' \
   http://127.0.0.1:8080/v1/search
 curl -fsS -G --data-urlencode 'q=---' --data-urlencode 'mode=linear' \
   http://127.0.0.1:8080/v1/search

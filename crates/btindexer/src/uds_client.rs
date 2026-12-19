@@ -878,6 +878,31 @@ mod tests {
                 }
                 srv.await.expect("srv");
             }
+
+            // `search_stream` maps HTTP 400 `unsupported_in_linear_mode` to `AppError::Usage` (exit 2),
+            // preserving the server-provided detail message consistently with other 400 search errors.
+            let (_d, sock_path) = short_uds_dir();
+            let body = r#"{"error":"NEAR@N is not supported in linear mode; use stream or ranked mode","code":"unsupported_in_linear_mode"}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let srv = spawn_raw_uds_server(&sock_path, move |mut s| {
+                Box::pin(async move {
+                    drain_http_request_head(&mut s).await;
+                    let _ = s.write_all(resp.as_bytes()).await;
+                })
+            });
+            let err = UdsClient::new(sock_path)
+                .search_stream("NEAR@2(a b)", false, None, SearchMode::LinearScan, |_| Ok(()))
+                .await
+                .expect_err("400 unsupported_in_linear_mode");
+            assert!(
+                matches!(err, AppError::Usage(ref m) if m == "NEAR@N is not supported in linear mode; use stream or ranked mode"),
+                "unexpected error: {err:?}"
+            );
+            assert_eq!(err.exit_code_u8(), 2);
+            srv.await.expect("srv");
         }
 
         #[tokio::test]

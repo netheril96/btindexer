@@ -37,19 +37,30 @@ Query syntax:
                torrent name and stored file paths (no regex or wildcards).
   Terms:       Whitespace separates terms with implicit AND.
   Operators:   Uppercase AND, OR, NOT and (...) grouping.
-               Precedence: (...) > NOT > AND / space > OR.
+               Precedence: (...) > name:/files: > ^weight > NOT > AND / space > OR.
                Lowercase and, or, not are matched as literal terms.
+  Fields:      name:<expr> and files:<expr> restrict matching to torrent name or file paths
+               (e.g. name:ubuntu, files:(mkv OR mp4)). Other colons (e.g. re:zero) and
+               uppercase NAME:/FILES: remain literal terms.
+  Proximity:   NEAR@N(t1 t2 ...) matches ordered/sloppy terms within slop N in 0..=20
+               in indexed modes (`stream`, `ranked`); rejected in `--mode linear`.
+  Threshold:   ANY@N(c1 c2 ...) requires at least N of the clauses to match (1 <= N <= 64).
+  Boost:       <expr>^weight scales BM25 relevance in `--mode ranked` (0 < weight <= 100);
+               ignored in `stream` and `linear`. Quote literals like "a^b".
+  Non-negation: Advanced operators (name:, files:, NEAR@N, ANY@N, ^weight) cannot be
+               negated with NOT or contain NOT.
   Quotes:      "..." matches adjacent phrases (indexed) or literal strings (linear).
-               Must start after start/whitespace/( and end before
-               end/whitespace/). Only \" and \\ escapes are allowed inside
+               Must start after start/whitespace/(/field/ANY@/NEAR@ and end before
+               end/whitespace/)/^. Only \" and \\ escapes are allowed inside
                quotes; "" is rejected.
   Limits:      ASCII control chars are rejected (except whitespace outside
-               quotes). Max query length: 4 KiB; max ( / NOT depth: 32;
+               quotes). Max query length: 4 KiB; max nesting depth: 32;
                max terms: 64.
 
 Examples:
   btindexer search 'ubuntu 24.04 NOT beta'
-  btindexer search --mode ranked 'ubuntu 24.04' --limit 20
+  btindexer search --mode ranked 'name:ubuntu^3 files:iso' --limit 20
+  btindexer search 'NEAR@2(ubuntu "24.04") ANY@2(mkv mp4 flac)'
   btindexer search --mode linear '"Ubuntu 24.04" (iso OR sha256sums)'
   btindexer search 'dungeons and dragons NOT "a \"sample\""' --limit 20"#;
 
@@ -542,6 +553,22 @@ mod tests {
         args
     }
 
+    fn expected_search_cmd(
+        query: &str,
+        limit: Option<usize>,
+        mode: SearchModeArg,
+    ) -> Command {
+        Command::Search {
+            query: query.to_owned(),
+            include_files: false,
+            limit: limit.map(|n| NonZeroUsize::new(n).expect("non-zero")),
+            format: SearchFormat::Text,
+            mode,
+            offline: false,
+            socket: None,
+        }
+    }
+
     #[test]
     fn clap_search_help_renders_query_syntax_and_valid_examples() {
         let err = Cli::try_parse_from(["btindexer", "search", "--help"])
@@ -560,71 +587,56 @@ mod tests {
             "stored file paths",
             "implicit AND",
             "Uppercase AND, OR, NOT",
-            "(...) > NOT > AND / space > OR",
+            "(...) > name:/files: > ^weight > NOT > AND / space > OR",
             "Lowercase and, or, not",
-            "Must start after start/whitespace/( and end before",
-            "end/whitespace/).",
+            "name:<expr> and files:<expr>",
+            "NEAR@N(t1 t2 ...)",
+            "ANY@N(c1 c2 ...)",
+            "<expr>^weight scales BM25 relevance",
+            "Non-negation:",
+            "Must start after start/whitespace/(/field/ANY@/NEAR@ and end before",
+            "end/whitespace/)/^.",
             r#"\" and \\"#,
             r#""" is rejected"#,
             "ASCII control chars are rejected (except whitespace outside",
             "4 KiB",
-            "max ( / NOT depth: 32",
+            "max nesting depth: 32",
             "max terms: 64",
             "Examples:",
             "btindexer search 'ubuntu 24.04 NOT beta'",
-            "btindexer search --mode ranked 'ubuntu 24.04' --limit 20",
+            "btindexer search --mode ranked 'name:ubuntu^3 files:iso' --limit 20",
+            r#"btindexer search 'NEAR@2(ubuntu "24.04") ANY@2(mkv mp4 flac)'"#,
             r#"btindexer search --mode linear '"Ubuntu 24.04" (iso OR sha256sums)'"#,
             r#"btindexer search 'dungeons and dragons NOT "a \"sample\""' --limit 20"#,
         ] {
             assert!(help.contains(expected), "missing {expected:?} in:\n{help}");
         }
 
-        // Extract every `btindexer search ...` example directly from SEARCH_AFTER_HELP,
-        // split its POSIX single-quoted arguments, parse via clap, and validate with bt-search.
         let example_lines: Vec<&str> = SEARCH_AFTER_HELP
             .lines()
             .map(str::trim)
             .filter(|line| line.starts_with("btindexer search "))
             .collect();
-        assert_eq!(example_lines.len(), 4);
+        assert_eq!(example_lines.len(), 5);
 
         let expected_commands = [
-            Command::Search {
-                query: "ubuntu 24.04 NOT beta".to_owned(),
-                include_files: false,
-                limit: None,
-                format: SearchFormat::Text,
-                mode: SearchModeArg::Stream,
-                offline: false,
-                socket: None,
-            },
-            Command::Search {
-                query: "ubuntu 24.04".to_owned(),
-                include_files: false,
-                limit: Some(NonZeroUsize::new(20).expect("non-zero")),
-                format: SearchFormat::Text,
-                mode: SearchModeArg::Ranked,
-                offline: false,
-                socket: None,
-            },
-            Command::Search {
-                query: r#""Ubuntu 24.04" (iso OR sha256sums)"#.to_owned(),
-                include_files: false,
-                limit: None,
-                format: SearchFormat::Text,
-                mode: SearchModeArg::Linear,
-                offline: false,
-                socket: None,
-            },
-            Command::Search {
-                query: r#"dungeons and dragons NOT "a \"sample\"""#.to_owned(),
-                include_files: false,
-                limit: Some(NonZeroUsize::new(20).expect("non-zero")),
-                format: SearchFormat::Text,
-                mode: SearchModeArg::Stream,
-                offline: false,
-                socket: None,
-            },
+            expected_search_cmd("ubuntu 24.04 NOT beta", None, SearchModeArg::Stream),
+            expected_search_cmd("name:ubuntu^3 files:iso", Some(20), SearchModeArg::Ranked),
+            expected_search_cmd(
+                r#"NEAR@2(ubuntu "24.04") ANY@2(mkv mp4 flac)"#,
+                None,
+                SearchModeArg::Stream,
+            ),
+            expected_search_cmd(
+                r#""Ubuntu 24.04" (iso OR sha256sums)"#,
+                None,
+                SearchModeArg::Linear,
+            ),
+            expected_search_cmd(
+                r#"dungeons and dragons NOT "a \"sample\"""#,
+                Some(20),
+                SearchModeArg::Stream,
+            ),
         ];
 
         for (line, expected_cmd) in example_lines.iter().zip(expected_commands) {

@@ -114,7 +114,8 @@ impl AppError {
             | Self::Search(
                 SearchError::UnindexableQueryTerm { .. }
                 | SearchError::QueryTooComplex { .. }
-                | SearchError::RankedLimitExceeded { .. },
+                | SearchError::RankedLimitExceeded { .. }
+                | SearchError::UnsupportedInLinearMode { .. },
             ) => 2,
             Self::NotFound(_)
             | Self::SerializeJson(_)
@@ -284,6 +285,10 @@ mod tests {
             max: 10_000,
         });
         assert_eq!(ranked_limit.exit_code_u8(), 2);
+
+        let unsupported_linear =
+            AppError::Search(SearchError::UnsupportedInLinearMode { feature: "NEAR@N" });
+        assert_eq!(unsupported_linear.exit_code_u8(), 2);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use bt_dht::DhtMetricsSnapshot;
 use bt_metainfo::MetainfoMetricsSnapshot;
 use bt_protocol::infohash::InfoHash;
 use bt_protocol::metainfo::TorrentFile;
-use bt_search::{SearchHit, SearchIndexMetricsSnapshot, SearchIndexStatsSnapshot};
+use bt_search::{QueryAstNode, SearchHit, SearchIndexMetricsSnapshot, SearchIndexStatsSnapshot};
 use bt_store::{StoreStats, SwarmStats, TorrentFlags, TorrentId, TorrentWithStats};
 use serde::{Deserialize, Serialize};
 
@@ -76,6 +76,13 @@ pub struct ApiErrorDto {
     pub error: String,
     /// Stable machine-readable error code.
     pub code: Cow<'static, str>,
+}
+
+/// Parsed boolean search query AST returned by `GET /v1/search/parse`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParseQueryDto {
+    /// Root AST node of the validated query.
+    pub ast: QueryAstNode,
 }
 
 /// Operating mode of the `btindexer` HTTP server.
