@@ -176,6 +176,7 @@ where
                 }
             };
 
+            let contains_sloppy_near = request.query.contains_sloppy_near();
             let fields = self.reader.fields();
             let compiled_query = compile_query(
                 &request.query,
@@ -207,6 +208,7 @@ where
                 run_indexed_worker(WorkerArgs {
                     mode: prepared_mode,
                     query: compiled_query.as_ref(),
+                    contains_sloppy_near,
                     searcher,
                     index_dir,
                     fetcher,
@@ -228,6 +230,7 @@ where
 struct WorkerArgs<'a, BF, S> {
     mode: PreparedMode,
     query: &'a dyn Query,
+    contains_sloppy_near: bool,
     searcher: Searcher,
     index_dir: std::path::PathBuf,
     fetcher: BF,
@@ -251,6 +254,7 @@ where
     let res = match args.mode {
         PreparedMode::Stream => run_indexed_stream(
             args.query,
+            args.contains_sloppy_near,
             &args.searcher,
             &args.index_dir,
             &fetcher_guard,
@@ -283,6 +287,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn run_indexed_stream<BF, S>(
     query: &dyn Query,
+    contains_sloppy_near: bool,
     searcher: &Searcher,
     index_dir: &Path,
     fetcher: &BF,
@@ -297,7 +302,16 @@ where
     BF: MetadataBatchFetcher,
     S: StatsLookup,
 {
-    let weight = query.weight(EnableScoring::disabled_from_searcher(searcher))?;
+    // Tantivy 0.27's `PhraseScorer::phrase_exists` carries `left_slops` across `>= 3`-token
+    // phrases when `slop > 0` unless scoring is enabled (`EnableScoring::enabled_from_searcher`).
+    // Keep `EnableScoring::disabled_from_searcher` for all other queries, and still iterate via
+    // `weight.scorer(seg, 1.0)` directly without `TopDocs` or `BoostQuery`.
+    let scoring = if contains_sloppy_near {
+        EnableScoring::enabled_from_searcher(searcher)
+    } else {
+        EnableScoring::disabled_from_searcher(searcher)
+    };
+    let weight = query.weight(scoring)?;
     let mut segments = Vec::with_capacity(searcher.segment_readers().len());
     for seg in searcher.segment_readers() {
         if seg.num_docs() == 0 {
@@ -1610,6 +1624,70 @@ mod tests {
             })
         }
 
+        fn matches_sloppy_phrase(
+            positions_map: &HashMap<String, Vec<usize>>,
+            query_tokens: &[(usize, String)],
+            slop: u32,
+        ) -> bool {
+            if query_tokens.is_empty() {
+                return false;
+            }
+            let mut postings: Vec<(isize, &[usize])> = Vec::with_capacity(query_tokens.len());
+            for (q_pos, text) in query_tokens {
+                let Some(ps) = positions_map.get(text) else {
+                    return false;
+                };
+                postings.push((isize::try_from(*q_pos).expect("fits in isize"), ps.as_slice()));
+            }
+            let mut used_doc_positions = Vec::with_capacity(postings.len());
+            Self::search_sloppy_match(
+                &postings,
+                0,
+                isize::MAX,
+                isize::MIN,
+                isize::try_from(slop).expect("slop fits"),
+                &mut used_doc_positions,
+            )
+        }
+
+        fn search_sloppy_match(
+            postings: &[(isize, &[usize])],
+            idx: usize,
+            min_offset: isize,
+            max_offset: isize,
+            slop: isize,
+            used_doc_positions: &mut Vec<usize>,
+        ) -> bool {
+            if idx == postings.len() {
+                return max_offset - min_offset <= slop;
+            }
+            let (q_pos, doc_positions) = postings[idx];
+            for &doc_pos in doc_positions {
+                if used_doc_positions.contains(&doc_pos) {
+                    continue;
+                }
+                let offset = isize::try_from(doc_pos).expect("fits") - q_pos;
+                let next_min = min_offset.min(offset);
+                let next_max = max_offset.max(offset);
+                if next_max - next_min > slop {
+                    continue;
+                }
+                used_doc_positions.push(doc_pos);
+                if Self::search_sloppy_match(
+                    postings,
+                    idx + 1,
+                    next_min,
+                    next_max,
+                    slop,
+                    used_doc_positions,
+                ) {
+                    return true;
+                }
+                used_doc_positions.pop();
+            }
+            false
+        }
+
         fn eval_expr(&self, expr: &QueryExpr, cfg: &TokenizerConfig) -> bool {
             self.eval_expr_scoped(expr, cfg, None)
         }
@@ -1638,6 +1716,34 @@ mod tests {
                             .component_positions
                             .iter()
                             .any(|comp| Self::matches_field_phrase(comp, &qtoks)),
+                    }
+                }
+                QueryExpr::Near { slop, terms } => {
+                    let mut combined: Vec<(usize, String)> = Vec::new();
+                    let mut base_pos = 0_usize;
+                    for term in terms {
+                        let toks = tokenize_query_term(term.raw(), cfg).expect("near term");
+                        let first = toks[0].position;
+                        let last = toks[toks.len() - 1].position;
+                        for tok in toks {
+                            combined.push((base_pos + (tok.position - first), tok.text));
+                        }
+                        base_pos = base_pos.saturating_add((last - first) + 1);
+                    }
+                    match active_field {
+                        None => {
+                            Self::matches_sloppy_phrase(&self.name_positions, &combined, *slop)
+                                || self.component_positions.iter().any(|comp| {
+                                    Self::matches_sloppy_phrase(comp, &combined, *slop)
+                                })
+                        }
+                        Some(QueryField::Name) => {
+                            Self::matches_sloppy_phrase(&self.name_positions, &combined, *slop)
+                        }
+                        Some(QueryField::Files) => self
+                            .component_positions
+                            .iter()
+                            .any(|comp| Self::matches_sloppy_phrase(comp, &combined, *slop)),
                     }
                 }
                 QueryExpr::Field { field, child } => {
@@ -1737,12 +1843,12 @@ mod tests {
             "\"2026 論壇\"",
         ];
         let mut out: Vec<String> = query_terms.iter().map(|s| (*s).to_owned()).collect();
-        for _ in 0..108 {
+        for _ in 0..124 {
             let t1 = query_terms[rng.gen_range(query_terms.len())];
             let t2 = query_terms[rng.gen_range(query_terms.len())];
             let t3 = query_terms[rng.gen_range(query_terms.len())];
             let t4 = query_terms[rng.gen_range(query_terms.len())];
-            let q = match rng.gen_range(16) {
+            let q = match rng.gen_range(19) {
                 0 => format!("{t1} AND {t2}"),
                 1 => format!("{t1} OR {t2}"),
                 2 => format!("NOT {t1}"),
@@ -1758,7 +1864,10 @@ mod tests {
                 12 => format!("ANY@2(name:{t1} files:{t2} ({t3} OR {t4}))"),
                 13 => format!("{t1}^2.5 OR {t2}^0.5"),
                 14 => format!("name:{t1}^3 AND ({t2} NOT {t3})^1.5"),
-                _ => format!("ANY@2({t1}^3 {t2}^0.5 {t3})^2"),
+                15 => format!("ANY@2({t1}^3 {t2}^0.5 {t3})^2"),
+                16 => format!("NEAR@2({t1} {t2})"),
+                17 => format!("name:NEAR@1({t1} {t2} {t3})"),
+                _ => format!("files:NEAR@3({t1} {t2})"),
             };
             out.push(q);
         }
@@ -1941,5 +2050,111 @@ mod tests {
         }
         assert!(raw_queries.len() >= 75);
         assert!(saw_and && saw_or && saw_not && saw_phrase);
+    }
+
+    #[tokio::test]
+    async fn near_stream_and_ranked_parity_and_edge_cases() {
+        let tmp = TempDir::new().expect("tempdir");
+        let search_cfg = test_search_cfg(200, 200, 16);
+        let docs: Vec<(&str, &[&str])> = vec![
+            // 1: 3-token slop=1 rejects "a x b x c", accepts "a x b c"
+            ("a x b x c", &["data.bin"]),
+            // 2: matches NEAR@1(a b c)
+            ("a x b c", &["data.bin"]),
+            // 3: multi-token quoted "24.04" with ubuntu -> gap=2 rejects NEAR@1
+            ("24 x 04 x ubuntu", &["data.bin"]),
+            // 4: matches NEAR@1("24.04" ubuntu)
+            ("24 04 x ubuntu", &["data.bin"]),
+            // 5: transposition "b a" -> NEAR@1 rejects, NEAR@2 accepts
+            ("b a", &["data.bin"]),
+            // 6: CJK Mode-A proximity match
+            ("進撃の巨人", &["data.bin"]),
+            // 7: CJK far apart -> NEAR@2 rejects
+            ("進撃 x1 x2 x3 x4 x5 巨人", &["data.bin"]),
+            // 8: cross-file FILE_COMPONENT_POSITION_GAP=100 non-bleed
+            ("unrelated", &["dir1/alpha", "dir2/beta"]),
+            // 9: same-file match for files:NEAR@20(alpha beta)
+            ("unrelated", &["dir1/alpha beta.mkv"]),
+            // 10: unboosted vs boosted comparison
+            ("foo bar", &["data.bin"]),
+            // 11: matched via alternative branch for boost ranking check
+            ("other target", &["data.bin"]),
+        ];
+
+        let (storage_cfg, reader) = seed_sqlite_and_rebuild(&tmp, &search_cfg, &docs);
+        let factory = Arc::new(SqliteSourceFactory::new(&storage_cfg.metadata_db_path));
+        let engine = TantivySearchEngine::new(
+            reader,
+            factory,
+            Arc::new(NoStatsLookup),
+            &search_cfg,
+            nz(4),
+        )
+        .unwrap();
+
+        let run_both = |raw: &str| {
+            let engine = &engine;
+            let raw = raw.to_owned();
+            async move {
+                let parsed = ParsedQuery::parse(&raw).unwrap();
+                let stream_hits = collect_hits(
+                    engine
+                        .search(SearchRequest {
+                            query: parsed.clone(),
+                            include_files: false,
+                            limit: None,
+                            mode: SearchMode::IndexedStream,
+                        })
+                        .await
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+                let ranked_hits = collect_hits(
+                    engine
+                        .search(SearchRequest {
+                            query: parsed,
+                            include_files: false,
+                            limit: Some(nz(50)),
+                            mode: SearchMode::IndexedRanked,
+                        })
+                        .await
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+                let stream_ids: Vec<u64> = stream_hits.iter().map(|h| h.id.get()).collect();
+                let mut ranked_sorted: Vec<u64> = ranked_hits.iter().map(|h| h.id.get()).collect();
+                ranked_sorted.sort_unstable();
+                assert_eq!(
+                    stream_ids, ranked_sorted,
+                    "IndexedStream vs IndexedRanked parity failure for {raw:?}"
+                );
+                (stream_ids, ranked_hits.into_iter().map(|h| h.id.get()).collect::<Vec<_>>())
+            }
+        };
+
+        // 1. Tantivy 0.27 PhraseScorer >=3-token slop=1 parity in both Stream & Ranked.
+        assert_eq!(run_both("NEAR@1(a b c)").await.0, vec![2]);
+        assert_eq!(run_both(r#"NEAR@1("24.04" ubuntu)"#).await.0, vec![4]);
+
+        // 2. Transposition cost 2 ("b a" is doc 5; docs 1 & 2 have "a x b").
+        assert_eq!(run_both("NEAR@1(a b)").await.0, vec![1, 2]);
+        assert_eq!(run_both("NEAR@2(a b)").await.0, vec![1, 2, 5]);
+
+        // 3. Mode-A CJK proximity.
+        assert_eq!(run_both("NEAR@2(進撃 巨人)").await.0, vec![6]);
+
+        // 4. Cross-file FILE_COMPONENT_POSITION_GAP non-bleed.
+        assert_eq!(run_both("files:NEAR@20(alpha beta)").await.0, vec![9]);
+
+        // 5. Boosted NEAR@2 respects ordering in Ranked while Stream ignores boost.
+        let (s1, r1) = run_both("NEAR@2(foo bar)^10 OR target^0.1").await;
+        let (s2, r2) = run_both("NEAR@2(foo bar)^0.1 OR target^10").await;
+        assert_eq!(s1, vec![10, 11]);
+        assert_eq!(s2, vec![10, 11]);
+        assert_eq!(r1, vec![10, 11]);
+        assert_eq!(r2, vec![11, 10]);
     }
 }

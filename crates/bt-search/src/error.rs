@@ -59,7 +59,7 @@ pub enum QueryError {
         offset: usize,
     },
 
-    /// Parenthesis, `NOT`, field-scope, or `ANY@N(...)` nesting exceeded [`crate::MAX_QUERY_DEPTH`].
+    /// Parenthesis, `NOT`, field-scope, `ANY@N(...)`, or `NEAR@N(...)` nesting exceeded [`crate::MAX_QUERY_DEPTH`].
     #[error("query nesting exceeds maximum depth of {max}")]
     NestingTooDeep {
         /// Configured maximum nesting depth.
@@ -144,6 +144,15 @@ pub enum QueryError {
         /// Byte offset of the `^` operator.
         offset: usize,
     },
+
+    /// `NEAR@N(...)` proximity operator syntax was invalid or had fewer than 2 terms.
+    #[error(
+        "invalid `NEAR@N(...)` syntax at byte offset {offset}: requires a canonical non-negative integer (0..=20) immediately followed by `(` and at least 2 terms"
+    )]
+    InvalidNear {
+        /// Byte offset of the `NEAR@` operator or invalid inner token.
+        offset: usize,
+    },
 }
 
 /// Structured error returned while starting or streaming a search over stored torrents.
@@ -202,6 +211,13 @@ pub enum SearchError {
         requested: usize,
         /// Configured hard maximum (`search.max_ranked_limit`).
         max: usize,
+    },
+
+    /// Query uses a feature (such as `NEAR@N`) that linear scan cannot evaluate.
+    #[error("{feature} is not supported in linear mode; use stream or ranked mode")]
+    UnsupportedInLinearMode {
+        /// Human-readable name of the unsupported feature.
+        feature: &'static str,
     },
 
     /// Indexed search mode (`stream` or `ranked`) was requested while search indexing is disabled.

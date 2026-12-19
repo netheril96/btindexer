@@ -5,7 +5,7 @@ use tantivy::query::{AllQuery, BooleanQuery, BoostQuery, Occur, PhraseQuery, Que
 use tantivy::schema::{Field, IndexRecordOption};
 
 use crate::error::SearchError;
-use crate::query::{MAX_EFFECTIVE_BOOST, ParsedQuery, QueryExpr, QueryField};
+use crate::query::{CompiledTerm, MAX_EFFECTIVE_BOOST, ParsedQuery, QueryExpr, QueryField};
 use crate::tokenizer::{EmittedToken, TokenizerConfig, tokenize_query_term};
 
 /// Hard cap on total Tantivy posting-list clauses emitted across `name` and `files`
@@ -117,6 +117,9 @@ impl CompileCtx<'_> {
                 bq.set_minimum_number_should_match(*min_match);
                 Ok(Box::new(bq))
             }
+            QueryExpr::Near { slop, terms } => {
+                self.compile_near(*slop, terms, effective_boost, active_field)
+            }
         }
     }
 
@@ -159,18 +162,16 @@ impl CompileCtx<'_> {
         Ok(BooleanQuery::new(subqueries))
     }
 
-    fn compile_term(
+    fn record_clauses(
         &mut self,
-        raw: &str,
-        effective_boost: f32,
+        token_count: usize,
         active_field: Option<QueryField>,
-    ) -> Result<Box<dyn Query>, SearchError> {
-        let tokens = tokenize_query_term(raw, self.tokenizer_cfg)?;
+    ) -> Result<(), SearchError> {
         let field_multiplier = match active_field {
             None => 2,
             Some(QueryField::Name | QueryField::Files) => 1,
         };
-        let added = tokens.len().saturating_mul(field_multiplier);
+        let added = token_count.saturating_mul(field_multiplier);
         self.compiled_clauses = self.compiled_clauses.saturating_add(added);
         if self.compiled_clauses > MAX_COMPILED_CLAUSES {
             return Err(SearchError::QueryTooComplex {
@@ -178,6 +179,46 @@ impl CompileCtx<'_> {
                 max: MAX_COMPILED_CLAUSES,
             });
         }
+        Ok(())
+    }
+
+    fn emit_scoped_field_queries(
+        &self,
+        effective_boost: f32,
+        active_field: Option<QueryField>,
+        build_for_field: impl Fn(Field) -> Box<dyn Query>,
+    ) -> Box<dyn Query> {
+        match active_field {
+            None => {
+                let name_q = maybe_wrap_boost(
+                    build_for_field(self.fields.name),
+                    self.name_boost.map(|nb| effective_boost * nb),
+                );
+                let files_q = maybe_wrap_boost(
+                    build_for_field(self.fields.files),
+                    self.name_boost.map(|_| effective_boost),
+                );
+                Box::new(BooleanQuery::union(vec![name_q, files_q]))
+            }
+            Some(QueryField::Name) => maybe_wrap_boost(
+                build_for_field(self.fields.name),
+                self.name_boost.map(|nb| effective_boost * nb),
+            ),
+            Some(QueryField::Files) => maybe_wrap_boost(
+                build_for_field(self.fields.files),
+                self.name_boost.map(|_| effective_boost),
+            ),
+        }
+    }
+
+    fn compile_term(
+        &mut self,
+        raw: &str,
+        effective_boost: f32,
+        active_field: Option<QueryField>,
+    ) -> Result<Box<dyn Query>, SearchError> {
+        let tokens = tokenize_query_term(raw, self.tokenizer_cfg)?;
+        self.record_clauses(tokens.len(), active_field)?;
 
         let term_record_option = if self.name_boost.is_some() {
             IndexRecordOption::WithFreqs
@@ -185,45 +226,50 @@ impl CompileCtx<'_> {
             IndexRecordOption::Basic
         };
 
-        match active_field {
-            None => {
-                let name_q = build_boosted_field_query(
-                    self.fields.name,
-                    &tokens,
-                    term_record_option,
-                    self.name_boost.map(|nb| effective_boost * nb),
-                );
-                let files_q = build_boosted_field_query(
-                    self.fields.files,
-                    &tokens,
-                    term_record_option,
-                    self.name_boost.map(|_| effective_boost),
-                );
-                Ok(Box::new(BooleanQuery::union(vec![name_q, files_q])))
+        Ok(
+            self.emit_scoped_field_queries(effective_boost, active_field, |field| {
+                build_field_query(field, &tokens, term_record_option)
+            }),
+        )
+    }
+
+    fn compile_near(
+        &mut self,
+        slop: u32,
+        terms: &[CompiledTerm],
+        effective_boost: f32,
+        active_field: Option<QueryField>,
+    ) -> Result<Box<dyn Query>, SearchError> {
+        let mut combined: Vec<(usize, String)> = Vec::new();
+        let mut base_pos = 0_usize;
+
+        for term in terms {
+            let tokens = tokenize_query_term(term.raw(), self.tokenizer_cfg)?;
+            let first = tokens[0].position;
+            let last = tokens[tokens.len() - 1].position;
+            for tok in tokens {
+                combined.push((base_pos + (tok.position - first), tok.text));
             }
-            Some(QueryField::Name) => Ok(build_boosted_field_query(
-                self.fields.name,
-                &tokens,
-                term_record_option,
-                self.name_boost.map(|nb| effective_boost * nb),
-            )),
-            Some(QueryField::Files) => Ok(build_boosted_field_query(
-                self.fields.files,
-                &tokens,
-                term_record_option,
-                self.name_boost.map(|_| effective_boost),
-            )),
+            base_pos = base_pos.saturating_add((last - first) + 1);
         }
+
+        self.record_clauses(combined.len(), active_field)?;
+
+        Ok(
+            self.emit_scoped_field_queries(effective_boost, active_field, |field| {
+                let field_terms = combined
+                    .iter()
+                    .map(|(pos, text)| (*pos, Term::from_field_text(field, text)))
+                    .collect();
+                let mut pq = PhraseQuery::new_with_offset(field_terms);
+                pq.set_slop(slop);
+                Box::new(pq)
+            }),
+        )
     }
 }
 
-fn build_boosted_field_query(
-    field: Field,
-    tokens: &[EmittedToken],
-    term_record_option: IndexRecordOption,
-    boost: Option<f32>,
-) -> Box<dyn Query> {
-    let raw_q = build_field_query(field, tokens, term_record_option);
+fn maybe_wrap_boost(raw_q: Box<dyn Query>, boost: Option<f32>) -> Box<dyn Query> {
     let Some(weight) = boost else {
         return raw_q;
     };
@@ -719,5 +765,72 @@ mod tests {
             assert!(score.is_finite(), "expected finite BM25 score, got {score}");
             assert!(score > 0.0, "expected positive BM25 score, got {score}");
         }
+    }
+
+    #[test]
+    fn near_compilation_clause_budgets_and_unindexable_terms() {
+        let corpus = TestCorpus::build(&[
+            (1, "a x b x c", &["alpha beta"]),
+            (2, "a x b c", &["dir1/alpha", "dir2/beta"]),
+            (3, "b a", &["data.bin"]),
+            (4, "進撃の巨人", &["data.bin"]),
+        ]);
+
+        // Unindexable inner term fails fast.
+        let unindexable = ParsedQuery::parse(r#"NEAR@2(ubuntu "!!!")"#).unwrap();
+        assert!(matches!(
+            compile_query(&unindexable, &corpus.fields, &corpus.cfg, None),
+            Err(SearchError::UnindexableQueryTerm { .. })
+        ));
+
+        // Exact clause budget under `name:NEAR@2(...)`: 1024 ok, 1025 fails.
+        let phrase_32 = format!("\"{}\"", vec!["a"; 32].join(" "));
+        let terms_32 = vec![phrase_32.as_str(); 32].join(" ");
+        let exact_near = ParsedQuery::parse(&format!("name:NEAR@2({terms_32})")).unwrap();
+        assert!(compile_query(&exact_near, &corpus.fields, &corpus.cfg, None).is_ok());
+
+        let over_near = ParsedQuery::parse(&format!("name:NEAR@2({terms_32} extra)")).unwrap();
+        assert!(matches!(
+            compile_query(&over_near, &corpus.fields, &corpus.cfg, None),
+            Err(SearchError::QueryTooComplex {
+                clauses: 1_025,
+                max: MAX_COMPILED_CLAUSES
+            })
+        ));
+
+        // Unscoped `NEAR@2(...)` doubles clause count (513 * 2 = 1026 fails).
+        let terms_16 = vec![phrase_32.as_str(); 16].join(" ");
+        let over_unscoped = ParsedQuery::parse(&format!("NEAR@2({terms_16} extra)")).unwrap();
+        assert!(matches!(
+            compile_query(&over_unscoped, &corpus.fields, &corpus.cfg, None),
+            Err(SearchError::QueryTooComplex {
+                clauses: 1_026,
+                max: MAX_COMPILED_CLAUSES
+            })
+        ));
+
+        // Ranked mode matches expected docs for basic NEAR queries.
+        let ranked_abc = corpus.search_ranked("NEAR@1(a b c)", 2.0);
+        assert_eq!(ranked_abc.iter().map(|&(_, id)| id).collect::<Vec<_>>(), vec![2]);
+        let ranked_swap_1 = corpus.search_ranked("NEAR@1(a b)", 2.0);
+        let mut ids_swap_1: Vec<u64> = ranked_swap_1.iter().map(|&(_, id)| id).collect();
+        ids_swap_1.sort_unstable();
+        assert_eq!(ids_swap_1, vec![1, 2]);
+        let ranked_swap_2 = corpus.search_ranked("NEAR@2(a b)", 2.0);
+        let mut ids_swap_2: Vec<u64> = ranked_swap_2.iter().map(|&(_, id)| id).collect();
+        ids_swap_2.sort_unstable();
+        assert_eq!(ids_swap_2, vec![1, 2, 3]);
+        assert_eq!(
+            corpus.search_ranked("NEAR@2(進撃 巨人)", 2.0)[0].1,
+            4
+        );
+        assert_eq!(
+            corpus
+                .search_ranked("files:NEAR@20(alpha beta)", 2.0)
+                .into_iter()
+                .map(|(_, id)| id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
     }
 }

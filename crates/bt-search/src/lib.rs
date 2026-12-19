@@ -18,7 +18,7 @@ pub use engine::{
     SearchHit, SearchMode, SearchRequest, SearchStream, SqliteSourceFactory, StatsLookup,
 };
 pub use error::{QueryError, SearchError};
-pub use eval::{FileListPresence, Tribool};
+pub use eval::{FileListPresence, LinearQuery, Tribool};
 pub use index::{
     CURRENT_SCHEMA_VERSION, IndexCommitPayload, SearchIndexLock, SearchIndexReader,
     SearchIndexStatsSnapshot, SearchIndexWriter, build_schema, validate_search_rebuild_paths,
@@ -29,8 +29,8 @@ pub use indexer::{
 };
 pub use linear::LinearScanEngine;
 pub use query::{
-    BoostWeight, MAX_EFFECTIVE_BOOST, MAX_QUERY_BOOST, MAX_QUERY_BYTES, MAX_QUERY_DEPTH,
-    MAX_QUERY_TERMS, ParsedQuery, QueryAstNode, QueryField,
+    BoostWeight, MAX_EFFECTIVE_BOOST, MAX_NEAR_SLOP, MAX_QUERY_BOOST, MAX_QUERY_BYTES,
+    MAX_QUERY_DEPTH, MAX_QUERY_TERMS, NearTermAst, ParsedQuery, QueryAstNode, QueryField,
 };
 pub use query_compiler::{MAX_COMPILED_CLAUSES, SearchFields, compile_query};
 pub use tantivy_engine::{CompositeSearchEngine, TantivySearchEngine};

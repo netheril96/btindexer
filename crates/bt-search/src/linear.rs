@@ -15,7 +15,7 @@ use crate::engine::{
     build_search_hit,
 };
 use crate::error::SearchError;
-use crate::eval::{FileListPresence, Tribool};
+use crate::eval::{FileListPresence, LinearQuery, Tribool};
 
 /// Streaming linear-scan [`SearchEngine`] implementation.
 ///
@@ -140,6 +140,7 @@ where
             if request.mode != SearchMode::LinearScan {
                 return Err(SearchError::SearchIndexDisabled);
             }
+            let _ = request.query.prepare_linear()?;
             let permit = self
                 .concurrency_limiter
                 .clone()
@@ -161,10 +162,16 @@ where
                 // Drop `permit` before `source` so source-drop observers see the released permit.
                 let source_guard = source;
                 let _permit = permit;
+                let linear_query = request
+                    .query
+                    .prepare_linear()
+                    .expect("validated before permit acquisition");
                 run_linear_scan(
                     &source_guard,
                     stats_lookup.as_ref(),
-                    &request,
+                    linear_query,
+                    request.include_files,
+                    request.limit,
                     chunk_size,
                     now_unix,
                     &tx,
@@ -183,7 +190,8 @@ enum RowEval {
 
 fn evaluate_row(
     row: &RawScannedRow,
-    request: &SearchRequest,
+    linear_query: LinearQuery<'_>,
+    include_files: bool,
     decompressed_rows: &mut u64,
 ) -> Result<RowEval, StoreError> {
     let presence = if row.files_zstd.is_some() {
@@ -192,10 +200,10 @@ fn evaluate_row(
         FileListPresence::Absent
     };
 
-    match request.query.eval_name_only(&row.name, presence) {
+    match linear_query.eval_name_only(&row.name, presence) {
         Tribool::False => Ok(RowEval::NoMatch),
         Tribool::True => {
-            if request.include_files {
+            if include_files {
                 if row.files_zstd.is_some() {
                     *decompressed_rows += 1;
                 }
@@ -210,12 +218,8 @@ fn evaluate_row(
                 *decompressed_rows += 1;
             }
             let files = row.decompress_files()?;
-            if request.query.eval_with_files(&row.name, &files) {
-                let out_files = if request.include_files {
-                    Some(files)
-                } else {
-                    None
-                };
+            if linear_query.eval_with_files(&row.name, &files) {
+                let out_files = if include_files { Some(files) } else { None };
                 Ok(RowEval::Match(out_files))
             } else {
                 Ok(RowEval::NoMatch)
@@ -224,12 +228,14 @@ fn evaluate_row(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_row<S: StatsLookup>(
     row: RawScannedRow,
     after_id: &mut Option<TorrentId>,
     rows_scanned: &mut u64,
     decompressed_rows: &mut u64,
-    request: &SearchRequest,
+    linear_query: LinearQuery<'_>,
+    include_files: bool,
     stats_lookup: &S,
     now_unix: u64,
 ) -> Result<Option<SearchHit>, SearchError> {
@@ -247,7 +253,7 @@ fn process_row<S: StatsLookup>(
     *after_id = Some(row.id);
     *rows_scanned += 1;
 
-    let files_opt = match evaluate_row(&row, request, decompressed_rows) {
+    let files_opt = match evaluate_row(&row, linear_query, include_files, decompressed_rows) {
         Ok(RowEval::NoMatch) => return Ok(None),
         Ok(RowEval::Match(files_opt)) => files_opt,
         Err(err) => {
@@ -272,10 +278,13 @@ fn process_row<S: StatsLookup>(
         .map(Some)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_linear_scan<M, S>(
     source: &M,
     stats_lookup: &S,
-    request: &SearchRequest,
+    linear_query: LinearQuery<'_>,
+    include_files: bool,
+    limit: Option<NonZeroUsize>,
     chunk_size: NonZeroUsize,
     now_unix: u64,
     tx: &mpsc::Sender<Result<SearchHit, SearchError>>,
@@ -284,8 +293,8 @@ fn run_linear_scan<M, S>(
     S: StatsLookup,
 {
     tracing::debug!(
-        include_files = request.include_files,
-        limit = request.limit.map(NonZeroUsize::get),
+        include_files,
+        limit = limit.map(NonZeroUsize::get),
         chunk_size = chunk_size.get(),
         "linear scan started"
     );
@@ -327,7 +336,8 @@ fn run_linear_scan<M, S>(
                 &mut after_id,
                 &mut rows_scanned,
                 &mut decompressed_rows,
-                request,
+                linear_query,
+                include_files,
                 stats_lookup,
                 now_unix,
             ) {
@@ -346,7 +356,7 @@ fn run_linear_scan<M, S>(
             }
 
             hits_emitted += 1;
-            if request.limit.is_some_and(|lim| hits_emitted >= lim.get()) {
+            if limit.is_some_and(|lim| hits_emitted >= lim.get()) {
                 outcome = "limit_reached";
                 break 'scan;
             }
@@ -1487,5 +1497,47 @@ mod tests {
         assert_eq!(offline_hits[1].id, id2);
         assert_eq!(offline_hits[1].files, None);
         assert_eq!(offline_hits[1].stats, None);
+    }
+
+    #[tokio::test]
+    async fn linear_rejects_near_before_permit_or_source_factory() {
+        #[derive(Debug)]
+        struct CountingFactory(Arc<AtomicUsize>);
+
+        impl MetadataSourceFactory for CountingFactory {
+            type Source = FakeChunkSource;
+
+            fn open_source(&self) -> Result<Self::Source, StoreError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(StoreError::DerivedCorrupt("must not be called".to_owned()))
+            }
+        }
+
+        let open_calls = Arc::new(AtomicUsize::new(0));
+        let factory = Arc::new(CountingFactory(Arc::clone(&open_calls)));
+        let sem = Arc::new(Semaphore::new(1));
+        // Exhaust the single permit before calling `search`!
+        let _held_permit = sem.clone().try_acquire_owned().expect("acquire permit");
+
+        let engine = LinearScanEngine::with_semaphore(
+            factory,
+            Arc::new(NoStatsLookup),
+            nz(4),
+            sem,
+        );
+
+        let near_err = engine
+            .search(linear_req("ubuntu AND NEAR@2(a b)"))
+            .await
+            .expect_err("NEAR@N must fail before permit acquisition or source open");
+        assert!(matches!(
+            near_err,
+            SearchError::UnsupportedInLinearMode { feature: "NEAR@N" }
+        ));
+        assert_eq!(
+            open_calls.load(Ordering::SeqCst),
+            0,
+            "MetadataSourceFactory must not be called on unsupported NEAR@N query"
+        );
     }
 }

@@ -2,6 +2,7 @@
 
 use bt_protocol::metainfo::TorrentFile;
 
+use crate::error::SearchError;
 use crate::query::{Haystack, ParsedQuery, QueryExpr, QueryField};
 
 /// Kleene 3-valued logic outcome for name-only pre-evaluation.
@@ -24,7 +25,27 @@ pub enum FileListPresence {
     Absent,
 }
 
+/// Validated capability token proving a [`ParsedQuery`] contains no operators
+/// unsupported by linear scan (such as `NEAR@N`).
+#[derive(Debug, Clone, Copy)]
+pub struct LinearQuery<'a>(&'a QueryExpr);
+
 impl ParsedQuery {
+    /// Validates that this query is supported by linear scan and returns a
+    /// [`LinearQuery`] capability token for evaluation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::UnsupportedInLinearMode`] if the query contains `NEAR@N(...)`.
+    pub fn prepare_linear(&self) -> Result<LinearQuery<'_>, SearchError> {
+        if self.contains_near() {
+            return Err(SearchError::UnsupportedInLinearMode { feature: "NEAR@N" });
+        }
+        Ok(LinearQuery(&self.root))
+    }
+}
+
+impl LinearQuery<'_> {
     /// Evaluates the query against the torrent `name` alone using Kleene 3-valued logic.
     ///
     /// When [`FileListPresence::Absent`] is passed, every leaf term resolves to
@@ -32,7 +53,7 @@ impl ParsedQuery {
     #[must_use]
     pub fn eval_name_only(&self, name: &str, files_presence: FileListPresence) -> Tribool {
         let name_haystack = Haystack::new(name);
-        eval_expr_name_only(&self.root, &name_haystack, files_presence, None)
+        eval_expr_name_only(self.0, &name_haystack, files_presence, None)
     }
 
     /// Evaluates the query against the torrent `name` and its decompressed `files` slice.
@@ -41,7 +62,7 @@ impl ParsedQuery {
         let name_haystack = Haystack::new(name);
         let mut file_haystacks = Vec::with_capacity(files.len());
         file_haystacks.resize_with(files.len(), || None);
-        eval_expr_with_files(&self.root, &name_haystack, files, &mut file_haystacks, None)
+        eval_expr_with_files(self.0, &name_haystack, files, &mut file_haystacks, None)
     }
 }
 
@@ -144,6 +165,7 @@ fn eval_expr_name_only(
             }
             Tribool::Unknown
         }
+        QueryExpr::Near { .. } => unreachable!("LinearQuery::prepare_linear rejects NEAR@N"),
     }
 }
 
@@ -213,6 +235,7 @@ fn eval_expr_with_files<'a>(
             }
             false
         }
+        QueryExpr::Near { .. } => unreachable!("LinearQuery::prepare_linear rejects NEAR@N"),
     }
 }
 
@@ -230,7 +253,8 @@ mod tests {
     #[test]
     fn kleene_truth_tables_and_short_circuits() {
         // A OR B where A matches name -> True even when files are present.
-        let or_q = ParsedQuery::parse("ubuntu OR debian").unwrap();
+        let or_parsed = ParsedQuery::parse("ubuntu OR debian").unwrap();
+        let or_q = or_parsed.prepare_linear().unwrap();
         assert_eq!(
             or_q.eval_name_only("Ubuntu 24.04", FileListPresence::Present),
             Tribool::True
@@ -247,7 +271,8 @@ mod tests {
         );
 
         // NOT A AND B: if A matches name -> NOT True == False -> entire AND is False!
-        let not_and_q = ParsedQuery::parse("NOT cam AND 1080p").unwrap();
+        let not_and_parsed = ParsedQuery::parse("NOT cam AND 1080p").unwrap();
+        let not_and_q = not_and_parsed.prepare_linear().unwrap();
         assert_eq!(
             not_and_q.eval_name_only("Movie.CAM.2026", FileListPresence::Present),
             Tribool::False
@@ -266,7 +291,8 @@ mod tests {
 
     #[test]
     fn eval_with_files_matches_across_name_and_paths() {
-        let q = ParsedQuery::parse("ubuntu AND iso NOT checksum").unwrap();
+        let parsed = ParsedQuery::parse("ubuntu AND iso NOT checksum").unwrap();
+        let q = parsed.prepare_linear().unwrap();
         let files = vec![tf("ubuntu-24.04.iso"), tf("README.txt")];
         assert!(q.eval_with_files("Ubuntu Release", &files));
 
@@ -274,7 +300,8 @@ mod tests {
         assert!(!q.eval_with_files("Ubuntu Release", &files_with_excluded));
 
         // Unicode CJK / Kelvin sign across files.
-        let uni_q = ParsedQuery::parse("\u{212A}elvin 東京").unwrap();
+        let uni_parsed = ParsedQuery::parse("\u{212A}elvin 東京").unwrap();
+        let uni_q = uni_parsed.prepare_linear().unwrap();
         let uni_files = vec![tf("sub/\u{212A}ELVIN.mkv"), tf("sub/東京.srt")];
         assert!(uni_q.eval_with_files("Collection", &uni_files));
     }
@@ -282,7 +309,8 @@ mod tests {
     #[test]
     fn field_scoped_kleene_and_with_files_semantics() {
         // `name:` never returns Unknown, even when files are present.
-        let name_q = ParsedQuery::parse("name:ubuntu").unwrap();
+        let name_parsed = ParsedQuery::parse("name:ubuntu").unwrap();
+        let name_q = name_parsed.prepare_linear().unwrap();
         assert_eq!(
             name_q.eval_name_only("Ubuntu 24.04", FileListPresence::Present),
             Tribool::True
@@ -300,7 +328,8 @@ mod tests {
         assert!(name_q.eval_with_files("Ubuntu 24.04", &[tf("data.bin")]));
 
         // `files:` returns Unknown when Present and False when Absent, even if name matches.
-        let files_q = ParsedQuery::parse("files:ubuntu").unwrap();
+        let files_parsed = ParsedQuery::parse("files:ubuntu").unwrap();
+        let files_q = files_parsed.prepare_linear().unwrap();
         assert_eq!(
             files_q.eval_name_only("Ubuntu 24.04", FileListPresence::Present),
             Tribool::Unknown
@@ -314,7 +343,8 @@ mod tests {
         assert!(files_q.eval_with_files("Fedora 40", &[tf("ubuntu-24.04.iso")]));
 
         // `name:x AND files:y` resolves False without inspecting files when name:x misses.
-        let combo = ParsedQuery::parse("name:ubuntu AND files:iso").unwrap();
+        let combo_parsed = ParsedQuery::parse("name:ubuntu AND files:iso").unwrap();
+        let combo = combo_parsed.prepare_linear().unwrap();
         assert_eq!(
             combo.eval_name_only("Fedora 40", FileListPresence::Present),
             Tribool::False
@@ -331,7 +361,8 @@ mod tests {
         assert!(!combo.eval_with_files("Fedora 40", &[tf("ubuntu.iso")]));
 
         // Grouped boolean expressions inside field scopes.
-        let grouped = ParsedQuery::parse("name:(ubuntu OR debian) files:(mkv 1080p)").unwrap();
+        let grouped_parsed = ParsedQuery::parse("name:(ubuntu OR debian) files:(mkv 1080p)").unwrap();
+        let grouped = grouped_parsed.prepare_linear().unwrap();
         assert_eq!(
             grouped.eval_name_only("Arch Linux", FileListPresence::Present),
             Tribool::False
@@ -343,7 +374,8 @@ mod tests {
     #[test]
     fn any_k_of_n_kleene_short_circuit_and_with_files_semantics() {
         // Unscoped ANY@2(a b c):
-        let q = ParsedQuery::parse("ANY@2(ubuntu debian arch)").unwrap();
+        let q_parsed = ParsedQuery::parse("ANY@2(ubuntu debian arch)").unwrap();
+        let q = q_parsed.prepare_linear().unwrap();
         // 2 match in name -> True immediately.
         assert_eq!(
             q.eval_name_only("Ubuntu Debian", FileListPresence::Present),
@@ -364,7 +396,8 @@ mod tests {
         assert!(!q.eval_with_files("Ubuntu", &[tf("fedora.iso")]));
 
         // `name:ANY@2(...)` never returns Unknown, even when files are present.
-        let name_any = ParsedQuery::parse("name:ANY@2(ubuntu debian arch)").unwrap();
+        let name_any_parsed = ParsedQuery::parse("name:ANY@2(ubuntu debian arch)").unwrap();
+        let name_any = name_any_parsed.prepare_linear().unwrap();
         assert_eq!(
             name_any.eval_name_only("Ubuntu", FileListPresence::Present),
             Tribool::False
@@ -376,7 +409,8 @@ mod tests {
         assert!(!name_any.eval_with_files("Ubuntu", &[tf("debian.iso"), tf("arch.iso")]));
 
         // `files:ANY@2(...)` returns Unknown when Present, False when Absent.
-        let files_any = ParsedQuery::parse("files:ANY@2(ubuntu debian arch)").unwrap();
+        let files_any_parsed = ParsedQuery::parse("files:ANY@2(ubuntu debian arch)").unwrap();
+        let files_any = files_any_parsed.prepare_linear().unwrap();
         assert_eq!(
             files_any.eval_name_only("Ubuntu Debian Arch", FileListPresence::Present),
             Tribool::Unknown
@@ -390,7 +424,8 @@ mod tests {
 
         // Mixed `ANY@2(name:a files:b files:c)`: if `name:a` misses and files are absent -> False;
         // if `name:a` misses and files are present -> Unknown (both files:b and files:c could match).
-        let mixed = ParsedQuery::parse("ANY@2(name:ubuntu files:iso files:mkv)").unwrap();
+        let mixed_parsed = ParsedQuery::parse("ANY@2(name:ubuntu files:iso files:mkv)").unwrap();
+        let mixed = mixed_parsed.prepare_linear().unwrap();
         assert_eq!(
             mixed.eval_name_only("Fedora", FileListPresence::Absent),
             Tribool::False
@@ -423,8 +458,10 @@ mod tests {
         ];
 
         for (boosted_raw, plain_raw) in cases {
-            let boosted = ParsedQuery::parse(boosted_raw).unwrap();
-            let plain = ParsedQuery::parse(plain_raw).unwrap();
+            let boosted_parsed = ParsedQuery::parse(boosted_raw).unwrap();
+            let plain_parsed = ParsedQuery::parse(plain_raw).unwrap();
+            let boosted = boosted_parsed.prepare_linear().unwrap();
+            let plain = plain_parsed.prepare_linear().unwrap();
             for (name, files) in [
                 ("Ubuntu 24.04", vec![tf("debian.iso")]),
                 ("Ubuntu CAM", vec![tf("arch.iso")]),
@@ -447,6 +484,23 @@ mod tests {
                     "boost altered eval_with_files for {boosted_raw}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn prepare_linear_rejects_near_queries() {
+        for raw in [
+            "NEAR@0(a b)",
+            "NEAR@2(a b)",
+            "ubuntu AND NEAR@2(a b)",
+            "name:NEAR@2(a b)^3",
+            "ANY@2(NEAR@1(a b) c)",
+        ] {
+            let parsed = ParsedQuery::parse(raw).unwrap();
+            assert!(matches!(
+                parsed.prepare_linear(),
+                Err(SearchError::UnsupportedInLinearMode { feature: "NEAR@N" })
+            ));
         }
     }
 
@@ -755,6 +809,7 @@ mod tests {
             stats.boost_expr += usize::from(ref_expr.has_boost());
             let query_str = ref_expr.to_query_string();
             let parsed = ParsedQuery::parse(&query_str).expect("generated query must parse");
+            let linear_q = parsed.prepare_linear().expect("generated query supports linear");
 
             let name = gen_text(&mut rng);
             let is_multi = rng.gen_range(3) != 0;
@@ -771,8 +826,8 @@ mod tests {
                 FileListPresence::Present
             };
 
-            let tri = parsed.eval_name_only(&name, presence);
-            let full = parsed.eval_with_files(&name, &files);
+            let tri = linear_q.eval_name_only(&name, presence);
+            let full = linear_q.eval_with_files(&name, &files);
             let reference = ref_expr.brute_force_eval(&name, &files, None);
 
             assert_eq!(

@@ -10,7 +10,7 @@ use crate::error::QueryError;
 /// Maximum permitted raw query byte length (`4 KiB`).
 pub const MAX_QUERY_BYTES: usize = 4_096;
 
-/// Maximum permitted nesting depth across `(`, `NOT`, field-scope, and `ANY@N(...)` operators.
+/// Maximum permitted nesting depth across `(`, `NOT`, field-scope, `ANY@N(...)`, and `NEAR@N(...)` operators.
 pub const MAX_QUERY_DEPTH: usize = 32;
 
 /// Maximum permitted number of leaf search terms in a single parsed query.
@@ -21,6 +21,11 @@ pub const MAX_QUERY_BOOST: f32 = 100.0;
 
 /// Hard ceiling on effective compounded boost weights in Tantivy queries (`10_000.0`).
 pub const MAX_EFFECTIVE_BOOST: f32 = 10_000.0;
+
+/// Maximum permitted proximity slop for `NEAR@N(...)` (`20`, strictly less than `FILE_COMPONENT_POSITION_GAP`).
+pub const MAX_NEAR_SLOP: u32 = 20;
+
+const _: () = assert!((MAX_NEAR_SLOP as usize) < crate::tokenizer::FILE_COMPONENT_POSITION_GAP);
 
 /// Validated positive, finite per-clause boost weight in `(0.0, MAX_QUERY_BOOST]`.
 #[derive(Debug, Clone, Copy)]
@@ -126,6 +131,18 @@ impl ParsedQuery {
     pub fn to_ast(&self) -> QueryAstNode {
         self.root.to_ast()
     }
+
+    /// Returns `true` if this query contains any `NEAR@N(...)` proximity operator.
+    #[must_use]
+    pub fn contains_near(&self) -> bool {
+        self.root.contains_near()
+    }
+
+    /// Returns `true` if this query contains any `NEAR@N(...)` operator with `slop > 0`.
+    #[must_use]
+    pub fn contains_sloppy_near(&self) -> bool {
+        self.root.contains_sloppy_near()
+    }
 }
 
 /// Field scope selector for field-qualified queries (`name:` / `files:`).
@@ -136,6 +153,15 @@ pub enum QueryField {
     Name,
     /// Restrict matching to the torrent `files` list.
     Files,
+}
+
+/// Term inside a [`QueryAstNode::Near`] proximity expression.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NearTermAst {
+    /// Raw unescaped term text.
+    pub value: String,
+    /// Whether the term was written inside double quotes `"..."`.
+    pub quoted: bool,
 }
 
 /// Public, serializable AST representation of a parsed [`ParsedQuery`].
@@ -185,6 +211,13 @@ pub enum QueryAstNode {
         /// Boosted child expression.
         child: Box<Self>,
     },
+    /// Ordered-preference proximity phrase (`NEAR@N(t1 t2 ...)`).
+    Near {
+        /// Maximum allowed token slop (`0..=MAX_NEAR_SLOP`).
+        slop: u32,
+        /// Terms in the proximity group (at least 2).
+        terms: Vec<NearTermAst>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,6 +237,10 @@ pub(crate) enum QueryExpr {
     Boost {
         weight: BoostWeight,
         child: Box<QueryExpr>,
+    },
+    Near {
+        slop: u32,
+        terms: Vec<CompiledTerm>,
     },
 }
 
@@ -238,6 +275,42 @@ impl QueryExpr {
                 weight: *weight,
                 child: Box::new(child.to_ast()),
             },
+            Self::Near { slop, terms } => QueryAstNode::Near {
+                slop: *slop,
+                terms: terms
+                    .iter()
+                    .map(|term| NearTermAst {
+                        value: term.raw().to_owned(),
+                        quoted: term.is_quoted(),
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    fn contains_near(&self) -> bool {
+        match self {
+            Self::Near { .. } => true,
+            Self::Term(_) => false,
+            Self::Not(child) | Self::Field { child, .. } | Self::Boost { child, .. } => {
+                child.contains_near()
+            }
+            Self::And(children) | Self::Or(children) | Self::Any { children, .. } => {
+                children.iter().any(Self::contains_near)
+            }
+        }
+    }
+
+    fn contains_sloppy_near(&self) -> bool {
+        match self {
+            Self::Near { slop, .. } => *slop > 0,
+            Self::Term(_) => false,
+            Self::Not(child) | Self::Field { child, .. } | Self::Boost { child, .. } => {
+                child.contains_sloppy_near()
+            }
+            Self::And(children) | Self::Or(children) | Self::Any { children, .. } => {
+                children.iter().any(Self::contains_sloppy_near)
+            }
         }
     }
 }
@@ -321,6 +394,7 @@ enum Token {
         adjacent_operand: bool,
     },
     AnyStart { min_match: usize },
+    NearStart { slop: u32 },
     Boost(BoostWeight),
     And,
     Or,
@@ -342,6 +416,7 @@ impl Token {
                 ..
             } => "files:",
             Self::AnyStart { .. } => "ANY@N(",
+            Self::NearStart { .. } => "NEAR@N(",
             Self::Boost(_) => "^boost",
             Self::And => "AND",
             Self::Or => "OR",
@@ -423,8 +498,10 @@ fn lex(input: &str) -> Result<Vec<SpannedToken>, QueryError> {
             }
             _ => {
                 let token = lex_unquoted(&mut chars, offset)?;
-                can_start_quote =
-                    matches!(token, Token::FieldPrefix { .. } | Token::AnyStart { .. });
+                can_start_quote = matches!(
+                    token,
+                    Token::FieldPrefix { .. } | Token::AnyStart { .. } | Token::NearStart { .. }
+                );
                 can_attach_boost = matches!(token, Token::Term { .. });
                 tokens.push(SpannedToken {
                     kind: token,
@@ -550,7 +627,26 @@ fn lex_unquoted(
         }
         word.push(ch);
         if ch == '@' && word == "ANY@" {
-            return lex_any(chars, start_offset);
+            return lex_at_operator(
+                chars,
+                start_offset,
+                false,
+                MAX_QUERY_TERMS,
+                |offset| QueryError::InvalidAny { offset },
+                |min_match| Token::AnyStart { min_match },
+            );
+        }
+        if ch == '@' && word == "NEAR@" {
+            return lex_at_operator(
+                chars,
+                start_offset,
+                true,
+                MAX_NEAR_SLOP as usize,
+                |offset| QueryError::InvalidNear { offset },
+                |slop| Token::NearStart {
+                    slop: u32::try_from(slop).expect("bounded by MAX_NEAR_SLOP"),
+                },
+            );
         }
     }
 
@@ -565,10 +661,17 @@ fn lex_unquoted(
     })
 }
 
-fn lex_any(
+fn lex_at_operator<F>(
     chars: &mut Peekable<std::str::CharIndices<'_>>,
     start_offset: usize,
-) -> Result<Token, QueryError> {
+    allow_zero: bool,
+    max_value: usize,
+    make_err: fn(usize) -> QueryError,
+    make_tok: F,
+) -> Result<Token, QueryError>
+where
+    F: FnOnce(usize) -> Token,
+{
     let mut digits = String::new();
 
     while let Some(&(offset, ch)) = chars.peek() {
@@ -577,38 +680,29 @@ fn lex_any(
         }
         if ch == '(' {
             chars.next();
-            if digits.is_empty()
-                || digits.starts_with('0')
-                || !digits.bytes().all(|b| b.is_ascii_digit())
+            let canonical_digits = !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && ((allow_zero && digits == "0") || !digits.starts_with('0'));
+            let value = canonical_digits
+                .then(|| digits.parse::<usize>().ok())
+                .flatten();
+            let min_value = usize::from(!allow_zero);
+            if let Some(v) = value
+                && v >= min_value
+                && v <= max_value
             {
-                return Err(QueryError::InvalidAny {
-                    offset: start_offset,
-                });
+                return Ok(make_tok(v));
             }
-            let Ok(min_match) = digits.parse::<usize>() else {
-                return Err(QueryError::InvalidAny {
-                    offset: start_offset,
-                });
-            };
-            if min_match == 0 || min_match > MAX_QUERY_TERMS {
-                return Err(QueryError::InvalidAny {
-                    offset: start_offset,
-                });
-            }
-            return Ok(Token::AnyStart { min_match });
+            return Err(make_err(start_offset));
         }
         if ch.is_whitespace() || ch == ')' || ch == '"' || ch == '^' {
-            return Err(QueryError::InvalidAny {
-                offset: start_offset,
-            });
+            return Err(make_err(start_offset));
         }
         chars.next();
         digits.push(ch);
     }
 
-    Err(QueryError::InvalidAny {
-        offset: start_offset,
-    })
+    Err(make_err(start_offset))
 }
 
 fn lex_boost(
@@ -748,6 +842,7 @@ impl Parser {
                     | Token::Term { .. }
                     | Token::FieldPrefix { .. }
                     | Token::AnyStart { .. }
+                    | Token::NearStart { .. }
                     | Token::LParen,
                 ) => {
                     items.push(self.parse_not_expr(ctx)?);
@@ -767,6 +862,7 @@ impl Parser {
                     | Token::Term { .. }
                     | Token::FieldPrefix { .. }
                     | Token::AnyStart { .. }
+                    | Token::NearStart { .. }
                     | Token::LParen
             )
         )
@@ -870,6 +966,7 @@ impl Parser {
                 })
             }
             Token::AnyStart { min_match } => self.parse_any_expr(min_match, token.offset, ctx),
+            Token::NearStart { slop } => self.parse_near_expr(slop, token.offset, ctx),
             Token::LParen => {
                 self.enter_depth()?;
                 if matches!(self.peek().map(|t| &t.kind), Some(Token::RParen)) {
@@ -964,11 +1061,50 @@ impl Parser {
             children,
         })
     }
+
+    fn parse_near_expr(
+        &mut self,
+        slop: u32,
+        offset: usize,
+        ctx: ParserContext,
+    ) -> Result<QueryExpr, QueryError> {
+        if ctx.in_not {
+            return Err(QueryError::NegatedAdvancedSyntax { offset });
+        }
+        self.enter_depth()?;
+
+        let mut terms = Vec::new();
+        loop {
+            let Some(next) = self.tokens.next() else {
+                return Err(QueryError::UnexpectedEof);
+            };
+            match next.kind {
+                Token::RParen => break,
+                Token::Term { text, quoted } => {
+                    self.record_term()?;
+                    terms.push(CompiledTerm::new(&text, quoted));
+                }
+                _ => {
+                    return Err(QueryError::InvalidNear {
+                        offset: next.offset,
+                    });
+                }
+            }
+        }
+
+        self.exit_depth();
+
+        if terms.len() < 2 {
+            return Err(QueryError::InvalidNear { offset });
+        }
+
+        Ok(QueryExpr::Near { slop, terms })
+    }
 }
 
 fn expr_emits_all_query(expr: &QueryExpr) -> bool {
     match expr {
-        QueryExpr::Term(_) => false,
+        QueryExpr::Term(_) | QueryExpr::Near { .. } => false,
         QueryExpr::Not(_) => true,
         QueryExpr::And(children) => {
             children.iter().all(|c| matches!(c, QueryExpr::Not(_)))
@@ -2250,6 +2386,182 @@ mod tests {
         );
 
         for (negated, offset) in [("NOT ubuntu^2", 10), ("NOT (a^2)", 6), ("NOT (a)^2", 7)] {
+            assert_eq!(
+                ParsedQuery::parse(negated),
+                Err(QueryError::NegatedAdvancedSyntax { offset }),
+                "expected NegatedAdvancedSyntax at {offset} for {negated:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn near_ast_deserialization_malformed_and_forward_compat() {
+        for raw in [
+            r#"{"type":"near"}"#,
+            r#"{"type":"near","slop":2}"#,
+            r#"{"type":"near","terms":[]}"#,
+            r#"{"type":"near","slop":null,"terms":[]}"#,
+            r#"{"type":"near","slop":2,"terms":null}"#,
+            r#"{"type":"near","slop":-1,"terms":[]}"#,
+            r#"{"type":"near","slop":2,"terms":[{"value":"a"}]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<QueryAstNode>(raw).is_err(),
+                "expected deserialization error for {raw}"
+            );
+        }
+
+        let forward: QueryAstNode = serde_json::from_str(
+            r#"{"type":"near","slop":2,"terms":[{"value":"a","quoted":false},{"value":"b","quoted":true}],"future":true}"#,
+        )
+        .expect("unknown fields on near variant should be ignored");
+        assert_eq!(
+            forward,
+            QueryAstNode::Near {
+                slop: 2,
+                terms: vec![
+                    NearTermAst {
+                        value: "a".to_owned(),
+                        quoted: false,
+                    },
+                    NearTermAst {
+                        value: "b".to_owned(),
+                        quoted: true,
+                    },
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn near_valid_parsing_ast_and_flags() {
+        assert_ast_round_trip(
+            r#"NEAR@2(ubuntu "24.04")"#,
+            &QueryAstNode::Near {
+                slop: 2,
+                terms: vec![
+                    NearTermAst {
+                        value: "ubuntu".to_owned(),
+                        quoted: false,
+                    },
+                    NearTermAst {
+                        value: "24.04".to_owned(),
+                        quoted: true,
+                    },
+                ],
+            },
+            r#"{"type":"near","slop":2,"terms":[{"value":"ubuntu","quoted":false},{"value":"24.04","quoted":true}]}"#,
+        );
+
+        let exact = ParsedQuery::parse("NEAR@0(a b)").unwrap();
+        assert!(exact.contains_near());
+        assert!(!exact.contains_sloppy_near());
+
+        let sloppy = ParsedQuery::parse("name:NEAR@20(a b)^3").unwrap();
+        assert!(sloppy.contains_near());
+        assert!(sloppy.contains_sloppy_near());
+        assert!(matches!(
+            sloppy.to_ast(),
+            QueryAstNode::Boost {
+                child,
+                ..
+            } if matches!(*child, QueryAstNode::Field { field: QueryField::Name, .. })
+        ));
+
+        for raw in [
+            "files:NEAR@2(a b)",
+            "NEAR@2(a b)^3",
+            "ANY@2(NEAR@2(a b) c)",
+            "ubuntu NEAR@2(a b)",
+            "NEAR@2(a b) lts",
+            "NEAR@2(a b) NEAR@1(c d)",
+            "(NEAR@2(a b) NOT c)^2",
+        ] {
+            let parsed = ParsedQuery::parse(raw).unwrap();
+            assert!(parsed.contains_near(), "expected contains_near for {raw}");
+            assert!(
+                parsed.contains_sloppy_near(),
+                "expected contains_sloppy_near for {raw}"
+            );
+        }
+
+        // Case-sensitive / quoted literals remain plain Term nodes.
+        for (raw, value, quoted) in [
+            ("near@2", "near@2", false),
+            ("Near@2", "Near@2", false),
+            ("fooNEAR@2", "fooNEAR@2", false),
+            (r#""NEAR@2""#, "NEAR@2", true),
+        ] {
+            let parsed = ParsedQuery::parse(raw).unwrap();
+            assert!(!parsed.contains_near());
+            assert!(!parsed.contains_sloppy_near());
+            assert_eq!(parsed.to_ast(), ast_term(value, quoted));
+        }
+    }
+
+    #[test]
+    fn near_depth_term_caps_and_fail_fast_errors() {
+        // Depth 32 ok, 33 err.
+        let ok_depth = format!("{}NEAR@2(a b){}", "(".repeat(31), ")".repeat(31));
+        assert!(ParsedQuery::parse(&ok_depth).is_ok());
+        let err_depth = format!("{}NEAR@2(a b){}", "(".repeat(32), ")".repeat(32));
+        assert_eq!(
+            ParsedQuery::parse(&err_depth),
+            Err(QueryError::NestingTooDeep {
+                max: MAX_QUERY_DEPTH,
+            })
+        );
+
+        // Term cap: 64 inside NEAR@2 ok, 65 err.
+        let terms_64 = vec!["t"; 64].join(" ");
+        assert!(ParsedQuery::parse(&format!("NEAR@2({terms_64})")).is_ok());
+        let terms_65 = vec!["t"; 65].join(" ");
+        assert_eq!(
+            ParsedQuery::parse(&format!("NEAR@2({terms_65})")),
+            Err(QueryError::TooManyTerms {
+                max: MAX_QUERY_TERMS,
+            })
+        );
+
+        for (bad, offset) in [
+            ("NEAR@", 0),
+            ("NEAR@01(a b)", 0),
+            ("NEAR@-1(a b)", 0),
+            ("NEAR@+1(a b)", 0),
+            ("NEAR@abc(a b)", 0),
+            ("NEAR@21(a b)", 0),
+            ("NEAR@2 (a b)", 0),
+            ("NEAR@2", 0),
+            ("NEAR@2^3", 0),
+            ("NEAR@2()", 0),
+            ("NEAR@2(ubuntu)", 0),
+            ("NEAR@2(a AND b)", 9),
+            ("NEAR@2(a OR b)", 9),
+            ("NEAR@2(a NOT b)", 9),
+            ("NEAR@2((a) b)", 7),
+            ("NEAR@2(name:a b)", 7),
+            ("NEAR@2(NEAR@1(a b) c)", 7),
+            ("NEAR@2(ANY@2(a b) c)", 7),
+            ("NEAR@2(a^2 b)", 8),
+            // "東京" = 6 UTF-8 bytes + 1 space = byte offset 7.
+            ("東京 NEAR@21(a b)", 7),
+        ] {
+            assert_eq!(
+                ParsedQuery::parse(bad),
+                Err(QueryError::InvalidNear { offset }),
+                "expected InvalidNear at {offset} for {bad:?}"
+            );
+        }
+
+        assert_eq!(
+            ParsedQuery::parse("NEAR@2(a b"),
+            Err(QueryError::UnexpectedEof)
+        );
+        assert_eq!(
+            ParsedQuery::parse("NEAR@2(\0)"),
+            Err(QueryError::InvalidCharacter { ch: '\0', offset: 7 })
+        );
+        for (negated, offset) in [("NOT NEAR@2(a b)", 4), ("NOT (a NEAR@2(b c))", 7)] {
             assert_eq!(
                 ParsedQuery::parse(negated),
                 Err(QueryError::NegatedAdvancedSyntax { offset }),
