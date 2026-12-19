@@ -328,8 +328,7 @@ impl LiveMetadataFetcher {
             },
         };
 
-        let max_metadata_size = NonZeroUsize::new(cfg.metainfo.max_metadata_size.get())
-            .ok_or_else(|| TransportError::Utp("max_metadata_size must be non-zero".to_owned()))?;
+        let max_metadata_size = cfg.metainfo.max_metadata_size.get_nonzero();
 
         let parse_opts = ParseOptions {
             max_files: cfg.crawler.filter.max_files_per_torrent,

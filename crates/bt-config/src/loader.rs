@@ -53,17 +53,19 @@ fn non_empty_absolute_path(raw: Option<&OsStr>) -> Option<&Path> {
     path.is_absolute().then_some(path)
 }
 
-/// Builds the ordered list of default configuration file candidates.
+/// Builds the ordered list of default configuration file candidates with an optional system-wide
+/// fallback path.
 ///
 /// Order:
 /// 1. `$XDG_CONFIG_HOME/btindexer/btindexer.textproto` when `xdg_config_home` is non-empty and
 ///    absolute; otherwise `$HOME/.config/btindexer/btindexer.textproto` when `home` is non-empty
 ///    and absolute.
-/// 2. [`SYSTEM_CONFIG_PATH`] (`/etc/btindexer/btindexer.textproto`).
+/// 2. `system_path`, when `Some(...)`.
 #[must_use]
-pub fn default_config_candidates(
+pub fn default_config_candidates_with_system(
     xdg_config_home: Option<&OsStr>,
     home: Option<&OsStr>,
+    system_path: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut candidates = Vec::with_capacity(2);
     if let Some(xdg) = non_empty_absolute_path(xdg_config_home) {
@@ -76,8 +78,29 @@ pub fn default_config_candidates(
                 .join(DEFAULT_CONFIG_FILENAME),
         );
     }
-    candidates.push(PathBuf::from(SYSTEM_CONFIG_PATH));
+    if let Some(sys) = system_path {
+        candidates.push(sys.to_path_buf());
+    }
     candidates
+}
+
+/// Builds the ordered list of default configuration file candidates.
+///
+/// Order:
+/// 1. `$XDG_CONFIG_HOME/btindexer/btindexer.textproto` when `xdg_config_home` is non-empty and
+///    absolute; otherwise `$HOME/.config/btindexer/btindexer.textproto` when `home` is non-empty
+///    and absolute.
+/// 2. [`SYSTEM_CONFIG_PATH`] (`/etc/btindexer/btindexer.textproto`).
+#[must_use]
+pub fn default_config_candidates(
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    default_config_candidates_with_system(
+        xdg_config_home,
+        home,
+        Some(Path::new(SYSTEM_CONFIG_PATH)),
+    )
 }
 
 /// Resolves and loads configuration across `--config`, `BTINDEXER_CONFIG`, default candidate
@@ -681,6 +704,41 @@ mod tests {
                 vec![sys.clone()]
             );
         }
+
+        // 4. `default_config_candidates_with_system` supports custom and omitted system paths,
+        // and matches `default_config_candidates` when passed `SYSTEM_CONFIG_PATH`.
+        let custom_sys = Path::new("/opt/btindexer/btindexer.textproto");
+        assert_eq!(
+            default_config_candidates_with_system(
+                Some(OsStr::new("/tmp/xdg")),
+                Some(OsStr::new("/home/alice")),
+                Some(custom_sys),
+            ),
+            vec![
+                PathBuf::from("/tmp/xdg/btindexer/btindexer.textproto"),
+                custom_sys.to_path_buf(),
+            ]
+        );
+        assert_eq!(
+            default_config_candidates_with_system(
+                Some(OsStr::new("/tmp/xdg")),
+                Some(OsStr::new("/home/alice")),
+                None,
+            ),
+            vec![PathBuf::from("/tmp/xdg/btindexer/btindexer.textproto")]
+        );
+        assert_eq!(
+            default_config_candidates_with_system(None, None, None),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            default_config_candidates_with_system(
+                None,
+                Some(OsStr::new("/home/alice")),
+                Some(Path::new(SYSTEM_CONFIG_PATH)),
+            ),
+            default_config_candidates(None, Some(OsStr::new("/home/alice")))
+        );
     }
 
     #[test]

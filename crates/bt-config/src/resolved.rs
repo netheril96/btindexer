@@ -323,7 +323,7 @@ impl MemorySizeMb {
 
 /// Validated torrent metadata payload limit in `[16_384, 67_108_864]` bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MetadataSizeLimit(usize);
+pub struct MetadataSizeLimit(NonZeroUsize);
 
 impl MetadataSizeLimit {
     /// Constructs a validated metadata size limit.
@@ -340,18 +340,30 @@ impl MetadataSizeLimit {
                 ),
             });
         }
-        Ok(Self(bytes))
+        let nz = NonZeroUsize::new(bytes).ok_or_else(|| ConfigError::InvalidIntegerField {
+            field: "metainfo.max_metadata_size_bytes",
+            reason: format!(
+                "{bytes} must be in [{MIN_METADATA_SIZE_BYTES}, {MAX_METADATA_SIZE_BYTES}]"
+            ),
+        })?;
+        Ok(Self(nz))
     }
 
     /// Returns the limit in bytes.
     #[must_use]
     pub const fn get(self) -> usize {
+        self.0.get()
+    }
+
+    /// Returns the validated non-zero limit in bytes.
+    #[must_use]
+    pub const fn get_nonzero(self) -> NonZeroUsize {
         self.0
     }
 
     fn as_u32(self) -> u32 {
         // Guaranteed <= 67_108_864, which fits comfortably in u32.
-        u32::try_from(self.0).unwrap_or(u32::MAX)
+        u32::try_from(self.0.get()).unwrap_or(u32::MAX)
     }
 }
 
@@ -3435,19 +3447,30 @@ mod tests {
         );
 
         for (sz, ok) in [
+            (0, false),
             (16_383, false),
             (16_384, true),
+            (DEFAULT_METADATA_SIZE_BYTES, true),
             (67_108_864, true),
             (67_108_865, false),
         ] {
-            let raw = proto::Config {
-                metainfo: Some(proto::MetainfoConfig {
-                    max_metadata_size_bytes: Some(sz),
+            if ok {
+                let limit = MetadataSizeLimit::new(sz).expect("valid MetadataSizeLimit");
+                assert_eq!(limit.get(), sz);
+                assert_eq!(limit.get_nonzero().get(), sz);
+            } else {
+                assert!(MetadataSizeLimit::new(sz).is_err());
+            }
+            if let Ok(sz_u32) = u32::try_from(sz) {
+                let raw = proto::Config {
+                    metainfo: Some(proto::MetainfoConfig {
+                        max_metadata_size_bytes: Some(sz_u32),
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            };
-            assert_eq!(resolve_with_resources(&raw, &host).is_ok(), ok);
+                };
+                assert_eq!(resolve_with_resources(&raw, &host).is_ok(), ok);
+            }
         }
 
         assert!(

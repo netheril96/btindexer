@@ -108,18 +108,11 @@ fn load_config(
     config_path: Option<&Path>,
     env: &CliEnv,
 ) -> Result<(LoadOutcome, ConfigSource), AppError> {
-    let mut candidates =
-        bt_config::default_config_candidates(env.xdg_config_home.as_deref(), env.home.as_deref());
-    // Replace the compiled-in system path with `env.system_config_path` so isolated unit tests
-    // using `CliEnv::empty()` never read host `/etc/btindexer/btindexer.textproto`.
-    let popped = candidates.pop();
-    debug_assert_eq!(
-        popped.as_deref(),
-        Some(Path::new(bt_config::SYSTEM_CONFIG_PATH))
+    let candidates = bt_config::default_config_candidates_with_system(
+        env.xdg_config_home.as_deref(),
+        env.home.as_deref(),
+        env.system_config_path.as_deref(),
     );
-    if let Some(sys_path) = &env.system_config_path {
-        candidates.push(sys_path.clone());
-    }
 
     bt_config::load_with_default_paths_and_probe(
         config_path,

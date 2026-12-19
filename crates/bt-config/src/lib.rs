@@ -19,9 +19,9 @@ pub use hardware::{
 };
 pub use loader::{
     CONFIG_ENV_VAR, ConfigSource, DEFAULT_CONFIG_FILENAME, LoadOutcome, MAX_CONFIG_BYTES,
-    SYSTEM_CONFIG_PATH, default_config_candidates, load_from_file, load_from_file_with_probe,
-    load_from_str, load_from_str_with_probe, load_with_default_paths,
-    load_with_default_paths_and_probe,
+    SYSTEM_CONFIG_PATH, default_config_candidates, default_config_candidates_with_system,
+    load_from_file, load_from_file_with_probe, load_from_str, load_from_str_with_probe,
+    load_with_default_paths, load_with_default_paths_and_probe,
 };
 pub use resolved::{
     ApiConfigResolved, ApiListeners, BackoffMultiplier, BackoffPolicy, BootstrapNode,
