@@ -47,7 +47,8 @@ pub use resolved::{
     ResolvedConfig, SearchConfigResolved, SearchIndexConfigResolved, SqliteConfigResolved,
     SqlitePageSize, SqliteSynchronous, StorageConfigResolved, TcpTransportConfig,
     TriageCacheConfigResolved, UnixSocketConfig, UnixSocketMode, UnixSocketPath,
-    UtpTransportConfig, resolve_storage_paths, resolve_with_resources,
+    UtpTransportConfig, WebUiDir, collect_protected_runtime_paths, is_same_or_descendant,
+    resolve_storage_paths, resolve_with_resources, validate_web_ui_dir_no_storage_overlap,
 };
 
 /// Generated protobuf types for `btindexer.config.v1`.
@@ -252,6 +253,22 @@ mod tests {
 
         let config = proto::Config::default();
         assert_eq!(prost::Message::encoded_len(&config), 0);
+    }
+
+    #[test]
+    fn api_config_web_ui_dir_tracks_optional_presence() {
+        let pool = descriptor_pool().expect("descriptor pool should decode");
+        let api = pool
+            .get_message_by_name("btindexer.config.v1.ApiConfig")
+            .expect("ApiConfig exists");
+        let web_ui_dir = api
+            .get_field_by_name("web_ui_dir")
+            .expect("ApiConfig.web_ui_dir exists");
+        assert!(
+            web_ui_dir.supports_presence(),
+            "ApiConfig.web_ui_dir must track field presence via proto3 optional"
+        );
+        assert_eq!(web_ui_dir.kind(), prost_reflect::Kind::String);
     }
 
     #[test]

@@ -84,6 +84,10 @@ pub enum ConfigError {
     #[error("invalid unix socket path `{field}`: {reason}")]
     InvalidUnixSocketPath { field: &'static str, reason: String },
 
+    /// Invalid static web UI directory path.
+    #[error("invalid web UI directory: {reason}")]
+    InvalidWebUiDir { reason: String },
+
     /// Cross-field or structural configuration constraint violation.
     #[error("invalid configuration constraint: {0}")]
     InvalidConstraint(String),

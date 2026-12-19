@@ -612,6 +612,8 @@ mod tests {
             "dht { persisted_nodes_path: \"/var/lib/bt/custom.pb\" max_persisted_nodes_per_family: 1234 }\n",
             "crawler { filter { max_files_per_torrent: 0 min_name_length: 0 min_total_size_bytes: 0 } }\n",
             "search { disable_search_index: true }\n",
+            "api { web_ui_dir: \"/srv/btindexer/web ui\" }\n",
+            "api { listen_unix: \"/tmp/bt.sock\" web_ui_dir: \"./webui\" }\n",
             "storage { search_index_dir: \"/mnt/idx\" }\nsearch { writer_memory_mb: 128 merge_threads: 3 commit_batch_size: 500 commit_interval_secs: 15 rebuild_commit_batch_size: 10000 max_indexed_name_tokens: 128 max_indexed_file_tokens: 1024 max_token_bytes: 48 name_boost: 3.5 default_ranked_limit: 50 max_ranked_limit: 5000 hydration_batch_size: 128 }\n",
         ] {
             let hdd_outcome = load_from_str_with_probe(raw_input, &hdd_probe).unwrap();

@@ -123,6 +123,7 @@ message ApiConfig {
   optional uint32 unix_socket_mode = 4;
   optional uint32 scan_chunk_size = 5;
   optional uint32 max_concurrent_searches = 6;
+  optional string web_ui_dir = 7;
 }
 
 message LoggingConfig {

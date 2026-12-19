@@ -897,6 +897,74 @@ impl UnixSocketMode {
     }
 }
 
+/// Validated static web UI directory path (non-empty, non-whitespace-only, no interior NUL).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WebUiDir(PathBuf);
+
+impl WebUiDir {
+    /// Parses and validates a static web UI directory path from configuration text.
+    ///
+    /// Preserves the input string verbatim as a [`PathBuf`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidWebUiDir`] if `raw` is empty, whitespace-only, or contains
+    /// interior NUL bytes.
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        if raw.trim().is_empty() {
+            return Err(ConfigError::InvalidWebUiDir {
+                reason: "path must not be empty or whitespace-only".to_owned(),
+            });
+        }
+        if raw.contains('\0') {
+            return Err(ConfigError::InvalidWebUiDir {
+                reason: "path must not contain interior NUL bytes".to_owned(),
+            });
+        }
+        Ok(Self(PathBuf::from(raw)))
+    }
+
+    /// Validates a static web UI directory path supplied via CLI flags.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidWebUiDir`] if `path` is empty, whitespace-only (when valid
+    /// UTF-8), or contains interior NUL bytes.
+    pub fn from_cli_path(path: &Path) -> Result<Self, ConfigError> {
+        let os = path.as_os_str();
+        if os.is_empty() {
+            return Err(ConfigError::InvalidWebUiDir {
+                reason: "path must not be empty or whitespace-only".to_owned(),
+            });
+        }
+        if os.as_encoded_bytes().contains(&0) {
+            return Err(ConfigError::InvalidWebUiDir {
+                reason: "path must not contain interior NUL bytes".to_owned(),
+            });
+        }
+        if let Some(s) = path.to_str()
+            && s.trim().is_empty()
+        {
+            return Err(ConfigError::InvalidWebUiDir {
+                reason: "path must not be empty or whitespace-only".to_owned(),
+            });
+        }
+        Ok(Self(path.to_path_buf()))
+    }
+
+    /// Returns the validated directory path as `&Path`.
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Consumes this wrapper and returns the inner [`PathBuf`].
+    #[must_use]
+    pub fn into_path_buf(self) -> PathBuf {
+        self.0
+    }
+}
+
 /// Validated Unix domain socket configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnixSocketConfig {
@@ -923,6 +991,7 @@ pub enum ApiConfigResolved {
         listeners: ApiListeners,
         scan_chunk_size: NonZeroUsize,
         max_concurrent_searches: NonZeroUsize,
+        web_ui_dir: Option<WebUiDir>,
     },
 }
 
@@ -1130,6 +1199,13 @@ pub fn resolve_with_resources(
     let search = resolve_search(raw.search.as_ref(), &auto)?;
 
     validate_cross_subsystem_paths(&storage, &dht, &api)?;
+    if let ApiConfigResolved::Enabled {
+        web_ui_dir: Some(ref web_ui_dir),
+        ..
+    } = api
+    {
+        validate_web_ui_dir_no_storage_overlap(web_ui_dir.as_path(), &storage, &dht, &api)?;
+    }
 
     Ok(ResolvedConfig {
         storage,
@@ -1354,11 +1430,13 @@ impl ApiConfigResolved {
                 unix_socket_mode: None,
                 scan_chunk_size: None,
                 max_concurrent_searches: None,
+                web_ui_dir: None,
             },
             Self::Enabled {
                 listeners,
                 scan_chunk_size,
                 max_concurrent_searches,
+                web_ui_dir,
             } => {
                 let (listen_addr, listen_unix, unix_socket_mode) = match listeners {
                     ApiListeners::TcpOnly(addr) => (Some(addr.to_string()), None, None),
@@ -1380,6 +1458,9 @@ impl ApiConfigResolved {
                     unix_socket_mode,
                     scan_chunk_size: Some(usize_to_u32(scan_chunk_size.get())),
                     max_concurrent_searches: Some(usize_to_u32(max_concurrent_searches.get())),
+                    web_ui_dir: web_ui_dir
+                        .as_ref()
+                        .map(|dir| dir.as_path().to_string_lossy().into_owned()),
                 }
             }
         }
@@ -1454,7 +1535,7 @@ fn validate_and_resolve_storage_paths(
             ),
         });
     }
-    if is_same_or_descendant(&norm_meta, &norm_derived) {
+    if is_same_or_descendant_normalized(&norm_meta, &norm_derived) {
         return Err(ConfigError::StoragePathConflict {
             reason: format!(
                 "metadata_db_path ('{}') must not reside inside derived_dir ('{}')",
@@ -1463,7 +1544,7 @@ fn validate_and_resolve_storage_paths(
             ),
         });
     }
-    if is_same_or_descendant(&norm_derived, &norm_meta) {
+    if is_same_or_descendant_normalized(&norm_derived, &norm_meta) {
         return Err(ConfigError::StoragePathConflict {
             reason: format!(
                 "derived_dir ('{}') must not reside inside metadata_db_path ('{}')",
@@ -1501,7 +1582,7 @@ fn validate_search_index_storage_conflicts(
     let search_lock = lock_sidecar_if_named(norm_search);
     let derived_lock = lock_sidecar_if_named(norm_derived);
 
-    if norm_search == norm_data || is_same_or_descendant(norm_data, norm_search) {
+    if norm_search == norm_data || is_same_or_descendant_normalized(norm_data, norm_search) {
         return Err(ConfigError::StoragePathConflict {
             reason: format!(
                 "storage.search_index_dir ('{}') conflicts with storage.data_dir ('{}')",
@@ -1511,7 +1592,7 @@ fn validate_search_index_storage_conflicts(
         });
     }
     if let Some(ref lock) = search_lock
-        && (lock == norm_data || is_same_or_descendant(norm_data, lock))
+        && (lock == norm_data || is_same_or_descendant_normalized(norm_data, lock))
     {
         return Err(ConfigError::StoragePathConflict {
             reason: format!(
@@ -1598,21 +1679,75 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     }
 }
 
-/// Returns `true` if `candidate` equals `ancestor` or lexically sits underneath `ancestor`.
-/// Both inputs must already be passed through [`lexical_normalize`].
-fn is_same_or_descendant(candidate: &Path, ancestor: &Path) -> bool {
+fn is_posix_root(path: &Path) -> bool {
+    let mut comps = path.components();
+    matches!(comps.next(), Some(Component::RootDir)) && comps.next().is_none()
+}
+
+/// If `path` is a normalized pure-relative ancestor consisting only of `.` (`Some(0)`) or
+/// `n >= 1` `..` components (`Some(n)`), returns that upward depth; otherwise returns `None`.
+fn pure_relative_upward_depth(path: &Path) -> Option<usize> {
+    let mut comps = path.components();
+    let first = comps.next()?;
+    match first {
+        Component::CurDir => comps.next().is_none().then_some(0),
+        Component::ParentDir => {
+            let mut depth = 1usize;
+            for comp in comps {
+                match comp {
+                    Component::ParentDir => depth = depth.saturating_add(1),
+                    _ => return None,
+                }
+            }
+            Some(depth)
+        }
+        _ => None,
+    }
+}
+
+fn is_same_or_descendant_normalized(candidate: &Path, ancestor: &Path) -> bool {
+    if candidate.as_os_str().is_empty() || ancestor.as_os_str().is_empty() {
+        return false;
+    }
     if candidate == ancestor {
         return true;
+    }
+    if is_posix_root(ancestor) {
+        return !candidate
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_)));
+    }
+    if let Some(ancestor_up_depth) = pure_relative_upward_depth(ancestor) {
+        if candidate
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+        {
+            return false;
+        }
+        let candidate_up_depth = candidate
+            .components()
+            .take_while(|c| matches!(c, Component::ParentDir))
+            .count();
+        return candidate_up_depth <= ancestor_up_depth;
     }
     if candidate.is_absolute() != ancestor.is_absolute() {
         return false;
     }
-    // Special case: normalized "." represents the current working directory. Any normalized
-    // relative path that does not escape upward via `..` sits inside ".".
-    if ancestor == Path::new(".") {
-        return !matches!(candidate.components().next(), Some(Component::ParentDir));
-    }
     candidate.starts_with(ancestor)
+}
+
+/// Returns `true` if `candidate` equals `ancestor` or lexically sits underneath `ancestor`
+/// after pure lexical `.`/`..` normalization.
+///
+/// Empty paths always return `false`.
+#[must_use]
+pub fn is_same_or_descendant(candidate: &Path, ancestor: &Path) -> bool {
+    if candidate.as_os_str().is_empty() || ancestor.as_os_str().is_empty() {
+        return false;
+    }
+    let norm_candidate = lexical_normalize(candidate);
+    let norm_ancestor = lexical_normalize(ancestor);
+    is_same_or_descendant_normalized(&norm_candidate, &norm_ancestor)
 }
 
 fn validate_persisted_nodes_path_str(raw: &str) -> Result<(), ConfigError> {
@@ -1692,7 +1827,7 @@ fn check_bidirectional_path_conflict(
     b_label: &str,
     b_raw: &Path,
 ) -> Result<(), ConfigError> {
-    if is_same_or_descendant(a, b) || is_same_or_descendant(b, a) {
+    if is_same_or_descendant_normalized(a, b) || is_same_or_descendant_normalized(b, a) {
         return Err(ConfigError::StoragePathConflict {
             reason: format!(
                 "{a_label} ('{}') conflicts with {b_label} ('{}')",
@@ -1704,17 +1839,8 @@ fn check_bidirectional_path_conflict(
     Ok(())
 }
 
-fn validate_cross_subsystem_paths(
-    storage: &StorageConfigResolved,
-    dht: &DhtConfigResolved,
-    api: &ApiConfigResolved,
-) -> Result<(), ConfigError> {
-    let norm_search = lexical_normalize(&storage.search_index_dir);
-    let search_lock = lock_sidecar_if_named(&norm_search);
-    let norm_derived = lexical_normalize(&storage.derived_dir);
-    let derived_lock = lock_sidecar_if_named(&norm_derived);
-
-    let unix_socket_path = match api {
+fn api_unix_socket_path(api: &ApiConfigResolved) -> Option<&Path> {
+    match api {
         ApiConfigResolved::Enabled {
             listeners: ApiListeners::UnixOnly(unix) | ApiListeners::Both { unix, .. },
             ..
@@ -1724,7 +1850,108 @@ fn validate_cross_subsystem_paths(
             listeners: ApiListeners::TcpOnly(_),
             ..
         } => None,
-    };
+    }
+}
+
+fn append_core_storage_and_socket_paths(
+    out: &mut Vec<(PathBuf, &'static str, PathBuf)>,
+    storage: &StorageConfigResolved,
+    unix_socket_path: Option<&Path>,
+) {
+    let norm_meta = lexical_normalize(&storage.metadata_db_path);
+    let norm_derived = lexical_normalize(&storage.derived_dir);
+    let derived_lock = lock_sidecar_if_named(&norm_derived);
+    let norm_search = lexical_normalize(&storage.search_index_dir);
+    let search_lock = lock_sidecar_if_named(&norm_search);
+
+    out.extend(sqlite_path_and_sidecars(
+        &norm_meta,
+        &storage.metadata_db_path,
+    ));
+    out.push((
+        norm_derived,
+        "storage.derived_dir",
+        storage.derived_dir.clone(),
+    ));
+    if let Some(lock) = derived_lock {
+        out.push((lock.clone(), "derived_dir lock path", lock));
+    }
+    out.push((
+        norm_search,
+        "storage.search_index_dir",
+        storage.search_index_dir.clone(),
+    ));
+    if let Some(lock) = search_lock {
+        out.push((lock.clone(), "search_index_dir lock path", lock));
+    }
+    if let Some(unix_path) = unix_socket_path {
+        out.push((
+            lexical_normalize(unix_path),
+            "api.listen_unix",
+            unix_path.to_path_buf(),
+        ));
+    }
+}
+
+/// Collects all protected runtime paths (`data_dir`, SQLite DB + sidecars, `derived_dir` + `.lock`,
+/// `search_index_dir` + `.lock`, enabled DHT persisted nodes path, and enabled API Unix socket)
+/// that must never overlap static web assets.
+#[must_use]
+pub fn collect_protected_runtime_paths(
+    storage: &StorageConfigResolved,
+    dht: &DhtConfigResolved,
+    api: &ApiConfigResolved,
+) -> Vec<(&'static str, PathBuf)> {
+    let mut core = Vec::with_capacity(9);
+    append_core_storage_and_socket_paths(&mut core, storage, api_unix_socket_path(api));
+
+    let mut paths = Vec::with_capacity(core.len() + 2);
+    paths.push(("storage.data_dir", storage.data_dir.clone()));
+    for (_norm, label, raw) in core {
+        paths.push((label, raw));
+    }
+    if let NodePersistenceConfig::Enabled { path, .. } = &dht.node_persistence {
+        paths.push(("dht.persisted_nodes_path", path.clone()));
+    }
+    paths
+}
+
+/// Validates that `web_ui_dir` does not lexically equal, sit inside, or contain any protected
+/// runtime storage, persistence, lock, sidecar, or Unix socket path.
+///
+/// # Errors
+///
+/// Returns [`ConfigError::StoragePathConflict`] if `web_ui_dir` overlaps any protected path after
+/// lexical normalization.
+pub fn validate_web_ui_dir_no_storage_overlap(
+    web_ui_dir: &Path,
+    storage: &StorageConfigResolved,
+    dht: &DhtConfigResolved,
+    api: &ApiConfigResolved,
+) -> Result<(), ConfigError> {
+    let norm_web_ui = lexical_normalize(web_ui_dir);
+    for (label, protected_path) in collect_protected_runtime_paths(storage, dht, api) {
+        let norm_protected = lexical_normalize(&protected_path);
+        check_bidirectional_path_conflict(
+            &norm_web_ui,
+            "api.web_ui_dir",
+            web_ui_dir,
+            &norm_protected,
+            label,
+            &protected_path,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_cross_subsystem_paths(
+    storage: &StorageConfigResolved,
+    dht: &DhtConfigResolved,
+    api: &ApiConfigResolved,
+) -> Result<(), ConfigError> {
+    let norm_search = lexical_normalize(&storage.search_index_dir);
+    let search_lock = lock_sidecar_if_named(&norm_search);
+    let unix_socket_path = api_unix_socket_path(api);
 
     if let Some(unix_path) = unix_socket_path {
         let norm_unix = lexical_normalize(unix_path);
@@ -1756,31 +1983,20 @@ fn validate_cross_subsystem_paths(
         return Ok(());
     };
 
-    validate_persisted_nodes_conflicts(
-        storage,
-        persisted_path,
-        unix_socket_path,
-        &norm_derived,
-        derived_lock.as_deref(),
-        &norm_search,
-        search_lock.as_deref(),
-    )
+    validate_persisted_nodes_conflicts(storage, persisted_path, unix_socket_path)
 }
 
 fn validate_persisted_nodes_conflicts(
     storage: &StorageConfigResolved,
     persisted_path: &Path,
     unix_socket_path: Option<&Path>,
-    norm_derived: &Path,
-    derived_lock: Option<&Path>,
-    norm_search: &Path,
-    search_lock: Option<&Path>,
 ) -> Result<(), ConfigError> {
     let norm_persisted = lexical_normalize(persisted_path);
     let norm_data_dir = lexical_normalize(&storage.data_dir);
-    let norm_meta = lexical_normalize(&storage.metadata_db_path);
 
-    if norm_persisted == norm_data_dir || is_same_or_descendant(&norm_data_dir, &norm_persisted) {
+    if norm_persisted == norm_data_dir
+        || is_same_or_descendant_normalized(&norm_data_dir, &norm_persisted)
+    {
         return Err(ConfigError::StoragePathConflict {
             reason: format!(
                 "dht.persisted_nodes_path ('{}') conflicts with storage.data_dir ('{}')",
@@ -1790,38 +2006,8 @@ fn validate_persisted_nodes_conflicts(
         });
     }
 
-    let mut protected = sqlite_path_and_sidecars(&norm_meta, &storage.metadata_db_path);
-    protected.push((
-        norm_derived.to_path_buf(),
-        "storage.derived_dir",
-        storage.derived_dir.clone(),
-    ));
-    if let Some(lock) = derived_lock {
-        protected.push((
-            lock.to_path_buf(),
-            "derived_dir lock path",
-            lock.to_path_buf(),
-        ));
-    }
-    protected.push((
-        norm_search.to_path_buf(),
-        "storage.search_index_dir",
-        storage.search_index_dir.clone(),
-    ));
-    if let Some(lock) = search_lock {
-        protected.push((
-            lock.to_path_buf(),
-            "search_index_dir lock path",
-            lock.to_path_buf(),
-        ));
-    }
-    if let Some(unix_path) = unix_socket_path {
-        protected.push((
-            lexical_normalize(unix_path),
-            "api.listen_unix",
-            unix_path.to_path_buf(),
-        ));
-    }
+    let mut protected = Vec::with_capacity(9);
+    append_core_storage_and_socket_paths(&mut protected, storage, unix_socket_path);
 
     for (target_norm, target_label, target_raw) in &protected {
         check_bidirectional_path_conflict(
@@ -2321,9 +2507,11 @@ fn resolve_api(raw: Option<&proto::ApiConfig>) -> Result<ApiConfigResolved, Conf
             || api.unix_socket_mode.is_some()
             || api.scan_chunk_size.is_some()
             || api.max_concurrent_searches.is_some()
+            || api.web_ui_dir.is_some()
         {
             return Err(ConfigError::InvalidConstraint(
-                "api.disable_api is true, so api listener/tuning fields must not be set".to_owned(),
+                "api.disable_api is true, so api listener/tuning/web_ui_dir fields must not be set"
+                    .to_owned(),
             ));
         }
         return Ok(ApiConfigResolved::Disabled);
@@ -2386,11 +2574,16 @@ fn resolve_api(raw: Option<&proto::ApiConfig>) -> Result<ApiConfigResolved, Conf
         Some(v) => nonzero_usize_from_u32(v, "api.max_concurrent_searches")?,
         None => DEFAULT_MAX_CONCURRENT_SEARCHES,
     };
+    let web_ui_dir = raw
+        .and_then(|a| a.web_ui_dir.as_deref())
+        .map(WebUiDir::parse)
+        .transpose()?;
 
     Ok(ApiConfigResolved::Enabled {
         listeners,
         scan_chunk_size,
         max_concurrent_searches,
+        web_ui_dir,
     })
 }
 
@@ -2783,6 +2976,7 @@ mod tests {
                 listeners: ApiListeners::TcpOnly("127.0.0.1:8080".parse().unwrap()),
                 scan_chunk_size: DEFAULT_SCAN_CHUNK_SIZE,
                 max_concurrent_searches: DEFAULT_MAX_CONCURRENT_SEARCHES,
+                web_ui_dir: None,
             }
         );
         assert_eq!(resolved.logging.level, LogLevel::Info);
@@ -3653,17 +3847,22 @@ mod tests {
                 max_concurrent_searches: Some(8),
                 ..Default::default()
             },
+            proto::ApiConfig {
+                disable_api: true,
+                web_ui_dir: Some("/var/www/btindexer".to_owned()),
+                ..Default::default()
+            },
         ] {
-            assert!(
+            assert!(matches!(
                 resolve_with_resources(
                     &proto::Config {
                         api: Some(bad_disabled),
                         ..Default::default()
                     },
                     &host
-                )
-                .is_err()
-            );
+                ),
+                Err(ConfigError::InvalidConstraint(_))
+            ));
         }
 
         let len_107 = format!("/{}", "a".repeat(106));
@@ -4912,5 +5111,442 @@ mod tests {
                 "expected StoragePathConflict for disable_persist={disable_persist}, search={search}, listen_unix={listen_unix}"
             );
         }
+    }
+
+    #[test]
+    fn web_ui_dir_parse_and_from_cli_path_validate_boundaries_and_preserve_verbatim() {
+        let host = hdd_host();
+
+        for bad in ["", " ", "   ", "\t\n", "/tmp/bad\0ui", "\0", " \0 "] {
+            assert!(
+                matches!(
+                    WebUiDir::parse(bad),
+                    Err(ConfigError::InvalidWebUiDir { .. })
+                ),
+                "WebUiDir::parse({bad:?}) must fail"
+            );
+            assert!(
+                matches!(
+                    WebUiDir::from_cli_path(Path::new(bad)),
+                    Err(ConfigError::InvalidWebUiDir { .. })
+                ),
+                "WebUiDir::from_cli_path({bad:?}) must fail"
+            );
+
+            let raw = proto::Config {
+                api: Some(proto::ApiConfig {
+                    web_ui_dir: Some(bad.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_with_resources(&raw, &host),
+                    Err(ConfigError::InvalidWebUiDir { .. })
+                ),
+                "resolve_with_resources must propagate InvalidWebUiDir for {bad:?}"
+            );
+        }
+
+        for good in [
+            "webui",
+            "./webui",
+            "/var/www/btindexer",
+            "/srv/web ui/dist",
+            "/srv/webui-日本語",
+            "../relative/dist",
+            " /srv/ui ",
+        ] {
+            let parsed = WebUiDir::parse(good).expect("valid config path");
+            assert_eq!(parsed.as_path(), Path::new(good));
+
+            let from_cli = WebUiDir::from_cli_path(Path::new(good)).expect("valid CLI path");
+            assert_eq!(from_cli, parsed);
+            assert_eq!(from_cli.into_path_buf(), PathBuf::from(good));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+
+            let non_utf8 = Path::new(OsStr::from_bytes(b"/srv/ui-\xff"));
+            let ok = WebUiDir::from_cli_path(non_utf8).expect("non-UTF-8 CLI path allowed");
+            assert_eq!(ok.as_path(), non_utf8);
+
+            let non_utf8_nul = Path::new(OsStr::from_bytes(b"/srv/ui-\xff\0"));
+            assert!(matches!(
+                WebUiDir::from_cli_path(non_utf8_nul),
+                Err(ConfigError::InvalidWebUiDir { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn is_same_or_descendant_handles_normalization_roots_parents_and_boundaries() {
+        let cases = [
+            // Equality & descendants
+            ("/a/b", "/a/b", true),
+            ("data", "data", true),
+            (".", ".", true),
+            ("/", "/", true),
+            ("..", "..", true),
+            ("/a/b/c", "/a/b", true),
+            ("data/sub", "data", true),
+            // Sibling prefix non-collisions
+            ("/mnt/data2", "/mnt/data", false),
+            ("/mnt/hdd/metadata.db-wal", "/mnt/hdd/metadata.db", false),
+            ("../webui2", "../webui", false),
+            // Unnormalized . / ..
+            ("./data/webui", "data", true),
+            ("/a/b/../c", "/a/b", false),
+            ("/a/b/../c", "/a", true),
+            ("./../outside", ".", false),
+            // Relative . / .. / ../.. ancestors
+            ("data", ".", true),
+            ("../other", ".", false),
+            ("data", "..", true),
+            ("../other", "..", true),
+            ("../../other", "..", false),
+            ("data", "../..", true),
+            ("../other", "../..", true),
+            ("../../other", "../..", true),
+            ("../../../other", "../..", false),
+            // Relative ancestor with normal component does not match unrelated relative paths
+            ("./data", "../webui", false),
+            ("../webui/dist", "../webui", true),
+            // POSIX root / contains both relative and absolute non-prefix paths
+            ("/foo", "/", true),
+            ("data", "/", true),
+            (".", "/", true),
+            ("..", "/", true),
+            // Empty paths & absolute-vs-relative non-root
+            ("", "/", false),
+            ("/", "", false),
+            ("", "", false),
+            ("/var/data", "var", false),
+            ("data", "/data", false),
+        ];
+
+        for (candidate, ancestor, expected) in cases {
+            assert_eq!(
+                is_same_or_descendant(Path::new(candidate), Path::new(ancestor)),
+                expected,
+                "is_same_or_descendant({candidate:?}, {ancestor:?}) expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn collect_protected_runtime_paths_tracks_all_enabled_subsystems_and_omits_disabled() {
+        let host = hdd_host();
+        let all_enabled = resolve_with_resources(
+            &proto::Config {
+                storage: Some(proto::StorageConfig {
+                    data_dir: Some("/srv/data".to_owned()),
+                    metadata_db_path: Some("/mnt/hdd/metadata.db".to_owned()),
+                    derived_dir: Some("/mnt/ssd/derived".to_owned()),
+                    search_index_dir: Some("/mnt/ssd/search_index".to_owned()),
+                    ..Default::default()
+                }),
+                dht: Some(proto::DhtConfig {
+                    persisted_nodes_path: Some("/var/lib/bt/nodes.pb".to_owned()),
+                    ..Default::default()
+                }),
+                api: Some(proto::ApiConfig {
+                    listen_addr: Some("127.0.0.1:8080".to_owned()),
+                    listen_unix: Some("/run/bt/api.sock".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &host,
+        )
+        .unwrap();
+
+        let collected = collect_protected_runtime_paths(
+            &all_enabled.storage,
+            &all_enabled.dht,
+            &all_enabled.api,
+        );
+        let expected = vec![
+            ("storage.data_dir", PathBuf::from("/srv/data")),
+            ("storage.metadata_db_path", PathBuf::from("/mnt/hdd/metadata.db")),
+            ("SQLite sidecar path", PathBuf::from("/mnt/hdd/metadata.db-wal")),
+            ("SQLite sidecar path", PathBuf::from("/mnt/hdd/metadata.db-shm")),
+            ("SQLite sidecar path", PathBuf::from("/mnt/hdd/metadata.db-journal")),
+            ("storage.derived_dir", PathBuf::from("/mnt/ssd/derived")),
+            ("derived_dir lock path", PathBuf::from("/mnt/ssd/derived.lock")),
+            ("storage.search_index_dir", PathBuf::from("/mnt/ssd/search_index")),
+            ("search_index_dir lock path", PathBuf::from("/mnt/ssd/search_index.lock")),
+            ("api.listen_unix", PathBuf::from("/run/bt/api.sock")),
+            ("dht.persisted_nodes_path", PathBuf::from("/var/lib/bt/nodes.pb")),
+        ];
+        assert_eq!(collected, expected);
+        assert!(
+            !collected.iter().any(|(_, p)| p == Path::new("/mnt/hdd")),
+            "metadata_db_path.parent() must not be included"
+        );
+
+        // NodePersistenceConfig::Disabled omits dht.persisted_nodes_path;
+        // ApiConfigResolved::Disabled and TcpOnly omit api.listen_unix.
+        let mut disabled_opts = all_enabled.clone();
+        disabled_opts.dht.node_persistence = NodePersistenceConfig::Disabled;
+        disabled_opts.api = ApiConfigResolved::Disabled;
+        let disabled_paths = collect_protected_runtime_paths(
+            &disabled_opts.storage,
+            &disabled_opts.dht,
+            &disabled_opts.api,
+        );
+        assert!(!disabled_paths.iter().any(|(l, _)| *l == "dht.persisted_nodes_path"));
+        assert!(!disabled_paths.iter().any(|(l, _)| *l == "api.listen_unix"));
+
+        let tcp_only = resolve_with_resources(&proto::Config::default(), &host).unwrap();
+        let tcp_paths = collect_protected_runtime_paths(&tcp_only.storage, &tcp_only.dht, &tcp_only.api);
+        assert!(!tcp_paths.iter().any(|(l, _)| *l == "api.listen_unix"));
+        assert!(tcp_paths.iter().any(|(l, _)| *l == "dht.persisted_nodes_path"));
+
+        let unix_only = resolve_with_resources(
+            &proto::Config {
+                api: Some(proto::ApiConfig {
+                    listen_unix: Some("/run/bt/only.sock".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &host,
+        )
+        .unwrap();
+        let unix_paths =
+            collect_protected_runtime_paths(&unix_only.storage, &unix_only.dht, &unix_only.api);
+        assert!(
+            unix_paths.contains(&("api.listen_unix", PathBuf::from("/run/bt/only.sock")))
+        );
+    }
+
+    struct WebUiOverlapCase<'a> {
+        data_dir: &'a str,
+        meta: Option<&'a str>,
+        derived: Option<&'a str>,
+        search: Option<&'a str>,
+        persisted: Option<&'a str>,
+        listen_unix: Option<&'a str>,
+        web_ui_dir: &'a str,
+    }
+
+    impl<'a> WebUiOverlapCase<'a> {
+        const fn new(
+            data_dir: &'a str,
+            meta: Option<&'a str>,
+            derived: Option<&'a str>,
+            search: Option<&'a str>,
+            persisted: Option<&'a str>,
+            listen_unix: Option<&'a str>,
+            web_ui_dir: &'a str,
+        ) -> Self {
+            Self {
+                data_dir,
+                meta,
+                derived,
+                search,
+                persisted,
+                listen_unix,
+                web_ui_dir,
+            }
+        }
+    }
+
+    fn assert_web_ui_overlap_cases(cases: &[WebUiOverlapCase<'_>], host: &HostResources) {
+        for c in cases {
+            let raw = proto::Config {
+                storage: Some(proto::StorageConfig {
+                    data_dir: Some(c.data_dir.to_owned()),
+                    metadata_db_path: c.meta.map(str::to_owned),
+                    derived_dir: c.derived.map(str::to_owned),
+                    search_index_dir: c.search.map(str::to_owned),
+                    ..Default::default()
+                }),
+                dht: Some(proto::DhtConfig {
+                    persisted_nodes_path: c.persisted.map(str::to_owned),
+                    ..Default::default()
+                }),
+                api: Some(proto::ApiConfig {
+                    listen_unix: c.listen_unix.map(str::to_owned),
+                    web_ui_dir: Some(c.web_ui_dir.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_with_resources(&raw, host),
+                    Err(ConfigError::StoragePathConflict { .. })
+                ),
+                "expected StoragePathConflict for web_ui_dir={} (data={}, meta={:?}, derived={:?}, search={:?}, persisted={:?}, unix={:?})",
+                c.web_ui_dir,
+                c.data_dir,
+                c.meta,
+                c.derived,
+                c.search,
+                c.persisted,
+                c.listen_unix,
+            );
+        }
+    }
+
+    #[test]
+    fn web_ui_dir_rejects_storage_and_sidecar_overlaps() {
+        let host = hdd_host();
+        let m = Some("/mnt/hdd/metadata.db");
+        let d = Some("/mnt/ssd/derived");
+        let s = Some("/mnt/ssd/search_index");
+        let c = WebUiOverlapCase::new;
+
+        assert_web_ui_overlap_cases(
+            &[
+                c("./data", None, None, None, None, None, "./data"),
+                c("./data", None, None, None, None, None, "./data/webui"),
+                c("./data", None, None, None, None, None, "."),
+                c("./data", None, None, None, None, None, ".."),
+                c("./data", None, None, None, None, None, "../.."),
+                c("./data", None, None, None, None, None, "./sub/../.."),
+                c("./data", None, None, None, None, None, "/"),
+                c("./data", None, None, None, None, None, "./other/../data/webui"),
+                c("./data", m, None, None, None, None, "/mnt/hdd/metadata.db"),
+                c("./data", m, None, None, None, None, "/mnt/hdd/metadata.db/sub"),
+                c("./data", m, None, None, None, None, "/mnt/hdd"),
+                c("./data", m, None, None, None, None, "/mnt/hdd/metadata.db-wal"),
+                c("./data", m, None, None, None, None, "/mnt/hdd/metadata.db-wal/assets"),
+                c("./data", m, None, None, None, None, "/mnt/hdd/metadata.db-shm"),
+                c("./data", m, None, None, None, None, "/mnt/hdd/metadata.db-journal"),
+                c("./data", None, d, None, None, None, "/mnt/ssd/derived"),
+                c("./data", None, d, None, None, None, "/mnt/ssd/derived/sub"),
+                c("./data", None, d, None, None, None, "/mnt/ssd"),
+                c("./data", None, d, None, None, None, "/mnt/ssd/derived.lock"),
+                c("./data", None, d, None, None, None, "/mnt/ssd/derived.lock/sub"),
+                c("./data", None, None, s, None, None, "/mnt/ssd/search_index"),
+                c("./data", None, None, s, None, None, "/mnt/ssd/search_index/sub"),
+                c("./data", None, None, s, None, None, "/mnt/ssd"),
+                c("./data", None, None, s, None, None, "/mnt/ssd/search_index.lock"),
+                c("./data", None, None, s, None, None, "/mnt/ssd/search_index.lock/sub"),
+            ],
+            &host,
+        );
+
+        for allowed in ["./data2", "../relative/dist"] {
+            let raw = proto::Config {
+                api: Some(proto::ApiConfig {
+                    web_ui_dir: Some(allowed.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                resolve_with_resources(&raw, &host).is_ok(),
+                "expected {allowed} to be allowed beside default ./data"
+            );
+        }
+    }
+
+    #[test]
+    fn web_ui_dir_rejects_cross_subsystem_overlaps_and_allows_sibling_db() {
+        let host = hdd_host();
+        let p = Some("/var/lib/bt/nodes.pb");
+        let u = Some("/run/bt/api.sock");
+        let c = WebUiOverlapCase::new;
+
+        assert_web_ui_overlap_cases(
+            &[
+                c("./data", None, None, None, p, None, "/var/lib/bt/nodes.pb"),
+                c("./data", None, None, None, p, None, "/var/lib/bt/nodes.pb/sub"),
+                c("./data", None, None, None, p, None, "/var/lib/bt"),
+                c("./data", None, None, None, None, u, "/run/bt/api.sock"),
+                c("./data", None, None, None, None, u, "/run/bt/api.sock/sub"),
+                c("./data", None, None, None, None, u, "/run/bt"),
+            ],
+            &host,
+        );
+
+        // ApiListeners::Both overlap rejection
+        let both_overlap = proto::Config {
+            api: Some(proto::ApiConfig {
+                listen_addr: Some("127.0.0.1:8080".to_owned()),
+                listen_unix: Some("/run/bt/api.sock".to_owned()),
+                web_ui_dir: Some("/run/bt".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve_with_resources(&both_overlap, &host),
+            Err(ConfigError::StoragePathConflict { .. })
+        ));
+
+        // Sibling of metadata_db_path (do NOT include metadata_db_path.parent()) is allowed.
+        let sibling_ok = proto::Config {
+            storage: Some(proto::StorageConfig {
+                metadata_db_path: Some("/mnt/hdd/metadata.db".to_owned()),
+                ..Default::default()
+            }),
+            api: Some(proto::ApiConfig {
+                web_ui_dir: Some("/mnt/hdd/webui".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let resolved = resolve_with_resources(&sibling_ok, &host)
+            .expect("sibling web_ui_dir beside metadata_db_path must be allowed");
+        assert!(matches!(
+            resolved.api,
+            ApiConfigResolved::Enabled {
+                web_ui_dir: Some(ref dir),
+                ..
+            } if dir.as_path() == Path::new("/mnt/hdd/webui")
+        ));
+        assert_eq!(
+            resolve_with_resources(&resolved.to_proto(), &ssd_host()).unwrap(),
+            resolved
+        );
+
+        // Enabled vs Disabled node persistence: Enabled blocks custom path; Disabled omits it.
+        let persisted_enabled = proto::Config {
+            dht: Some(proto::DhtConfig {
+                persisted_nodes_path: Some("/var/lib/bt/custom_nodes.pb".to_owned()),
+                ..Default::default()
+            }),
+            api: Some(proto::ApiConfig {
+                web_ui_dir: Some("/var/lib/bt/custom_nodes.pb".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve_with_resources(&persisted_enabled, &host),
+            Err(ConfigError::StoragePathConflict { .. })
+        ));
+
+        let persisted_disabled = resolve_with_resources(
+            &proto::Config {
+                dht: Some(proto::DhtConfig {
+                    disable_node_persistence: true,
+                    ..Default::default()
+                }),
+                api: Some(proto::ApiConfig {
+                    web_ui_dir: Some("/var/lib/bt/custom_nodes.pb".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &host,
+        )
+        .expect("disabled node persistence allows custom path");
+        assert!(!collect_protected_runtime_paths(
+            &persisted_disabled.storage,
+            &persisted_disabled.dht,
+            &persisted_disabled.api,
+        )
+        .iter()
+        .any(|(label, _)| *label == "dht.persisted_nodes_path"));
     }
 }

@@ -2855,6 +2855,7 @@ mod tests {
             }),
             scan_chunk_size: DEFAULT_SCAN_CHUNK_SIZE,
             max_concurrent_searches: DEFAULT_MAX_CONCURRENT_SEARCHES,
+            web_ui_dir: None,
         };
         let both = ApiConfigResolved::Enabled {
             listeners: ApiListeners::Both {
@@ -2866,11 +2867,13 @@ mod tests {
             },
             scan_chunk_size: DEFAULT_SCAN_CHUNK_SIZE,
             max_concurrent_searches: DEFAULT_MAX_CONCURRENT_SEARCHES,
+            web_ui_dir: None,
         };
         let tcp_only = ApiConfigResolved::Enabled {
             listeners: ApiListeners::TcpOnly("127.0.0.1:8080".parse().expect("tcp")),
             scan_chunk_size: DEFAULT_SCAN_CHUNK_SIZE,
             max_concurrent_searches: DEFAULT_MAX_CONCURRENT_SEARCHES,
+            web_ui_dir: None,
         };
 
         // 1. Explicit --socket wins over UnixOnly/Both and XDG_RUNTIME_DIR.
