@@ -1515,122 +1515,16 @@ fn validate_and_resolve_storage_paths(
     };
 
     let norm_data = lexical_normalize(&data_dir);
-    let norm_meta = lexical_normalize(&metadata_db_path);
-    let norm_derived = lexical_normalize(&derived_dir);
-    let norm_search = lexical_normalize(&search_index_dir);
-
-    if norm_meta == norm_derived {
-        return Err(ConfigError::StoragePathConflict {
-            reason: format!(
-                "metadata_db_path ('{}') and derived_dir ('{}') resolve to the same path",
-                metadata_db_path.display(),
-                derived_dir.display()
-            ),
-        });
-    }
-    if norm_meta == norm_data {
-        return Err(ConfigError::StoragePathConflict {
-            reason: format!(
-                "metadata_db_path ('{}') must not equal data_dir ('{}')",
-                metadata_db_path.display(),
-                data_dir.display()
-            ),
-        });
-    }
-    if is_same_or_descendant_normalized(&norm_meta, &norm_derived) {
-        return Err(ConfigError::StoragePathConflict {
-            reason: format!(
-                "metadata_db_path ('{}') must not reside inside derived_dir ('{}')",
-                metadata_db_path.display(),
-                derived_dir.display()
-            ),
-        });
-    }
-    if is_same_or_descendant_normalized(&norm_derived, &norm_meta) {
-        return Err(ConfigError::StoragePathConflict {
-            reason: format!(
-                "derived_dir ('{}') must not reside inside metadata_db_path ('{}')",
-                derived_dir.display(),
-                metadata_db_path.display()
-            ),
-        });
-    }
-
-    validate_search_index_storage_conflicts(
-        &norm_data,
-        &data_dir,
-        &norm_meta,
+    let entries = collect_labeled_runtime_paths(
         &metadata_db_path,
-        &norm_derived,
         &derived_dir,
-        &norm_search,
         &search_index_dir,
-    )?;
+        None,
+        None,
+    );
+    validate_runtime_path_matrix(&norm_data, &data_dir, &entries)?;
 
     Ok((data_dir, metadata_db_path, derived_dir, search_index_dir))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_search_index_storage_conflicts(
-    norm_data: &Path,
-    data_dir: &Path,
-    norm_meta: &Path,
-    metadata_db_path: &Path,
-    norm_derived: &Path,
-    derived_dir: &Path,
-    norm_search: &Path,
-    search_index_dir: &Path,
-) -> Result<(), ConfigError> {
-    let search_lock = lock_sidecar_if_named(norm_search);
-    let derived_lock = lock_sidecar_if_named(norm_derived);
-
-    if norm_search == norm_data || is_same_or_descendant_normalized(norm_data, norm_search) {
-        return Err(ConfigError::StoragePathConflict {
-            reason: format!(
-                "storage.search_index_dir ('{}') conflicts with storage.data_dir ('{}')",
-                search_index_dir.display(),
-                data_dir.display()
-            ),
-        });
-    }
-    if let Some(ref lock) = search_lock
-        && (lock == norm_data || is_same_or_descendant_normalized(norm_data, lock))
-    {
-        return Err(ConfigError::StoragePathConflict {
-            reason: format!(
-                "search_index_dir lock path ('{}') conflicts with storage.data_dir ('{}')",
-                lock.display(),
-                data_dir.display()
-            ),
-        });
-    }
-
-    let mut search_targets: Vec<(PathBuf, &str, PathBuf)> = vec![(
-        norm_search.to_path_buf(),
-        "storage.search_index_dir",
-        search_index_dir.to_path_buf(),
-    )];
-    if let Some(lock) = search_lock {
-        search_targets.push((lock.clone(), "search_index_dir lock path", lock));
-    }
-
-    let mut protected = sqlite_path_and_sidecars(norm_meta, metadata_db_path);
-    protected.push((
-        norm_derived.to_path_buf(),
-        "storage.derived_dir",
-        derived_dir.to_path_buf(),
-    ));
-    if let Some(lock) = derived_lock {
-        protected.push((lock.clone(), "derived_dir lock path", lock));
-    }
-
-    for (s_norm, s_label, s_raw) in &search_targets {
-        for (p_norm, p_label, p_raw) in &protected {
-            check_bidirectional_path_conflict(s_norm, s_label, s_raw, p_norm, p_label, p_raw)?;
-        }
-    }
-
-    Ok(())
 }
 
 fn validate_storage_path_str(raw: &str, field: &'static str) -> Result<(), ConfigError> {
@@ -1699,23 +1593,145 @@ fn lock_sidecar_if_named(norm_dir: &Path) -> Option<PathBuf> {
         .map(|_| append_path_suffix(norm_dir, ".lock"))
 }
 
-fn sqlite_path_and_sidecars(
-    norm_meta: &Path,
-    raw_meta: &Path,
-) -> Vec<(PathBuf, &'static str, PathBuf)> {
-    let mut targets = Vec::with_capacity(4);
-    targets.push((
-        norm_meta.to_path_buf(),
-        "storage.metadata_db_path",
-        raw_meta.to_path_buf(),
-    ));
-    if norm_meta.file_name().is_some() {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimePathGroup {
+    Metadata,
+    Derived,
+    SearchIndex,
+    ApiUnixSocket,
+    DhtPersistedNodes,
+}
+
+struct LabeledRuntimePath {
+    group: RuntimePathGroup,
+    norm: PathBuf,
+    label: &'static str,
+    raw: PathBuf,
+}
+
+fn append_sqlite_path_and_sidecars(out: &mut Vec<LabeledRuntimePath>, raw_meta: &Path) {
+    let norm_meta = lexical_normalize(raw_meta);
+    let has_name = norm_meta.file_name().is_some();
+    out.push(LabeledRuntimePath {
+        group: RuntimePathGroup::Metadata,
+        norm: norm_meta.clone(),
+        label: "storage.metadata_db_path",
+        raw: raw_meta.to_path_buf(),
+    });
+    if has_name {
         for suffix in ["-wal", "-shm", "-journal"] {
-            let sidecar = append_path_suffix(norm_meta, suffix);
-            targets.push((sidecar.clone(), "SQLite sidecar path", sidecar));
+            let sidecar = append_path_suffix(&norm_meta, suffix);
+            out.push(LabeledRuntimePath {
+                group: RuntimePathGroup::Metadata,
+                norm: sidecar.clone(),
+                label: "SQLite sidecar path",
+                raw: sidecar,
+            });
         }
     }
-    targets
+}
+
+fn append_dir_and_lock(
+    out: &mut Vec<LabeledRuntimePath>,
+    group: RuntimePathGroup,
+    dir_label: &'static str,
+    lock_label: &'static str,
+    raw_dir: &Path,
+) {
+    let norm_dir = lexical_normalize(raw_dir);
+    let lock = lock_sidecar_if_named(&norm_dir);
+    out.push(LabeledRuntimePath {
+        group,
+        norm: norm_dir,
+        label: dir_label,
+        raw: raw_dir.to_path_buf(),
+    });
+    if let Some(lock) = lock {
+        out.push(LabeledRuntimePath {
+            group,
+            norm: lock.clone(),
+            label: lock_label,
+            raw: lock,
+        });
+    }
+}
+
+fn collect_labeled_runtime_paths(
+    metadata_db_path: &Path,
+    derived_dir: &Path,
+    search_index_dir: &Path,
+    unix_socket_path: Option<&Path>,
+    persisted_nodes_path: Option<&Path>,
+) -> Vec<LabeledRuntimePath> {
+    let mut out = Vec::with_capacity(10);
+    append_sqlite_path_and_sidecars(&mut out, metadata_db_path);
+    append_dir_and_lock(
+        &mut out,
+        RuntimePathGroup::Derived,
+        "storage.derived_dir",
+        "derived_dir lock path",
+        derived_dir,
+    );
+    append_dir_and_lock(
+        &mut out,
+        RuntimePathGroup::SearchIndex,
+        "storage.search_index_dir",
+        "search_index_dir lock path",
+        search_index_dir,
+    );
+    if let Some(unix_path) = unix_socket_path {
+        out.push(LabeledRuntimePath {
+            group: RuntimePathGroup::ApiUnixSocket,
+            norm: lexical_normalize(unix_path),
+            label: "api.listen_unix",
+            raw: unix_path.to_path_buf(),
+        });
+    }
+    if let Some(persisted_path) = persisted_nodes_path {
+        out.push(LabeledRuntimePath {
+            group: RuntimePathGroup::DhtPersistedNodes,
+            norm: lexical_normalize(persisted_path),
+            label: "dht.persisted_nodes_path",
+            raw: persisted_path.to_path_buf(),
+        });
+    }
+    out
+}
+
+fn validate_runtime_path_matrix(
+    norm_data_dir: &Path,
+    raw_data_dir: &Path,
+    entries: &[LabeledRuntimePath],
+) -> Result<(), ConfigError> {
+    // Directional rule against `storage.data_dir`: runtime paths may live as strict
+    // descendants inside `data_dir`, but must never equal or contain `data_dir`.
+    for entry in entries {
+        if entry.norm == norm_data_dir
+            || is_same_or_descendant_normalized(norm_data_dir, &entry.norm)
+        {
+            return Err(ConfigError::StoragePathConflict {
+                reason: format!(
+                    "{} ('{}') conflicts with storage.data_dir ('{}')",
+                    entry.label,
+                    entry.raw.display(),
+                    raw_data_dir.display()
+                ),
+            });
+        }
+    }
+
+    // Bidirectional disjointness across all distinct subsystem groups.
+    for (idx, a) in entries.iter().enumerate() {
+        for b in &entries[idx + 1..] {
+            if a.group != b.group {
+                check_bidirectional_path_conflict(
+                    &a.norm, a.label, &a.raw, &b.norm, b.label, &b.raw,
+                )?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn check_bidirectional_path_conflict(
@@ -1752,43 +1768,10 @@ fn api_unix_socket_path(api: &ApiConfigResolved) -> Option<&Path> {
     }
 }
 
-fn append_core_storage_and_socket_paths(
-    out: &mut Vec<(PathBuf, &'static str, PathBuf)>,
-    storage: &StorageConfigResolved,
-    unix_socket_path: Option<&Path>,
-) {
-    let norm_meta = lexical_normalize(&storage.metadata_db_path);
-    let norm_derived = lexical_normalize(&storage.derived_dir);
-    let derived_lock = lock_sidecar_if_named(&norm_derived);
-    let norm_search = lexical_normalize(&storage.search_index_dir);
-    let search_lock = lock_sidecar_if_named(&norm_search);
-
-    out.extend(sqlite_path_and_sidecars(
-        &norm_meta,
-        &storage.metadata_db_path,
-    ));
-    out.push((
-        norm_derived,
-        "storage.derived_dir",
-        storage.derived_dir.clone(),
-    ));
-    if let Some(lock) = derived_lock {
-        out.push((lock.clone(), "derived_dir lock path", lock));
-    }
-    out.push((
-        norm_search,
-        "storage.search_index_dir",
-        storage.search_index_dir.clone(),
-    ));
-    if let Some(lock) = search_lock {
-        out.push((lock.clone(), "search_index_dir lock path", lock));
-    }
-    if let Some(unix_path) = unix_socket_path {
-        out.push((
-            lexical_normalize(unix_path),
-            "api.listen_unix",
-            unix_path.to_path_buf(),
-        ));
+fn dht_persisted_nodes_path(dht: &DhtConfigResolved) -> Option<&Path> {
+    match &dht.node_persistence {
+        NodePersistenceConfig::Enabled { path, .. } => Some(path.as_path()),
+        NodePersistenceConfig::Disabled => None,
     }
 }
 
@@ -1801,16 +1784,17 @@ pub fn collect_protected_runtime_paths(
     dht: &DhtConfigResolved,
     api: &ApiConfigResolved,
 ) -> Vec<(&'static str, PathBuf)> {
-    let mut core = Vec::with_capacity(9);
-    append_core_storage_and_socket_paths(&mut core, storage, api_unix_socket_path(api));
-
-    let mut paths = Vec::with_capacity(core.len() + 2);
+    let entries = collect_labeled_runtime_paths(
+        &storage.metadata_db_path,
+        &storage.derived_dir,
+        &storage.search_index_dir,
+        api_unix_socket_path(api),
+        dht_persisted_nodes_path(dht),
+    );
+    let mut paths = Vec::with_capacity(entries.len() + 1);
     paths.push(("storage.data_dir", storage.data_dir.clone()));
-    for (_norm, label, raw) in core {
-        paths.push((label, raw));
-    }
-    if let NodePersistenceConfig::Enabled { path, .. } = &dht.node_persistence {
-        paths.push(("dht.persisted_nodes_path", path.clone()));
+    for entry in entries {
+        paths.push((entry.label, entry.raw));
     }
     paths
 }
@@ -1848,78 +1832,15 @@ fn validate_cross_subsystem_paths(
     dht: &DhtConfigResolved,
     api: &ApiConfigResolved,
 ) -> Result<(), ConfigError> {
-    let norm_search = lexical_normalize(&storage.search_index_dir);
-    let search_lock = lock_sidecar_if_named(&norm_search);
-    let unix_socket_path = api_unix_socket_path(api);
-
-    if let Some(unix_path) = unix_socket_path {
-        let norm_unix = lexical_normalize(unix_path);
-        check_bidirectional_path_conflict(
-            &norm_search,
-            "storage.search_index_dir",
-            &storage.search_index_dir,
-            &norm_unix,
-            "api.listen_unix",
-            unix_path,
-        )?;
-        if let Some(ref lock) = search_lock {
-            check_bidirectional_path_conflict(
-                lock,
-                "search_index_dir lock path",
-                lock,
-                &norm_unix,
-                "api.listen_unix",
-                unix_path,
-            )?;
-        }
-    }
-
-    let NodePersistenceConfig::Enabled {
-        path: persisted_path,
-        ..
-    } = &dht.node_persistence
-    else {
-        return Ok(());
-    };
-
-    validate_persisted_nodes_conflicts(storage, persisted_path, unix_socket_path)
-}
-
-fn validate_persisted_nodes_conflicts(
-    storage: &StorageConfigResolved,
-    persisted_path: &Path,
-    unix_socket_path: Option<&Path>,
-) -> Result<(), ConfigError> {
-    let norm_persisted = lexical_normalize(persisted_path);
-    let norm_data_dir = lexical_normalize(&storage.data_dir);
-
-    if norm_persisted == norm_data_dir
-        || is_same_or_descendant_normalized(&norm_data_dir, &norm_persisted)
-    {
-        return Err(ConfigError::StoragePathConflict {
-            reason: format!(
-                "dht.persisted_nodes_path ('{}') conflicts with storage.data_dir ('{}')",
-                persisted_path.display(),
-                storage.data_dir.display()
-            ),
-        });
-    }
-
-    let mut protected = Vec::with_capacity(9);
-    append_core_storage_and_socket_paths(&mut protected, storage, unix_socket_path);
-
-    for (target_norm, target_label, target_raw) in &protected {
-        check_bidirectional_path_conflict(
-            &norm_persisted,
-            "dht.persisted_nodes_path",
-            persisted_path,
-            target_norm,
-            target_label,
-            target_raw,
-        )?;
-    }
-
-    Ok(())
+    let norm_data = lexical_normalize(&storage.data_dir);
+    let entries = collect_labeled_runtime_paths(
+        &storage.metadata_db_path,
+        &storage.derived_dir,
+        &storage.search_index_dir,
+        api_unix_socket_path(api),
+        dht_persisted_nodes_path(dht),
+    );
+    validate_runtime_path_matrix(&norm_data, &storage.data_dir, &entries)
 }
 
 fn resolve_storage(
@@ -5447,5 +5368,167 @@ mod tests {
         )
         .iter()
         .any(|(label, _)| *label == "dht.persisted_nodes_path"));
+    }
+
+    #[test]
+    fn pairwise_conflict_matrix_accepts_unix_socket_in_data_dir_and_rejects_data_and_lock_overlaps() {
+        let host = hdd_host();
+
+        // 1. Strict descendant `api.listen_unix` inside default `./data` is accepted.
+        for listen_addr in [None, Some("127.0.0.1:8080")] {
+            let ok_raw = proto::Config {
+                api: Some(proto::ApiConfig {
+                    listen_addr: listen_addr.map(str::to_owned),
+                    listen_unix: Some("./data/api.sock".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                resolve_with_resources(&ok_raw, &host).is_ok(),
+                "expected ./data/api.sock under ./data to be accepted (listen_addr={listen_addr:?})"
+            );
+        }
+
+        // 2. `api.listen_unix == data_dir` and `data_dir` inside `api.listen_unix` are rejected.
+        for (data_dir, listen_unix) in [("./data", "./data"), ("./data/sub", "./data")] {
+            let raw = proto::Config {
+                storage: Some(proto::StorageConfig {
+                    data_dir: Some(data_dir.to_owned()),
+                    ..Default::default()
+                }),
+                api: Some(proto::ApiConfig {
+                    listen_unix: Some(listen_unix.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_with_resources(&raw, &host),
+                    Err(ConfigError::StoragePathConflict { .. })
+                ),
+                "expected StoragePathConflict for data_dir={data_dir}, listen_unix={listen_unix}"
+            );
+        }
+
+        // 3. `derived_dir == data_dir` (and inverted nesting) fail even when meta & search are elsewhere.
+        for (data_dir, derived_dir) in [("./data", "./data"), ("./data/sub", "./data")] {
+            let raw = proto::Config {
+                storage: Some(proto::StorageConfig {
+                    data_dir: Some(data_dir.to_owned()),
+                    metadata_db_path: Some("/mnt/hdd/metadata.db".to_owned()),
+                    derived_dir: Some(derived_dir.to_owned()),
+                    search_index_dir: Some("/mnt/idx/search".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(matches!(
+                resolve_storage_paths(&raw),
+                Err(ConfigError::StoragePathConflict { .. })
+            ));
+            assert!(matches!(
+                resolve_with_resources(&raw, &host),
+                Err(ConfigError::StoragePathConflict { .. })
+            ));
+        }
+
+        // 4. `metadata_db_path` (and `-wal` sidecar) colliding with `derived_dir` or `<derived_dir>.lock`.
+        for (meta, derived) in [
+            ("./data/derived.lock", "./data/derived"),
+            ("./data/derived.lock/metadata.db", "./data/derived"),
+            ("./data/foo", "./data/foo-wal"),
+            ("./data/foo", "./data/foo-wal/derived"),
+            ("./data/foo-wal.lock", "./data/foo-wal"),
+        ] {
+            let raw = proto::Config {
+                storage: Some(proto::StorageConfig {
+                    metadata_db_path: Some(meta.to_owned()),
+                    derived_dir: Some(derived.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_storage_paths(&raw),
+                    Err(ConfigError::StoragePathConflict { .. })
+                ),
+                "expected conflict in resolve_storage_paths for meta={meta}, derived={derived}"
+            );
+            assert!(matches!(
+                resolve_with_resources(&raw, &host),
+                Err(ConfigError::StoragePathConflict { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn pairwise_conflict_matrix_rejects_all_api_unix_socket_cross_subsystem_overlaps() {
+        let host = hdd_host();
+
+        let cases = [
+            // `derived_dir` equal, descendant, ancestor
+            ("/mnt/ssd/derived", "/mnt/ssd/derived/api.sock", true),
+            ("/mnt/ssd/derived", "/mnt/ssd/derived", true),
+            ("/mnt/ssd/wrap/derived", "/mnt/ssd/wrap", true),
+            // `derived_dir.lock` equal, descendant, ancestor
+            ("/mnt/ssd/derived", "/mnt/ssd/derived.lock", true),
+            ("/mnt/ssd/derived", "/mnt/ssd/derived.lock/api.sock", true),
+            ("/mnt/ssd/lockwrap/derived", "/mnt/ssd/lockwrap", true),
+            // `metadata_db_path` equal, descendant, ancestor
+            ("/mnt/ssd/derived", "/mnt/hdd/sub/metadata.db", true),
+            ("/mnt/ssd/derived", "/mnt/hdd/sub/metadata.db/api.sock", true),
+            ("/mnt/ssd/derived", "/mnt/hdd/sub", true),
+            // SQLite sidecars `-wal`, `-shm`, `-journal` equal, descendant
+            ("/mnt/ssd/derived", "/mnt/hdd/sub/metadata.db-wal", true),
+            ("/mnt/ssd/derived", "/mnt/hdd/sub/metadata.db-wal/api.sock", true),
+            ("/mnt/ssd/derived", "/mnt/hdd/sub/metadata.db-shm", true),
+            ("/mnt/ssd/derived", "/mnt/hdd/sub/metadata.db-journal", true),
+            // `search_index_dir` & `.lock` equal, descendant, ancestor
+            ("/mnt/ssd/derived", "/mnt/idx/sub/search", true),
+            ("/mnt/ssd/derived", "/mnt/idx/sub/search/api.sock", true),
+            ("/mnt/ssd/derived", "/mnt/idx/sub", true),
+            ("/mnt/ssd/derived", "/mnt/idx/sub/search.lock", true),
+            ("/mnt/ssd/derived", "/mnt/idx/sub/search.lock/api.sock", true),
+            // `dht.persisted_nodes_path` equal, descendant, ancestor
+            ("/mnt/ssd/derived", "/var/lib/bt/nodes.pb", false),
+            ("/mnt/ssd/derived", "/var/lib/bt/nodes.pb/api.sock", false),
+            ("/mnt/ssd/derived", "/var/lib/bt", false),
+        ];
+
+        for (derived_dir, listen_unix, disable_persist) in cases {
+            let raw = proto::Config {
+                storage: Some(proto::StorageConfig {
+                    data_dir: Some("./data".to_owned()),
+                    metadata_db_path: Some("/mnt/hdd/sub/metadata.db".to_owned()),
+                    derived_dir: Some(derived_dir.to_owned()),
+                    search_index_dir: Some("/mnt/idx/sub/search".to_owned()),
+                    ..Default::default()
+                }),
+                dht: Some(proto::DhtConfig {
+                    disable_node_persistence: disable_persist,
+                    persisted_nodes_path: if disable_persist {
+                        None
+                    } else {
+                        Some("/var/lib/bt/nodes.pb".to_owned())
+                    },
+                    ..Default::default()
+                }),
+                api: Some(proto::ApiConfig {
+                    listen_unix: Some(listen_unix.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_with_resources(&raw, &host),
+                    Err(ConfigError::StoragePathConflict { .. })
+                ),
+                "expected StoragePathConflict for derived={derived_dir}, listen_unix={listen_unix}, disable_persist={disable_persist}"
+            );
+        }
     }
 }
