@@ -4,10 +4,15 @@
 
 `btindexer serve` (and `btindexer serve --search-only`) exposes an `axum` HTTP API on TCP (`api.listen_addr`, default `127.0.0.1:8080`), Unix domain socket (`api.listen_unix`, default mode `0o600`), or both simultaneously.
 
+When `api.web_ui_dir` is configured or `--web-ui-dir <PATH>` is passed to `btindexer serve`, static WebUI assets are served on `/` alongside the API with zero new API endpoints (`/v1`, `/v1/`, and unknown `/v1/{*rest}` paths always return JSON `404` `ApiErrorDto`).
+
 Every HTTP response includes these security headers:
 
 - `X-Content-Type-Options: nosniff`
-- `Cache-Control: no-store`
+- `Referrer-Policy: no-referrer`
+- `Content-Security-Policy` on `text/html` and `image/svg+xml` responses (including `304 Not Modified`):
+  `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`
+- `Cache-Control: public, max-age=31536000, immutable` on successful or `304 Not Modified` non-HTML responses under `/assets/*`; `Cache-Control: no-store` everywhere else (including HTML, API endpoints, `/metrics`, `/healthz`, and error responses).
 
 ### Error Payload (`ApiErrorDto`)
 
@@ -123,8 +128,8 @@ Invalid `search` queries and invalid `lookup` hashes always fail fast with exit 
 
 | Command | Mode / Locking | Description |
 | --- | --- | --- |
-| `btindexer serve` | Holds `<derived_dir>.lock` and (if enabled) `<search_index_dir>.lock` | Runs DHT crawler, `TorrentStore`, background `SearchIndexerTask`, and HTTP/UDS API. |
-| `btindexer serve --search-only` | Read-only SQLite WAL + lock-free `search_index/` + holds `<derived_dir>.lock` | Serves `O(1)` `/v1/torrents/{hash}`, `/v1/search` (all modes), `/v1/stats`, `/metrics`, and `/healthz` from existing `metadata.db`, `derived/`, and `search_index/` (when enabled) without binding DHT/uTP sockets or acquiring `<search_index_dir>.lock`. Aborts fast (exit `1`) if `metadata.db`, `derived/`, or enabled `search_index/` is missing/incompatible or if `<derived_dir>.lock` is held; fails with exit `2` if `api.disable_api` is `true`. |
+| `btindexer serve [--web-ui-dir <PATH>]` | Holds `<derived_dir>.lock` and (if enabled) `<search_index_dir>.lock` | Runs DHT crawler, `TorrentStore`, background `SearchIndexerTask`, and HTTP/UDS API (plus optional static WebUI on `/` when `api.web_ui_dir` or `--web-ui-dir` is set; `--web-ui-dir` overrides `api.web_ui_dir`). |
+| `btindexer serve --search-only [--web-ui-dir <PATH>]` | Read-only SQLite WAL + lock-free `search_index/` + holds `<derived_dir>.lock` | Serves `O(1)` `/v1/torrents/{hash}`, `/v1/search` (all modes), `/v1/stats`, `/metrics`, `/healthz`, and optional static WebUI on `/` from existing `metadata.db`, `derived/`, and `search_index/` (when enabled) without binding DHT/uTP sockets or acquiring `<search_index_dir>.lock`. Aborts fast (exit `1`) if `web_ui_dir` is invalid/missing/unreadable/overlapping or if `metadata.db`, `derived/`, or enabled `search_index/` is missing/incompatible or `<derived_dir>.lock` is held; fails with exit `2` if `api.disable_api` is `true` or `--web-ui-dir` is malformed/overlapping. |
 | `btindexer search <QUERY>` | Online UDS (default) or `--offline` concurrent SQLite WAL + lock-free `search_index/` | Searches indexed torrents (`--mode stream\|ranked\|linear`, default `stream`, `--include-files`, `--limit <N>`, `--format text\|ndjson`, `--socket <PATH>`, `--offline`). Concurrent `--offline --mode stream\|ranked` reads work without acquiring `<search_index_dir>.lock` even while `btindexer serve` is running. |
 | `btindexer lookup <HASH>` | Online UDS (default) or `--offline` (`<derived_dir>.lock`) | Looks up 40-hex v1 or 64-hex v2 hash (`--format text\|json`, `--socket <PATH>`, `--offline`). In `--offline` mode, fails with exit `1` if `serve` holds `<derived_dir>.lock`. |
 | `btindexer stats` | Online UDS (default) or `--offline` SQLite + lock/index check | Prints server, store, search index, and (online daemon) DHT/metainfo/crawler stats (`--format text\|json`, `--socket <PATH>`, `--offline`). |
@@ -137,8 +142,8 @@ Invalid `search` queries and invalid `lookup` hashes always fail fast with exit 
 ### `btindexer`
 
 - **`0`**: Success, downstream stdout `BrokenPipe` (e.g., `btindexer search ... | head -n 1`), or clean `SIGINT`/`SIGTERM` shutdown of `serve` / `rebuild-search`.
-- **`1`**: Runtime/I/O/storage/search/DHT/API/UDS-client/shutdown-durability errors, unreachable UDS in online mode, `SearchIndexDisabled`, lock contention or missing `derived/` / `search_index/` on `serve --search-only` / `lookup --offline` / `rebuild-derived` / `rebuild-search`, or `lookup` torrent not found.
-- **`2`**: Invalid or conflicting CLI flags (`clap` errors, `--offline --socket`, empty/NUL `--socket`, missing UDS config in online mode, `serve --search-only` with `api.disable_api: true`, or `rebuild-search` with `search.disable_search_index: true`), config discovery/load/validation errors, invalid `search` query syntax, unindexable/over-complex indexed queries, `ranked` limit exceeding `search.max_ranked_limit` (matching both offline and online HTTP `400`), or invalid `lookup` hash length/hex.
+- **`1`**: Runtime/I/O/storage/search/DHT/API/UDS-client/shutdown-durability errors, unreachable UDS in online mode, `SearchIndexDisabled`, invalid/missing/unreadable/symlink-overlapping `web_ui_dir` (missing directory, missing/non-regular `index.html`, or canonical overlap with runtime storage/socket paths—fails fast before binding listeners or opening storage), lock contention or missing `derived/` / `search_index/` on `serve --search-only` / `lookup --offline` / `rebuild-derived` / `rebuild-search`, or `lookup` torrent not found.
+- **`2`**: Invalid or conflicting CLI flags (`clap` errors, `--offline --socket`, empty/NUL `--socket`, missing UDS config in online mode, empty/whitespace/NUL or lexically overlapping `--web-ui-dir`, `--web-ui-dir` or `serve --search-only` with `api.disable_api: true`, or `rebuild-search` with `search.disable_search_index: true`), config discovery/load/validation errors, invalid `search` query syntax, unindexable/over-complex indexed queries, `ranked` limit exceeding `search.max_ranked_limit` (matching both offline and online HTTP `400`), or invalid `lookup` hash length/hex.
 
 ### `btindexer-import-bitmagnet`
 

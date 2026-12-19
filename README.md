@@ -20,7 +20,8 @@
 | [`bt-metainfo`](crates/bt-metainfo) | BEP 9 / BEP 10 metadata assembly and hedged TCP/uTP peer fetching with per-IP rate limiting. |
 | [`bt-crawler`](crates/bt-crawler) | Async bounded-channel crawling pipeline (`find_node`, BEP 51 `sample_infohashes`, triage batching, `get_peers`, fetch, persist). |
 | [`bt-search`](crates/bt-search) | Boolean query parser, multilingual `NFKC_Casefold`/Mode-A tokenizer, Tantivy index/indexer (`IndexedStream`/`IndexedRanked`), and `LinearScanEngine` fallback. |
-| [`btindexer`](crates/btindexer) | Main daemon and UDS/offline CLI binary, JSON/NDJSON/text DTOs, and TCP/UDS `axum` HTTP API server. |
+| [`btindexer`](crates/btindexer) | Main daemon and UDS/offline CLI binary, JSON/NDJSON/text DTOs, TCP/UDS `axum` HTTP API server, and optional static WebUI serving. |
+| [`webui`](webui) | Optional React + TypeScript + Vite local Search WebUI bundled at `/usr/share/btindexer/webui` in container images. |
 | [`btindexer-import-bitmagnet`](crates/btindexer-import-bitmagnet) | Isolated PostgreSQL-to-`btindexer` importer binary keeping `btindexer` free of PostgreSQL dependencies. |
 | [`btindexer-e2e`](crates/btindexer-e2e) | Isolated Podman fake-public peer network end-to-end test suite and container definitions. |
 
@@ -37,6 +38,9 @@ cargo build --release -p btindexer
 
 # Start the DHT crawler and HTTP/UDS API (defaults: ./data and 127.0.0.1:8080, or discovered config)
 ./target/release/btindexer serve
+
+# Optionally serve the built Search WebUI on http://127.0.0.1:8080/ (after building webui/)
+./target/release/btindexer serve --web-ui-dir ./webui/dist
 
 # Query the running daemon over its Unix domain socket (default online mode)
 ./target/release/btindexer stats
@@ -61,6 +65,10 @@ podman exec btindexer btindexer lookup 0123456789abcdef0123456789abcdef01234567
 ```sh
 # Workspace unit and integration tests (offline)
 cargo test --workspace
+
+# Optional Search WebUI frontend checks and build via Podman (Node 22)
+podman run --rm -v "$PWD/webui:/webui:z" -w /webui docker.io/library/node:22-slim \
+  sh -lc 'npm ci && npm run typecheck && npm test && npm run build'
 
 # Opt-in Podman fake-public network end-to-end test (requires Podman + Netavark)
 cargo test -p btindexer-e2e --test podman_network -- --ignored --nocapture

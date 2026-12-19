@@ -1140,10 +1140,13 @@ fn static_containerfile_and_containerignore_are_valid() {
         "Containerfile must not reference external BuildKit syntax frontends"
     );
     for required in [
+        "AS webui-builder",
         "AS builder",
         "AS runtime-base",
         "AS host-runtime",
         "AS runtime",
+        "/usr/share/btindexer/webui",
+        "test -r /usr/share/btindexer/webui/index.html",
         "STOPSIGNAL SIGTERM",
         "USER btindexer:btindexer",
         "ARG HOST_BIN=target/release/btindexer",
@@ -1154,6 +1157,23 @@ fn static_containerfile_and_containerignore_are_valid() {
             "Containerfile missing required directive: {required}"
         );
     }
+    let copy_webui_idx = containerfile
+        .find("COPY --from=webui-builder")
+        .expect("Containerfile missing COPY --from=webui-builder");
+    let user_idx = containerfile
+        .find("USER btindexer:btindexer")
+        .expect("Containerfile missing USER btindexer:btindexer");
+    let test_readable_idx = containerfile
+        .find("test -r /usr/share/btindexer/webui/index.html")
+        .expect("Containerfile missing readability check");
+    assert!(
+        copy_webui_idx < user_idx,
+        "COPY --from=webui-builder must appear before USER btindexer:btindexer"
+    );
+    assert!(
+        user_idx < test_readable_idx,
+        "test -r /usr/share/btindexer/webui/index.html must appear after USER btindexer:btindexer"
+    );
 
     let containerignore = read_utf8_bom_free_lf(&root.join(".containerignore"), ".containerignore");
     let lines: Vec<&str> = containerignore.lines().collect();
@@ -1170,6 +1190,9 @@ fn static_containerfile_and_containerignore_are_valid() {
         "**/*.db-shm",
         "**/*.sock",
         "**/dht_nodes.pb",
+        "webui/node_modules/",
+        "webui/dist/",
+        "webui/coverage/",
     ] {
         assert!(
             lines.contains(&expected_line),

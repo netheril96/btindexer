@@ -12,3 +12,6 @@ target/release/*
 **/*.db-shm
 **/*.sock
 **/dht_nodes.pb
+webui/node_modules/
+webui/dist/
+webui/coverage/

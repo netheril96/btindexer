@@ -60,6 +60,7 @@ podman build --target host-runtime -t localhost/btindexer:latest .
 ```
 
 - **`host-runtime` ABI requirement:** The `runtime-base` stage uses `docker.io/library/debian:trixie-slim` (glibc `2.41`). Building with `--target host-runtime` requires a host binary dynamically linked against a compatible glibc (`<= 2.41`) and matching target architecture; `RUN /usr/local/bin/btindexer --version` verifies compatibility at image build time.
+- **Bundled Search WebUI assets:** Both `runtime` and `host-runtime` inherit the `webui-builder` stage output at `/usr/share/btindexer/webui` (readable by UID/GID `10001`, verified at build time via `test -r /usr/share/btindexer/webui/index.html`).
 
 ### Installing the Rootless Quadlet Service
 
@@ -106,6 +107,17 @@ curl -fsS --unix-socket "$XDG_RUNTIME_DIR/btindexer/api.sock" \
 ```
 
 - Because [deploy/btindexer.textproto](../deploy/btindexer.textproto) uses the container path `storage.data_dir: "/var/lib/btindexer"`, host-side `btindexer` commands without `--socket` or `--offline` resolve `/run/btindexer/api.sock` from `~/.config/btindexer/btindexer.textproto` unless overridden; pass `--socket "$XDG_RUNTIME_DIR/btindexer/api.sock"` for host-side online queries against the container, or pass a host config pointing `storage.data_dir` to `~/.local/state/btindexer` for host-side `--offline` reads (state files in `~/.local/state/btindexer` keep your host UID/GID thanks to `UserNS=keep-id`).
+
+### Optional Local Search WebUI (`webui/`)
+
+The starter Quadlet config ([deploy/btindexer.textproto](../deploy/btindexer.textproto)) leaves `api.web_ui_dir` unset and binds only the Unix domain socket (`api.listen_unix: "/run/btindexer/api.sock"` with no `api.listen_addr`) to avoid exposing an unauthenticated HTTP server on host/LAN interfaces. To enable the bundled browser UI in your container config (`~/.config/btindexer/btindexer.textproto`), add `web_ui_dir: "/usr/share/btindexer/webui"` inside `api { ... }` **and** either add `listen_addr: "127.0.0.1:8080"` or point a local reverse proxy at `$XDG_RUNTIME_DIR/btindexer/api.sock` (`/run/btindexer/api.sock`).
+
+To type-check, test, or build `webui/` locally in an isolated Node 22 container without installing Node on the host:
+
+```sh
+podman run --rm -v "$PWD/webui:/webui:z" -w /webui docker.io/library/node:22-slim \
+  sh -lc 'npm ci && npm run typecheck && npm test && npm run build'
+```
 
 ### Cgroup Limits & SELinux Labels
 

@@ -1,5 +1,17 @@
 ARG BASE_IMAGE=docker.io/library/debian:trixie-slim
 ARG RUST_IMAGE=docker.io/library/rust:1.100-slim-trixie
+ARG NODE_IMAGE=docker.io/library/node:22-slim
+
+# ------------------------------------------------------------------------------
+# Build Stage: Compile `webui` static SPA bundle on Node 22 Slim
+# ------------------------------------------------------------------------------
+FROM ${NODE_IMAGE} AS webui-builder
+
+WORKDIR /webui
+COPY webui/package.json webui/package-lock.json ./
+RUN npm ci
+COPY webui ./
+RUN npm run build && chmod -R a+rX /webui/dist
 
 # ------------------------------------------------------------------------------
 # Build Stage: Compile `btindexer` from source on Debian Trixie + Rust 1.100
@@ -36,8 +48,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && mkdir -p /var/lib/btindexer /etc/btindexer /run/btindexer \
     && chown -R btindexer:btindexer /var/lib/btindexer /run/btindexer
 
+COPY --from=webui-builder /webui/dist /usr/share/btindexer/webui
+
 WORKDIR /var/lib/btindexer
 USER btindexer:btindexer
+RUN test -r /usr/share/btindexer/webui/index.html
 STOPSIGNAL SIGTERM
 
 ENTRYPOINT ["/usr/local/bin/btindexer"]

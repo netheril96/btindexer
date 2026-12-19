@@ -127,6 +127,8 @@ api {
   unix_socket_mode: 384            # 0o600 in decimal (allowed: 0o001..=0o777)
   scan_chunk_size: 4096
   max_concurrent_searches: 8
+  # Optional static WebUI directory (unset by default):
+  # web_ui_dir: "/usr/share/btindexer/webui"
 }
 
 logging {
@@ -170,7 +172,7 @@ search {
   - `dht.listen_ipv4` / `dht.listen_ipv6`: `0.0.0.0:33337` / `[::]:33337`.
   - `dht.bootstrap_nodes` (when omitted): `router.bittorrent.com:6881`, `dht.transmissionbt.com:6881`, `router.utorrent.com:6881`, `dht.libtorrent.org:25401`.
   - `dht.max_persisted_nodes_per_family`: `min(max_nodes_per_family, 2000)` (hard cap `65536`).
-  - `api.listen_addr`: `127.0.0.1:8080` when both `listen_addr` and `listen_unix` are omitted; `api.unix_socket_mode`: `0o600` (`384`).
+  - `api.listen_addr`: `127.0.0.1:8080` when both `listen_addr` and `listen_unix` are omitted; `api.unix_socket_mode`: `0o600` (`384`); `api.web_ui_dir`: unset by default (static WebUI disabled).
 
 ## Fail-Fast Validation Rules
 
@@ -179,13 +181,14 @@ search {
   - `metainfo.disable_tcp` and `metainfo.disable_utp` cannot both be `true`.
   - `dht.disable_default_bootstrap_nodes: true` fails if `dht.bootstrap_nodes` is empty.
   - `dht.disable_node_persistence: true` rejects setting `dht.persisted_nodes_path` or `dht.max_persisted_nodes_per_family`.
-  - `api.disable_api: true` rejects setting any other `api.*` field (`listen_addr`, `listen_unix`, `unix_socket_mode`, `scan_chunk_size`, `max_concurrent_searches`).
+  - `api.disable_api: true` rejects setting any other `api.*` field (`listen_addr`, `listen_unix`, `unix_socket_mode`, `scan_chunk_size`, `max_concurrent_searches`, `web_ui_dir`).
   - `search.disable_search_index: true` rejects setting any other `search.*` tuning field.
 - **Bounds & endpoints:**
   - `dht.listen_ipv4` / `listen_ipv6` reject port `0`, and `listen_ipv6` rejects IPv4-mapped IPv6 (`::ffff:x.x.x.x`).
   - `api.listen_unix` must be non-empty, contain no NUL bytes, not end with `/`, and fit within the `107`-byte Linux `sockaddr_un.sun_path` limit; `api.unix_socket_mode` requires `api.listen_unix` and must be in `0o001..=0o777`.
+  - `api.web_ui_dir` (when set) must be non-empty, non-whitespace-only, and free of interior NUL bytes. At `serve` startup (before binding listeners or opening storage), `btindexer` additionally verifies the directory exists, is readable, contains a readable regular `index.html`, and does not overlap any protected runtime path after symlink canonicalization.
   - Cross-field bounds: `dht.k_bucket_size <= dht.max_nodes_per_family`, `metainfo.hedged_peers_in_flight <= metainfo.max_peers_per_torrent`, `failed_hash_backoff.initial_delay_secs <= max_delay_secs` (`multiplier >= 1.0`), `search.default_ranked_limit <= search.max_ranked_limit` (`name_boost` finite in `(0.0, 100.0]`).
-- **Lexical path conflict checks:** Rejects overlapping/identical paths (including bidirectional descendant containment) among `data_dir`, `metadata_db_path` (and its `-wal`/`-shm`/`-journal` sidecars), `derived_dir` (and `<derived_dir>.lock`), `search_index_dir` (and `<search_index_dir>.lock`), `dht.persisted_nodes_path`, and `api.listen_unix`.
+- **Lexical path conflict checks:** Rejects overlapping/identical paths (including bidirectional descendant containment) among `data_dir`, `metadata_db_path` (and its `-wal`/`-shm`/`-journal` sidecars), `derived_dir` (and `<derived_dir>.lock`), `search_index_dir` (and `<search_index_dir>.lock`), `dht.persisted_nodes_path`, and `api.listen_unix`. When `api.web_ui_dir` is set, it is likewise rejected if it equals, contains, or sits inside any of those protected runtime paths (while allowing siblings beside `metadata_db_path`, such as `/mnt/hdd/webui` alongside `/mnt/hdd/metadata.db`).
 
 ## Related
 
