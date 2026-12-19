@@ -3,6 +3,7 @@ import {
   isAbortError,
   isSafeMagnetUri,
   isValidInfoHash,
+  isValidTorrentId,
   parseApiErrorDto,
   parseHttpErrorResponse,
   parseLimitInput,
@@ -51,6 +52,30 @@ describe("parseLimitInput", () => {
     expect(parseLimitInput("1e5")).toBeNull();
     expect(parseLimitInput("12.5")).toBeNull();
     expect(parseLimitInput("9007199254740992")).toBeNull(); // MAX_SAFE_INTEGER + 1
+  });
+});
+
+describe("isValidTorrentId", () => {
+  it("accepts positive safe integers from 1 through Number.MAX_SAFE_INTEGER", () => {
+    expect(isValidTorrentId(1)).toBe(true);
+    expect(isValidTorrentId(42)).toBe(true);
+    expect(isValidTorrentId(Number.MAX_SAFE_INTEGER)).toBe(true);
+  });
+
+  it("rejects zero, negative, fractional, non-finite, unsafe integers, and non-numbers", () => {
+    expect(isValidTorrentId(0)).toBe(false);
+    expect(isValidTorrentId(-1)).toBe(false);
+    expect(isValidTorrentId(1.5)).toBe(false);
+    expect(isValidTorrentId(Number.NaN)).toBe(false);
+    expect(isValidTorrentId(Number.POSITIVE_INFINITY)).toBe(false);
+    expect(isValidTorrentId(Number.NEGATIVE_INFINITY)).toBe(false);
+    expect(isValidTorrentId(Number.MAX_SAFE_INTEGER + 1)).toBe(false);
+    expect(isValidTorrentId("1")).toBe(false);
+    expect(isValidTorrentId(null)).toBe(false);
+    expect(isValidTorrentId(undefined)).toBe(false);
+    expect(isValidTorrentId(true)).toBe(false);
+    expect(isValidTorrentId(1n)).toBe(false);
+    expect(isValidTorrentId({})).toBe(false);
   });
 });
 
@@ -144,6 +169,14 @@ describe("parseTorrentDto & parseNdjsonLine", () => {
     const parsed = parseTorrentDto(JSON.parse(jsonWithHugeU64));
     expect(parsed).not.toBeNull();
     expect(parsed?.total_size).toBe(18446744073709551616);
+
+    // Unlike total_size, id must be a positive safe integer (>= 1, <= MAX_SAFE_INTEGER).
+    expect(parseTorrentDto(makeValidPayload({ id: 0 }))).toBeNull();
+    const jsonWithUnsafeId = JSON.stringify(makeValidPayload()).replace(
+      '"id":42',
+      '"id":9007199254740992',
+    );
+    expect(parseTorrentDto(JSON.parse(jsonWithUnsafeId))).toBeNull();
 
     expect(parseTorrentDto(makeValidPayload({ total_size: -1 }))).toBeNull();
     expect(parseTorrentDto(makeValidPayload({ total_size: 1.5 }))).toBeNull();

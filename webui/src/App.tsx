@@ -8,8 +8,13 @@ import {
   useState,
 } from "react";
 import { streamSearch } from "./api/searchStream";
-import { DetailCache, fetchTorrentDetail, primaryLookupHash } from "./api/torrentLookup";
-import type { FetchLike, SearchRequestParams, TorrentDto } from "./api/types";
+import { DetailCache, fetchTorrentDetailById } from "./api/torrentLookup";
+import {
+  type FetchLike,
+  type SearchRequestParams,
+  type TorrentDto,
+  isValidTorrentId,
+} from "./api/types";
 import { DetailsPane } from "./components/DetailsPane";
 import { ResultListPane } from "./components/ResultListPane";
 import {
@@ -148,23 +153,22 @@ export function App({
         return;
       }
 
-      const hash = primaryLookupHash(torrent);
-      if (hash === null) {
+      if (!isValidTorrentId(torrent.id)) {
         setDetailState({
           kind: "error",
-          hash: "",
-          error: { error: "No valid info-hash available", code: "invalid_infohash" },
+          torrentId: torrent.id,
+          error: { error: "Invalid torrent ID", code: "invalid_torrent_id" },
         });
         return;
       }
 
-      const cached = detailCacheRef.current.get(hash);
+      const cached = detailCacheRef.current.get(torrent.id);
       if (cached !== undefined) {
         setDetailState({ kind: "loaded", torrent: cached });
         return;
       }
 
-      setDetailState({ kind: "loading", hash });
+      setDetailState({ kind: "loading", torrentId: torrent.id });
 
       const runFetch = (): void => {
         if (seq !== lookupSeqRef.current) {
@@ -172,7 +176,7 @@ export function App({
         }
         const controller = new AbortController();
         detailAbortRef.current = controller;
-        void fetchTorrentDetail(hash, {
+        void fetchTorrentDetailById(torrent.id, {
           fetchFn: fetchFnRef.current,
           signal: controller.signal,
         }).then((res) => {
@@ -186,12 +190,12 @@ export function App({
             return;
           }
           if (res.kind === "ok") {
-            detailCacheRef.current.set(hash, res.torrent);
+            detailCacheRef.current.set(res.torrent);
             setDetailState({ kind: "loaded", torrent: res.torrent });
           } else {
             setDetailState({
               kind: "error",
-              hash,
+              torrentId: torrent.id,
               error: res.error,
               ...(res.httpStatus !== undefined ? { httpStatus: res.httpStatus } : {}),
             });

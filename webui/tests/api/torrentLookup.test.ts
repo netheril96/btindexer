@@ -2,8 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   DetailCache,
   MAX_DETAIL_CACHE_ENTRIES,
-  fetchTorrentDetail,
-  primaryLookupHash,
+  fetchTorrentDetailById,
 } from "../../src/api/torrentLookup";
 import type { TorrentDto } from "../../src/api/types";
 
@@ -28,47 +27,50 @@ function makeTorrent(overrides: Partial<TorrentDto> = {}): TorrentDto {
   };
 }
 
-describe("primaryLookupHash", () => {
-  it("prefers valid v1_hash, falls back to v2_hash, and returns null when neither is valid", () => {
-    expect(primaryLookupHash(makeTorrent({ v1_hash: V1, v2_hash: V2 }))).toBe(V1);
-    expect(primaryLookupHash(makeTorrent({ v1_hash: null, v2_hash: V2 }))).toBe(V2);
-    expect(primaryLookupHash(makeTorrent({ v1_hash: "short", v2_hash: V2 }))).toBe(V2);
-    expect(primaryLookupHash(makeTorrent({ v1_hash: null, v2_hash: null }))).toBeNull();
-  });
-});
-
-describe("fetchTorrentDetail", () => {
-  it("rejects invalid info-hash locally without calling fetch", async () => {
+describe("fetchTorrentDetailById", () => {
+  it("rejects invalid torrent IDs locally without calling fetch", async () => {
     const fetchSpy = vi.fn();
-    const res = await fetchTorrentDetail("not-a-hash", { fetchFn: fetchSpy });
+    for (const badId of [
+      0,
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      const res = await fetchTorrentDetailById(badId, { fetchFn: fetchSpy });
+      expect(res).toEqual({
+        kind: "error",
+        error: { error: "Invalid torrent ID", code: "invalid_torrent_id" },
+      });
+    }
     expect(fetchSpy).not.toHaveBeenCalled();
-    expect(res).toEqual({
-      kind: "error",
-      error: { error: "Invalid info-hash format", code: "invalid_infohash" },
-    });
   });
 
-  it("handles 200 OK, 404, 501, 503, invalid payload, and abort", async () => {
+  it("handles 200 OK, 400, 404, 501, 503, invalid payload, ID mismatch, and pre-aborted signal", async () => {
     const fullTorrent = makeTorrent({
+      id: 42,
       v1_hash: null,
       v2_hash: V2,
       files: [{ path: "README.md", size: 512 }],
     });
 
-    const okRes = await fetchTorrentDetail(V2, {
-      fetchFn: async (url) => {
-        expect(url).toBe(`/v1/torrents/${V2}`);
+    const okRes = await fetchTorrentDetailById(42, {
+      fetchFn: async (url, init) => {
+        expect(url).toBe("/v1/torrents/by-id/42");
+        expect(init?.method).toBe("GET");
         return new Response(JSON.stringify(fullTorrent), { status: 200 });
       },
     });
     expect(okRes).toEqual({ kind: "ok", torrent: fullTorrent });
 
     for (const [status, code] of [
+      [400, "invalid_torrent_id"],
       [404, "not_found"],
       [501, "lookup_unavailable"],
       [503, "service_unavailable"],
     ] as const) {
-      const errRes = await fetchTorrentDetail(V1, {
+      const errRes = await fetchTorrentDetailById(42, {
         fetchFn: async () =>
           new Response(JSON.stringify({ error: `err ${status}`, code }), { status }),
       });
@@ -79,7 +81,7 @@ describe("fetchTorrentDetail", () => {
       });
     }
 
-    const badPayload = await fetchTorrentDetail(V1, {
+    const badPayload = await fetchTorrentDetailById(1, {
       fetchFn: async () => new Response(JSON.stringify({ id: 1 }), { status: 200 }),
     });
     expect(badPayload).toMatchObject({
@@ -88,9 +90,22 @@ describe("fetchTorrentDetail", () => {
       error: { code: "invalid_payload" },
     });
 
+    const mismatchedId = await fetchTorrentDetailById(42, {
+      fetchFn: async () =>
+        new Response(JSON.stringify(makeTorrent({ id: 99 })), { status: 200 }),
+    });
+    expect(mismatchedId).toEqual({
+      kind: "error",
+      httpStatus: 200,
+      error: {
+        error: "Torrent ID mismatch in server response",
+        code: "invalid_payload",
+      },
+    });
+
     const abortController = new AbortController();
     abortController.abort();
-    const abortedRes = await fetchTorrentDetail(V1, {
+    const abortedRes = await fetchTorrentDetailById(42, {
       signal: abortController.signal,
       fetchFn: async () => {
         throw new Error("should not run");
@@ -99,8 +114,8 @@ describe("fetchTorrentDetail", () => {
     expect(abortedRes).toEqual({ kind: "aborted" });
   });
 
-  it("handles network failure, unparseable 200 JSON, and in-flight aborts during fetch/json/non-ok body read", async () => {
-    const netErr = await fetchTorrentDetail(V1, {
+  it("handles network failure, unparseable 200 JSON, and in-flight aborts during fetch/json/concurrent settle/non-ok body read", async () => {
+    const netErr = await fetchTorrentDetailById(7, {
       fetchFn: async () => {
         throw new TypeError("offline");
       },
@@ -110,7 +125,7 @@ describe("fetchTorrentDetail", () => {
       error: { error: "offline", code: "network_error" },
     });
 
-    const badJson = await fetchTorrentDetail(V1, {
+    const badJson = await fetchTorrentDetailById(7, {
       fetchFn: async () => new Response("not-json", { status: 200 }),
     });
     expect(badJson).toEqual({
@@ -121,7 +136,7 @@ describe("fetchTorrentDetail", () => {
 
     // In-flight abort during fetchFn
     const c1 = new AbortController();
-    const abortDuringFetch = await fetchTorrentDetail(V1, {
+    const abortDuringFetch = await fetchTorrentDetailById(7, {
       signal: c1.signal,
       fetchFn: async () => {
         c1.abort();
@@ -130,9 +145,9 @@ describe("fetchTorrentDetail", () => {
     });
     expect(abortDuringFetch).toEqual({ kind: "aborted" });
 
-    // In-flight abort during response.json()
+    // In-flight abort during response.json() rejection
     const c2 = new AbortController();
-    const abortDuringJson = await fetchTorrentDetail(V1, {
+    const abortDuringJson = await fetchTorrentDetailById(7, {
       signal: c2.signal,
       fetchFn: async () =>
         ({
@@ -146,9 +161,25 @@ describe("fetchTorrentDetail", () => {
     });
     expect(abortDuringJson).toEqual({ kind: "aborted" });
 
+    // In-flight abort settling concurrently right after response.json() resolves
+    const cConcurrent = new AbortController();
+    const abortRightAfterJsonResolve = await fetchTorrentDetailById(7, {
+      signal: cConcurrent.signal,
+      fetchFn: async () =>
+        ({
+          ok: true,
+          status: 200,
+          json: async () => {
+            cConcurrent.abort();
+            return makeTorrent({ id: 7 });
+          },
+        }) as unknown as Response,
+    });
+    expect(abortRightAfterJsonResolve).toEqual({ kind: "aborted" });
+
     // In-flight abort during !response.ok body read
     const c3 = new AbortController();
-    const abortDuringErrorBody = await fetchTorrentDetail(V1, {
+    const abortDuringErrorBody = await fetchTorrentDetailById(7, {
       signal: c3.signal,
       fetchFn: async () =>
         ({
@@ -166,58 +197,72 @@ describe("fetchTorrentDetail", () => {
 });
 
 describe("DetailCache", () => {
-  it("defaults to 256 max entries and enforces bounded LRU eviction + hit promotion", () => {
+  it("defaults to 256 max entries and enforces bounded LRU eviction + hit promotion by numeric id", () => {
     expect(MAX_DETAIL_CACHE_ENTRIES).toBe(256);
 
     const cache = new DetailCache(3);
-    const t1 = makeTorrent({ id: 1 });
-    const t2 = makeTorrent({ id: 2 });
-    const t3 = makeTorrent({ id: 3 });
-    const t4 = makeTorrent({ id: 4 });
+    const t1 = makeTorrent({ id: 1, name: "one" });
+    const t2 = makeTorrent({ id: 2, name: "two" });
+    const t3 = makeTorrent({ id: 3, name: "three" });
+    const t4 = makeTorrent({ id: 4, name: "four" });
 
-    cache.set("k1", t1);
-    cache.set("k2", t2);
-    cache.set("k3", t3);
+    cache.set(t1);
+    cache.set(t2);
+    cache.set(t3);
     expect(cache.size).toBe(3);
 
-    // Access k1 so k2 becomes the oldest least-recently-used entry.
-    expect(cache.get("k1")).toBe(t1);
+    // Access 1 so 2 becomes the oldest least-recently-used entry.
+    expect(cache.get(1)).toBe(t1);
 
-    cache.set("k4", t4);
+    cache.set(t4);
     expect(cache.size).toBe(3);
-    expect(cache.has("k2")).toBe(false);
-    expect(cache.has("k1")).toBe(true);
-    expect(cache.has("k3")).toBe(true);
-    expect(cache.has("k4")).toBe(true);
+    expect(cache.has(2)).toBe(false);
+    expect(cache.has(1)).toBe(true);
+    expect(cache.has(3)).toBe(true);
+    expect(cache.has(4)).toBe(true);
 
-    // Updating an existing key refreshes recency so the OTHER older key is evicted next.
-    const t1Updated = makeTorrent({ id: 10 });
-    cache.set("k1", t1Updated);
-    cache.set("k5", makeTorrent({ id: 5 }));
-    expect(cache.get("k1")).toBe(t1Updated);
-    expect(cache.has("k3")).toBe(false);
-    expect(cache.has("k4")).toBe(true);
-    expect(cache.has("k5")).toBe(true);
+    // Updating an existing id refreshes recency so the OTHER older key (3) is evicted next.
+    const t1Updated = makeTorrent({ id: 1, name: "one-updated" });
+    cache.set(t1Updated);
+    cache.set(makeTorrent({ id: 5, name: "five" }));
+    expect(cache.get(1)).toBe(t1Updated);
+    expect(cache.has(3)).toBe(false);
+    expect(cache.has(4)).toBe(true);
+    expect(cache.has(5)).toBe(true);
     expect(cache.size).toBe(3);
 
     cache.clear();
     expect(cache.size).toBe(0);
-    expect(cache.get("k1")).toBeUndefined();
+    expect(cache.get(1)).toBeUndefined();
+    expect(cache.has(1)).toBe(false);
   });
 
-  it("rejects invalid cache capacities and enforces capacity-1 boundary", () => {
+  it("rejects invalid torrent.id on set, rejects invalid capacities, and enforces capacity-1 boundary", () => {
     for (const bad of [0, -1, 1.5, Number.NaN]) {
       expect(() => new DetailCache(bad)).toThrow();
     }
 
+    const cache = new DetailCache(2);
+    for (const badId of [
+      0,
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      expect(() => cache.set(makeTorrent({ id: badId }))).toThrow(RangeError);
+    }
+    expect(cache.size).toBe(0);
+
     const cap1 = new DetailCache(1);
-    const a = makeTorrent({ id: 1 });
-    const b = makeTorrent({ id: 2 });
-    cap1.set("a", a);
+    const a = makeTorrent({ id: 10 });
+    const b = makeTorrent({ id: 20 });
+    cap1.set(a);
     expect(cap1.size).toBe(1);
-    cap1.set("b", b);
+    cap1.set(b);
     expect(cap1.size).toBe(1);
-    expect(cap1.has("a")).toBe(false);
-    expect(cap1.get("b")).toBe(b);
+    expect(cap1.has(10)).toBe(false);
+    expect(cap1.get(20)).toBe(b);
   });
 });

@@ -229,18 +229,22 @@ describe("App", () => {
     });
     const t2 = makeTorrent(2, {
       name: "second-distro.iso",
+      v2_hash: "b".repeat(64), // hybrid v1+v2 torrent still looks up by id
       magnet: "javascript:alert(1)", // adversarial scheme must NOT render an <a> link
     });
 
+    const detailUrls: string[] = [];
     const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.startsWith("/v1/search")) {
         return makeNdjsonResponse([t1, t2]);
       }
-      const id = url.includes(t1.v1_hash!) ? t1 : t2;
-      return new Response(JSON.stringify({ ...id, files: [{ path: "file.iso", size: 100 }] }), {
-        status: 200,
-      });
+      detailUrls.push(url);
+      const item = url === `/v1/torrents/by-id/${t1.id}` ? t1 : t2;
+      return new Response(
+        JSON.stringify({ ...item, files: [{ path: `file-${item.id}.iso`, size: 100 }] }),
+        { status: 200 },
+      );
     });
 
     render(
@@ -296,16 +300,22 @@ describe("App", () => {
     fireEvent.keyDown(sortSelect, { key: "ArrowDown" });
     expect(rows[0]).toHaveAttribute("aria-selected", "false");
 
-    // ArrowDown / ArrowUp on body navigates selection across results.
+    // ArrowDown / ArrowUp on body navigates selection across results and requests /v1/torrents/by-id/{id}.
     queryInput.blur();
     fireEvent.keyDown(document.body, { key: "ArrowDown" });
     await waitFor(() => expect(rows[0]).toHaveAttribute("aria-selected", "true"));
+    await waitFor(() => expect(screen.getByText("file-1.iso")).toBeInTheDocument());
 
     fireEvent.keyDown(document.body, { key: "ArrowDown" });
     await waitFor(() => expect(rows[1]).toHaveAttribute("aria-selected", "true"));
+    await waitFor(() => expect(screen.getByText("file-2.iso")).toBeInTheDocument());
 
     fireEvent.keyDown(document.body, { key: "ArrowUp" });
     await waitFor(() => expect(rows[0]).toHaveAttribute("aria-selected", "true"));
+    expect(detailUrls).toEqual([
+      `/v1/torrents/by-id/${t1.id}`,
+      `/v1/torrents/by-id/${t2.id}`,
+    ]);
   });
 
   it("caches detail lookups, guards stale slow responses, aborts on selection/search change, handles 501 + Retry, and skips lookup when files present or files_unknown", async () => {
@@ -328,13 +338,13 @@ describe("App", () => {
       if (url.startsWith("/v1/search")) {
         return Promise.resolve(makeNdjsonResponse([tA, tB, tUnknown, tPreloaded]));
       }
-      if (url.endsWith(tA.v1_hash!)) {
+      if (url === `/v1/torrents/by-id/${tA.id}`) {
         init?.signal?.addEventListener("abort", () => abortedSignals.push(true));
         return new Promise<Response>((resolve) => {
           resolveSlowA = resolve;
         });
       }
-      if (url.endsWith(tB.v1_hash!)) {
+      if (url === `/v1/torrents/by-id/${tB.id}`) {
         bCalls += 1;
         if (bFailOnce) {
           bFailOnce = false;
@@ -427,10 +437,10 @@ describe("App", () => {
     });
     expect(bCalls).toBe(2);
     expect(
-      fetchFn.mock.calls.filter(([u]) => String(u).includes(tUnknown.v1_hash!)),
+      fetchFn.mock.calls.filter(([u]) => String(u) === `/v1/torrents/by-id/${tUnknown.id}`),
     ).toHaveLength(0);
     expect(
-      fetchFn.mock.calls.filter(([u]) => String(u).includes(tPreloaded.v1_hash!)),
+      fetchFn.mock.calls.filter(([u]) => String(u) === `/v1/torrents/by-id/${tPreloaded.id}`),
     ).toHaveLength(0);
 
     // Selecting A again starts slow lookup; submitting a new search must abort it.
@@ -493,7 +503,7 @@ describe("App", () => {
         return makeNdjsonResponse([tA, tB]);
       }
       detailCalls.push(url);
-      const item = url.includes(tA.v1_hash!) ? tA : tB;
+      const item = url === `/v1/torrents/by-id/${tA.id}` ? tA : tB;
       return new Response(JSON.stringify({ ...item, files: [{ path: "f.bin", size: 10 }] }), {
         status: 200,
       });
@@ -536,7 +546,7 @@ describe("App", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(50);
     });
-    expect(detailCalls).toEqual([`/v1/torrents/${tB.v1_hash}`]);
+    expect(detailCalls).toEqual([`/v1/torrents/by-id/${tB.id}`]);
 
     // Select A again and unmount before 80ms debounce fires -> timer cancelled, A never fetched.
     fireEvent.click(rows[0]!);
@@ -544,7 +554,143 @@ describe("App", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(120);
     });
-    expect(detailCalls).toEqual([`/v1/torrents/${tB.v1_hash}`]);
+    expect(detailCalls).toEqual([`/v1/torrents/by-id/${tB.id}`]);
+  });
+
+  it("rejects 200 OK mismatched torrent.id as [invalid_payload] without caching and allows Retry", async () => {
+    const user = userEvent.setup();
+    const tTarget = makeTorrent(15, { name: "target-item", v2_hash: "c".repeat(64) });
+    const tOther = makeTorrent(16, { name: "other-item" });
+
+    let lookupCalls = 0;
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/v1/search")) {
+        return makeNdjsonResponse([tTarget, tOther]);
+      }
+      if (url === `/v1/torrents/by-id/${tTarget.id}`) {
+        lookupCalls += 1;
+        if (lookupCalls === 1) {
+          // Server erroneously returns a different torrent's id on 200 OK.
+          return new Response(
+            JSON.stringify({
+              ...tTarget,
+              id: 999,
+              files: [{ path: "wrong-torrent.bin", size: 123 }],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ...tTarget,
+            files: [{ path: "verified-target.bin", size: 456 }],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ ...tOther, files: [{ path: "other.bin", size: 10 }] }), {
+        status: 200,
+      });
+    });
+
+    render(
+      <App
+        fetchFn={fetchFn}
+        nowMs={() => 100}
+        nowSecs={() => NOW_SECS}
+        storage={makeMemoryStorage()}
+        detailDebounceMs={0}
+      />,
+    );
+
+    await user.type(screen.getByLabelText("Search query"), "mismatch");
+    await user.click(screen.getByRole("button", { name: "Search" }));
+    await waitFor(() => expect(screen.getByText("target-item")).toBeInTheDocument());
+
+    const rows = within(screen.getByRole("listbox", { name: "Search results" })).getAllByRole(
+      "option",
+    );
+    await user.click(rows[0]!);
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        /HTTP 200 \[invalid_payload\] Torrent ID mismatch in server response/,
+      );
+    });
+    expect(screen.queryByText("wrong-torrent.bin")).toBeNull();
+    expect(lookupCalls).toBe(1);
+
+    // Switching away and back must NOT serve a cached entry because errors are never cached.
+    await user.click(rows[1]!);
+    await waitFor(() => expect(screen.getByText("other.bin")).toBeInTheDocument());
+
+    // Clicking target again issues a fresh lookup (call #2).
+    await user.click(rows[0]!);
+    await waitFor(() => expect(screen.getByText("verified-target.bin")).toBeInTheDocument());
+    expect(lookupCalls).toBe(2);
+  });
+
+  it("retries directly via Retry button after 200 OK mismatched torrent.id [invalid_payload]", async () => {
+    const user = userEvent.setup();
+    const tTarget = makeTorrent(21, { name: "retry-mismatch" });
+
+    let lookupCalls = 0;
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/v1/search")) {
+        return makeNdjsonResponse([tTarget]);
+      }
+      if (url === `/v1/torrents/by-id/${tTarget.id}`) {
+        lookupCalls += 1;
+        if (lookupCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              ...tTarget,
+              id: 22,
+              files: [{ path: "mismatched.bin", size: 50 }],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ...tTarget,
+            files: [{ path: "recovered.bin", size: 50 }],
+          }),
+          { status: 200 },
+        );
+      }
+      return Promise.reject(new Error(`unexpected URL: ${url}`));
+    });
+
+    render(
+      <App
+        fetchFn={fetchFn}
+        nowMs={() => 100}
+        nowSecs={() => NOW_SECS}
+        storage={makeMemoryStorage()}
+        detailDebounceMs={0}
+      />,
+    );
+
+    await user.type(screen.getByLabelText("Search query"), "retry");
+    await user.click(screen.getByRole("button", { name: "Search" }));
+    await waitFor(() => expect(screen.getByText("retry-mismatch")).toBeInTheDocument());
+
+    await user.click(
+      within(screen.getByRole("listbox", { name: "Search results" })).getByRole("option"),
+    );
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(/\[invalid_payload\]/);
+    });
+    expect(lookupCalls).toBe(1);
+
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(screen.getByText("recovered.bin")).toBeInTheDocument();
+    });
+    expect(lookupCalls).toBe(2);
   });
 
   it("aborts both in-flight search stream and detail lookup on unmount, and aborts prior search on concurrent replacement", async () => {

@@ -84,6 +84,11 @@ export function parseLimitInput(raw: string): number | null {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
+/** Returns `true` if `value` is a positive safe integer valid as a torrent ID. */
+export function isValidTorrentId(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
 /** Returns `true` if `hash` is a 40-hex BitTorrent v1 info-hash. */
 export function isValidV1Hash(hash: string): boolean {
   return V1_HASH_RE.test(hash);
@@ -174,7 +179,7 @@ export function parseTorrentDto(value: unknown): TorrentDto | null {
   }
 
   if (
-    !isNonNegativeInt(value.id) ||
+    !isValidTorrentId(value.id) ||
     typeof value.magnet !== "string" ||
     typeof value.name !== "string" ||
     !isNonNegativeInt(value.total_size) ||

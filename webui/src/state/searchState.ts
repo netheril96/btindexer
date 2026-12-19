@@ -31,9 +31,9 @@ export type SearchPhase =
 
 export type DetailLoadState =
   | { kind: "idle" }
-  | { kind: "loading"; hash: string }
+  | { kind: "loading"; torrentId: number }
   | { kind: "loaded"; torrent: TorrentDto }
-  | { kind: "error"; hash: string; error: ApiErrorDto; httpStatus?: number };
+  | { kind: "error"; torrentId: number; error: ApiErrorDto; httpStatus?: number };
 
 export interface SearchState {
   phase: SearchPhase;

@@ -210,7 +210,7 @@ describe("DetailsPane", () => {
     expect(screen.getByLabelText("File sort direction")).toHaveTextContent("↑ Asc");
   });
 
-  it("guards unsafe magnet URIs, renders all swarm metrics, enforces B1 hash matching, and scopes copy feedback (B2)", async () => {
+  it("guards unsafe magnet URIs, renders all swarm metrics, enforces torrentId matching, and scopes copy feedback", async () => {
     const user = userEvent.setup();
     const tA = makeTorrent({
       id: 101,
@@ -242,7 +242,7 @@ describe("DetailsPane", () => {
     const { rerender } = render(
       <DetailsPane
         selectedTorrent={tA}
-        detailState={{ kind: "loading", hash: V1 }}
+        detailState={{ kind: "loading", torrentId: tA.id }}
         onRetryLookup={onRetry}
         copyFn={copyFn}
         nowSecs={() => NOW_SECS}
@@ -251,6 +251,30 @@ describe("DetailsPane", () => {
 
     expect(screen.queryByRole("link", { name: "Open Magnet" })).toBeNull();
     expect(screen.getByText("Loading file list…")).toBeInTheDocument();
+
+    // Mismatched loading detailState (tA's torrentId while tB is selected) must NOT render stale loading banner.
+    rerender(
+      <DetailsPane
+        selectedTorrent={tB}
+        detailState={{ kind: "loading", torrentId: tA.id }}
+        onRetryLookup={onRetry}
+        copyFn={copyFn}
+        nowSecs={() => NOW_SECS}
+      />,
+    );
+    expect(screen.queryByText("Loading file list…")).toBeNull();
+    expect(screen.getByText("b.bin")).toBeInTheDocument();
+
+    // Restore loading state on tA to verify swarm stats + Copy Magnet feedback scope (B2).
+    rerender(
+      <DetailsPane
+        selectedTorrent={tA}
+        detailState={{ kind: "loading", torrentId: tA.id }}
+        onRetryLookup={onRetry}
+        copyFn={copyFn}
+        nowSecs={() => NOW_SECS}
+      />,
+    );
 
     const swarmSection = screen.getByRole("region", { name: "Swarm statistics" });
     expect(swarmSection).toHaveTextContent("7.2 (high)");
@@ -262,13 +286,13 @@ describe("DetailsPane", () => {
     await user.click(screen.getByRole("button", { name: "Copy Magnet" }));
     expect(screen.getByRole("button", { name: "Copied" })).toBeInTheDocument();
 
-    // Mismatched detailState (tA's hash error while tB is selected) must NOT render stale error (B1)!
+    // Mismatched detailState (tA's torrentId error while tB is selected) must NOT render stale error (B1)!
     rerender(
       <DetailsPane
         selectedTorrent={tB}
         detailState={{
           kind: "error",
-          hash: V1,
+          torrentId: tA.id,
           httpStatus: 501,
           error: { error: "stale error for A", code: "lookup_unavailable" },
         }}
@@ -287,7 +311,7 @@ describe("DetailsPane", () => {
         selectedTorrent={tB}
         detailState={{
           kind: "error",
-          hash: tBHash,
+          torrentId: tB.id,
           httpStatus: 501,
           error: { error: "point lookup unavailable", code: "lookup_unavailable" },
         }}

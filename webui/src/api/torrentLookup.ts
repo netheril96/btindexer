@@ -3,9 +3,7 @@ import {
   type FetchLike,
   type TorrentDto,
   isAbortError,
-  isValidInfoHash,
-  isValidV1Hash,
-  isValidV2Hash,
+  isValidTorrentId,
   parseHttpErrorResponse,
   parseTorrentDto,
 } from "./types";
@@ -22,28 +20,17 @@ export interface FetchTorrentDetailDeps {
   signal?: AbortSignal;
 }
 
-/** Selects the canonical lookup hash (`v1_hash` if valid 40-hex, else `v2_hash` if valid 64-hex). */
-export function primaryLookupHash(torrent: TorrentDto): string | null {
-  if (torrent.v1_hash !== null && isValidV1Hash(torrent.v1_hash)) {
-    return torrent.v1_hash;
-  }
-  if (torrent.v2_hash !== null && isValidV2Hash(torrent.v2_hash)) {
-    return torrent.v2_hash;
-  }
-  return null;
-}
-
-/** Fetches full torrent metadata (including files) from `GET /v1/torrents/{hash}`. */
-export async function fetchTorrentDetail(
-  hash: string,
+/** Fetches full torrent metadata (including files) from `GET /v1/torrents/by-id/{id}`. */
+export async function fetchTorrentDetailById(
+  id: number,
   deps: FetchTorrentDetailDeps = {},
 ): Promise<TorrentLookupResult> {
-  if (!isValidInfoHash(hash)) {
+  if (!isValidTorrentId(id)) {
     return {
       kind: "error",
       error: {
-        error: "Invalid info-hash format",
-        code: "invalid_infohash",
+        error: "Invalid torrent ID",
+        code: "invalid_torrent_id",
       },
     };
   }
@@ -58,7 +45,7 @@ export async function fetchTorrentDetail(
   let response: Response;
   try {
     response = await fetchFn(
-      `/v1/torrents/${encodeURIComponent(hash)}`,
+      `/v1/torrents/by-id/${id}`,
       signal !== undefined ? { method: "GET", signal } : { method: "GET" },
     );
   } catch (err) {
@@ -72,6 +59,10 @@ export async function fetchTorrentDetail(
         code: "network_error",
       },
     };
+  }
+
+  if (signal?.aborted) {
+    return { kind: "aborted" };
   }
 
   if (!response.ok) {
@@ -103,6 +94,10 @@ export async function fetchTorrentDetail(
     };
   }
 
+  if (signal?.aborted) {
+    return { kind: "aborted" };
+  }
+
   const torrent = parseTorrentDto(rawJson);
   if (torrent === null) {
     return {
@@ -115,12 +110,23 @@ export async function fetchTorrentDetail(
     };
   }
 
+  if (torrent.id !== id) {
+    return {
+      kind: "error",
+      httpStatus: response.status,
+      error: {
+        error: "Torrent ID mismatch in server response",
+        code: "invalid_payload",
+      },
+    };
+  }
+
   return { kind: "ok", torrent };
 }
 
-/** Bounded LRU cache keyed by lookup info-hash using `Map` insertion order. */
+/** Bounded LRU cache keyed by numeric torrent ID using `Map` insertion order. */
 export class DetailCache {
-  private readonly entries = new Map<string, TorrentDto>();
+  private readonly entries = new Map<number, TorrentDto>();
   private readonly maxEntries: number;
 
   constructor(maxEntries: number = MAX_DETAIL_CACHE_ENTRIES) {
@@ -130,31 +136,35 @@ export class DetailCache {
     this.maxEntries = maxEntries;
   }
 
-  get(hash: string): TorrentDto | undefined {
-    const value = this.entries.get(hash);
+  get(id: number): TorrentDto | undefined {
+    const value = this.entries.get(id);
     if (value === undefined) {
       return undefined;
     }
     // Promote hit to most-recently-used position.
-    this.entries.delete(hash);
-    this.entries.set(hash, value);
+    this.entries.delete(id);
+    this.entries.set(id, value);
     return value;
   }
 
-  set(hash: string, torrent: TorrentDto): void {
-    if (this.entries.has(hash)) {
-      this.entries.delete(hash);
+  set(torrent: TorrentDto): void {
+    if (!isValidTorrentId(torrent.id)) {
+      throw new RangeError("DetailCache torrent.id must be a positive safe integer");
+    }
+    const id = torrent.id;
+    if (this.entries.has(id)) {
+      this.entries.delete(id);
     } else if (this.entries.size >= this.maxEntries) {
       const oldest = this.entries.keys().next();
       if (!oldest.done) {
         this.entries.delete(oldest.value);
       }
     }
-    this.entries.set(hash, torrent);
+    this.entries.set(id, torrent);
   }
 
-  has(hash: string): boolean {
-    return this.entries.has(hash);
+  has(id: number): boolean {
+    return this.entries.has(id);
   }
 
   clear(): void {

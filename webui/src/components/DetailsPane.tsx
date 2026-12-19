@@ -1,6 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { type ReactElement, useEffect, useMemo, useRef, useState } from "react";
-import { primaryLookupHash } from "../api/torrentLookup";
 import { type TorrentDto, isSafeMagnetUri } from "../api/types";
 import type { DetailLoadState } from "../state/searchState";
 import {
@@ -100,7 +99,6 @@ export function DetailsPane({
   }
 
   const now = nowSecs();
-  const selectedHash = primaryLookupHash(effectiveTorrent);
   const getCopyLabel = (key: string, defaultLabel: string): string => {
     if (copyFeedback.activeKey !== key) {
       return defaultLabel;
@@ -109,14 +107,11 @@ export function DetailsPane({
   };
 
   const renderFileSection = (): ReactElement => {
-    if (detailState.kind === "loading" && selectedHash !== null && detailState.hash === selectedHash) {
+    if (detailState.kind === "loading" && detailState.torrentId === effectiveTorrent.id) {
       return <div className="banner banner--info">Loading file list…</div>;
     }
 
-    if (
-      detailState.kind === "error" &&
-      (detailState.hash === selectedHash || (detailState.hash === "" && selectedHash === null))
-    ) {
+    if (detailState.kind === "error" && detailState.torrentId === effectiveTorrent.id) {
       const isLookupUnavailable =
         detailState.error.code === "lookup_unavailable" || detailState.httpStatus === 501;
       return (
