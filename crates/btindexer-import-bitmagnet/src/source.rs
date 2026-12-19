@@ -930,7 +930,6 @@ pub struct CopyPartitionedSource {
 impl CopyPartitionedSource {
     /// Constructs a [`CopyPartitionedSource`] from an already-verified PostgreSQL client.
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
     pub fn from_connected(
         verified: VerifiedPgClient,
         temp_dir: PathBuf,
@@ -960,7 +959,6 @@ impl CopyPartitionedSource {
     /// # Errors
     ///
     /// Returns [`ImportError`] on connection, TLS, or schema verification failure.
-    #[allow(clippy::too_many_arguments)]
     pub async fn connect(
         pg_cfg: &PgConnConfig,
         temp_dir: PathBuf,

@@ -164,12 +164,14 @@ where
                     .expect("validated before permit acquisition");
                 run_linear_scan(
                     &source_guard,
-                    stats_lookup.as_ref(),
-                    linear_query,
-                    request.include_files,
+                    &LinearScanCtx {
+                        stats_lookup: stats_lookup.as_ref(),
+                        linear_query,
+                        include_files: request.include_files,
+                        now_unix,
+                    },
                     request.limit,
                     chunk_size,
-                    now_unix,
                     &tx,
                 );
             });
@@ -224,18 +226,26 @@ fn evaluate_row(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct LinearScanCtx<'a, S> {
+    stats_lookup: &'a S,
+    linear_query: LinearQuery<'a>,
+    include_files: bool,
+    now_unix: u64,
+}
+
+#[derive(Default)]
+struct LinearScanState {
+    after_id: Option<TorrentId>,
+    rows_scanned: u64,
+    decompressed_rows: u64,
+}
+
 fn process_row<S: StatsLookup>(
     row: RawScannedRow,
-    after_id: &mut Option<TorrentId>,
-    rows_scanned: &mut u64,
-    decompressed_rows: &mut u64,
-    linear_query: LinearQuery<'_>,
-    include_files: bool,
-    stats_lookup: &S,
-    now_unix: u64,
+    state: &mut LinearScanState,
+    ctx: &LinearScanCtx<'_, S>,
 ) -> Result<Option<SearchHit>, SearchError> {
-    if let Some(previous) = *after_id
+    if let Some(previous) = state.after_id
         && row.id <= previous
     {
         let current = row.id;
@@ -246,10 +256,15 @@ fn process_row<S: StatsLookup>(
         );
         return Err(SearchError::NonMonotonicScan { previous, current });
     }
-    *after_id = Some(row.id);
-    *rows_scanned += 1;
+    state.after_id = Some(row.id);
+    state.rows_scanned += 1;
 
-    let files_opt = match evaluate_row(&row, linear_query, include_files, decompressed_rows) {
+    let files_opt = match evaluate_row(
+        &row,
+        ctx.linear_query,
+        ctx.include_files,
+        &mut state.decompressed_rows,
+    ) {
         Ok(RowEval::NoMatch) => return Ok(None),
         Ok(RowEval::Match(files_opt)) => files_opt,
         Err(err) => {
@@ -263,7 +278,7 @@ fn process_row<S: StatsLookup>(
     };
 
     let row_id = row.id;
-    build_search_hit(row, files_opt, stats_lookup, now_unix)
+    build_search_hit(row, files_opt, ctx.stats_lookup, ctx.now_unix)
         .inspect_err(|err| {
             tracing::warn!(
                 error = %err,
@@ -274,30 +289,24 @@ fn process_row<S: StatsLookup>(
         .map(Some)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_linear_scan<M, S>(
     source: &M,
-    stats_lookup: &S,
-    linear_query: LinearQuery<'_>,
-    include_files: bool,
+    ctx: &LinearScanCtx<'_, S>,
     limit: Option<NonZeroUsize>,
     chunk_size: NonZeroUsize,
-    now_unix: u64,
     tx: &mpsc::Sender<Result<SearchHit, SearchError>>,
 ) where
     M: MetadataChunkSource,
     S: StatsLookup,
 {
     tracing::debug!(
-        include_files,
+        include_files = ctx.include_files,
         limit = limit.map(NonZeroUsize::get),
         chunk_size = chunk_size.get(),
         "linear scan started"
     );
 
-    let mut after_id: Option<TorrentId> = None;
-    let mut rows_scanned: u64 = 0;
-    let mut decompressed_rows: u64 = 0;
+    let mut state = LinearScanState::default();
     let mut hits_emitted: usize = 0;
     let mut outcome = "completed";
 
@@ -307,10 +316,14 @@ fn run_linear_scan<M, S>(
             break 'scan;
         }
 
-        let rows = match source.scan_chunk(after_id, chunk_size) {
+        let rows = match source.scan_chunk(state.after_id, chunk_size) {
             Ok(rows) => rows,
             Err(err) => {
-                tracing::warn!(error = %err, rows_scanned, "linear scan chunk read failed");
+                tracing::warn!(
+                    error = %err,
+                    rows_scanned = state.rows_scanned,
+                    "linear scan chunk read failed"
+                );
                 let _ = tx.blocking_send(Err(SearchError::Store(err)));
                 outcome = "error";
                 break 'scan;
@@ -327,16 +340,7 @@ fn run_linear_scan<M, S>(
                 break 'scan;
             }
 
-            let hit = match process_row(
-                row,
-                &mut after_id,
-                &mut rows_scanned,
-                &mut decompressed_rows,
-                linear_query,
-                include_files,
-                stats_lookup,
-                now_unix,
-            ) {
+            let hit = match process_row(row, &mut state, ctx) {
                 Ok(None) => continue,
                 Ok(Some(hit)) => hit,
                 Err(err) => {
@@ -361,8 +365,8 @@ fn run_linear_scan<M, S>(
 
     tracing::debug!(
         outcome,
-        rows_scanned,
-        decompressed_rows,
+        rows_scanned = state.rows_scanned,
+        decompressed_rows = state.decompressed_rows,
         hits_emitted,
         "linear scan finished"
     );

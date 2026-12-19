@@ -187,54 +187,56 @@ impl DhtService {
             .collect();
 
         let total_nodes = v4_transports.len() + v6_transports.len();
-        let mut vnodes = Vec::with_capacity(total_nodes);
-        let mut by_vnode = HashMap::with_capacity(total_nodes);
-        let mut tasks = Vec::with_capacity(total_nodes);
+        let mut registry = FamilyNodeRegistry {
+            vnodes: Vec::with_capacity(total_nodes),
+            by_vnode: HashMap::with_capacity(total_nodes),
+            tasks: Vec::with_capacity(total_nodes),
+        };
 
         let v4_handles = spawn_family_nodes(
-            IpFamily::V4,
             v4_transports,
-            &v4_channels,
-            &v6_channels,
-            cfg,
-            base_rand,
-            &passive_senders,
-            &shutdown_rx,
-            &metrics,
-            &mut vnodes,
-            &mut by_vnode,
-            &mut tasks,
+            &FamilySpawnCtx {
+                family: IpFamily::V4,
+                local_channels: &v4_channels,
+                sibling_channels: &v6_channels,
+                cfg,
+                base_rand,
+                passive: &passive_senders,
+                shutdown_rx: &shutdown_rx,
+                metrics: &metrics,
+            },
+            &mut registry,
         )?;
         let v6_handles = spawn_family_nodes(
-            IpFamily::V6,
             v6_transports,
-            &v6_channels,
-            &v4_channels,
-            cfg,
-            base_rand,
-            &passive_senders,
-            &shutdown_rx,
-            &metrics,
-            &mut vnodes,
-            &mut by_vnode,
-            &mut tasks,
+            &FamilySpawnCtx {
+                family: IpFamily::V6,
+                local_channels: &v6_channels,
+                sibling_channels: &v4_channels,
+                cfg,
+                base_rand,
+                passive: &passive_senders,
+                shutdown_rx: &shutdown_rx,
+                metrics: &metrics,
+            },
+            &mut registry,
         )?;
 
         Ok((
             Self {
                 dual_stack,
                 bep51_interval_clamp: cfg.bep51_interval_clamp,
-                vnodes,
+                vnodes: registry.vnodes,
                 v4_handles,
                 v6_handles,
-                by_vnode,
+                by_vnode: registry.by_vnode,
                 rr_v4: AtomicUsize::new(0),
                 rr_v6: AtomicUsize::new(0),
                 interleave_turn: AtomicUsize::new(0),
                 metrics,
                 shutdown_tx,
                 passive_get_peers_rx: std::sync::Mutex::new(Some(passive_get_peers_rx)),
-                tasks: Mutex::new(tasks),
+                tasks: Mutex::new(registry.tasks),
             },
             passive_rx,
         ))
@@ -825,20 +827,27 @@ pub fn build_persisted_snapshot(
 
 type CompactChannelPair<N> = (watch::Sender<Arc<Vec<N>>>, watch::Receiver<Arc<Vec<N>>>);
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_family_nodes<T: UdpTransport, L, S>(
+struct FamilySpawnCtx<'a, L, S> {
     family: IpFamily,
-    transports: Vec<T>,
-    local_channels: &[CompactChannelPair<L>],
-    sibling_channels: &[CompactChannelPair<S>],
-    cfg: &DhtConfigResolved,
+    local_channels: &'a [CompactChannelPair<L>],
+    sibling_channels: &'a [CompactChannelPair<S>],
+    cfg: &'a DhtConfigResolved,
     base_rand: u8,
-    passive: &PassiveSenders,
-    shutdown_rx: &watch::Receiver<bool>,
-    metrics: &Arc<DhtMetrics>,
-    vnodes: &mut Vec<VirtualNodeId>,
-    by_vnode: &mut HashMap<VirtualNodeId, DhtNodeHandle>,
-    tasks: &mut Vec<JoinHandle<()>>,
+    passive: &'a PassiveSenders,
+    shutdown_rx: &'a watch::Receiver<bool>,
+    metrics: &'a Arc<DhtMetrics>,
+}
+
+struct FamilyNodeRegistry {
+    vnodes: Vec<VirtualNodeId>,
+    by_vnode: HashMap<VirtualNodeId, DhtNodeHandle>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+fn spawn_family_nodes<T: UdpTransport, L, S>(
+    transports: Vec<T>,
+    ctx: &FamilySpawnCtx<'_, L, S>,
+    registry: &mut FamilyNodeRegistry,
 ) -> Result<Vec<DhtNodeHandle>, DhtError>
 where
     LocalCompactTx: From<watch::Sender<Arc<Vec<L>>>>,
@@ -849,24 +858,27 @@ where
         let vnode_idx = u16::try_from(idx).map_err(|_| {
             DhtError::InvalidTransportSet("virtual node index overflows u16".to_owned())
         })?;
-        let vnode = VirtualNodeId::new(family, vnode_idx);
-        let rand_byte = base_rand.wrapping_add(u8::try_from(idx & 0xff).unwrap_or(0));
-        let node_cfg = DhtNodeConfig::from_resolved(vnode, rand_byte, cfg);
-        let local_tx = LocalCompactTx::from(local_channels[idx].0.clone());
-        let siblings = SiblingSnapshots::from(sibling_channels.get(idx).map(|(_, rx)| rx.clone()));
+        let vnode = VirtualNodeId::new(ctx.family, vnode_idx);
+        let rand_byte = ctx
+            .base_rand
+            .wrapping_add(u8::try_from(idx & 0xff).unwrap_or(0));
+        let node_cfg = DhtNodeConfig::from_resolved(vnode, rand_byte, ctx.cfg);
+        let local_tx = LocalCompactTx::from(ctx.local_channels[idx].0.clone());
+        let siblings =
+            SiblingSnapshots::from(ctx.sibling_channels.get(idx).map(|(_, rx)| rx.clone()));
         let (handle, task) = DhtNode::spawn_with_passive_senders(
             transport,
             node_cfg,
-            passive.clone(),
-            shutdown_rx.clone(),
-            Arc::clone(metrics),
+            ctx.passive.clone(),
+            ctx.shutdown_rx.clone(),
+            Arc::clone(ctx.metrics),
             local_tx,
             siblings,
         );
-        vnodes.push(vnode);
-        by_vnode.insert(vnode, handle.clone());
+        registry.vnodes.push(vnode);
+        registry.by_vnode.insert(vnode, handle.clone());
         handles.push(handle);
-        tasks.push(task);
+        registry.tasks.push(task);
     }
     Ok(handles)
 }

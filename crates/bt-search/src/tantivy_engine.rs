@@ -243,6 +243,21 @@ struct WorkerArgs<'a, BF, S> {
     tx: &'a mpsc::Sender<Result<SearchHit, SearchError>>,
 }
 
+struct IndexedQueryCtx<'a> {
+    query: &'a dyn Query,
+    searcher: &'a Searcher,
+    index_dir: &'a Path,
+    hydration_batch_size: NonZeroUsize,
+}
+
+struct IndexedHydrationCtx<'a, BF, S> {
+    fetcher: &'a BF,
+    stats_lookup: &'a S,
+    include_files: bool,
+    now_unix: u64,
+    tx: &'a mpsc::Sender<Result<SearchHit, SearchError>>,
+}
+
 fn run_indexed_worker<BF, S>(args: WorkerArgs<'_, BF, S>)
 where
     BF: MetadataBatchFetcher,
@@ -251,32 +266,26 @@ where
     // Keep `fetcher` alive until after `permit` is dropped (matching `LinearScanEngine`).
     let fetcher_guard = args.fetcher;
     let permit_guard = args.permit;
+    let qctx = IndexedQueryCtx {
+        query: args.query,
+        searcher: &args.searcher,
+        index_dir: &args.index_dir,
+        hydration_batch_size: args.hydration_batch_size,
+    };
+    let hctx = IndexedHydrationCtx {
+        fetcher: &fetcher_guard,
+        stats_lookup: args.stats_lookup,
+        include_files: args.include_files,
+        now_unix: args.now_unix,
+        tx: args.tx,
+    };
     let res = match args.mode {
-        PreparedMode::Stream => run_indexed_stream(
-            args.query,
-            args.contains_sloppy_near,
-            &args.searcher,
-            &args.index_dir,
-            &fetcher_guard,
-            args.stats_lookup,
-            args.include_files,
-            args.stream_limit,
-            args.hydration_batch_size,
-            args.now_unix,
-            args.tx,
-        ),
-        PreparedMode::Ranked { effective_limit } => run_indexed_ranked(
-            args.query,
-            &args.searcher,
-            &args.index_dir,
-            &fetcher_guard,
-            args.stats_lookup,
-            args.include_files,
-            effective_limit,
-            args.hydration_batch_size,
-            args.now_unix,
-            args.tx,
-        ),
+        PreparedMode::Stream => {
+            run_indexed_stream(&qctx, &hctx, args.contains_sloppy_near, args.stream_limit)
+        }
+        PreparedMode::Ranked { effective_limit } => {
+            run_indexed_ranked(&qctx, &hctx, effective_limit)
+        }
     };
     if let Err(err) = res {
         let _ = args.tx.blocking_send(Err(err));
@@ -284,19 +293,11 @@ where
     drop(permit_guard);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_indexed_stream<BF, S>(
-    query: &dyn Query,
+    qctx: &IndexedQueryCtx<'_>,
+    hctx: &IndexedHydrationCtx<'_, BF, S>,
     contains_sloppy_near: bool,
-    searcher: &Searcher,
-    index_dir: &Path,
-    fetcher: &BF,
-    stats_lookup: &S,
-    include_files: bool,
     limit: Option<NonZeroUsize>,
-    hydration_batch_size: NonZeroUsize,
-    now_unix: u64,
-    tx: &mpsc::Sender<Result<SearchHit, SearchError>>,
 ) -> Result<(), SearchError>
 where
     BF: MetadataBatchFetcher,
@@ -307,54 +308,45 @@ where
     // Keep `EnableScoring::disabled_from_searcher` for all other queries, and still iterate via
     // `weight.scorer(seg, 1.0)` directly without `TopDocs` or `BoostQuery`.
     let scoring = if contains_sloppy_near {
-        EnableScoring::enabled_from_searcher(searcher)
+        EnableScoring::enabled_from_searcher(qctx.searcher)
     } else {
-        EnableScoring::disabled_from_searcher(searcher)
+        EnableScoring::disabled_from_searcher(qctx.searcher)
     };
-    let weight = query.weight(scoring)?;
-    let mut segments = Vec::with_capacity(searcher.segment_readers().len());
-    for seg in searcher.segment_readers() {
+    let weight = qctx.query.weight(scoring)?;
+    let mut segments = Vec::with_capacity(qctx.searcher.segment_readers().len());
+    for seg in qctx.searcher.segment_readers() {
         if seg.num_docs() == 0 {
             continue;
         }
-        let col = torrent_id_fast_column(seg, index_dir)?;
+        let col = torrent_id_fast_column(seg, qctx.index_dir)?;
         segments.push((col.min_value(), seg, col));
     }
     segments.sort_by_key(|(min_val, _, _)| *min_val);
 
-    let mut chunk_ids = Vec::with_capacity(hydration_batch_size.get());
+    let mut chunk_ids = Vec::with_capacity(qctx.hydration_batch_size.get());
     let mut hits_emitted = 0_usize;
 
     for (_, seg, col) in segments {
-        if tx.is_closed() {
+        if hctx.tx.is_closed() {
             return Ok(());
         }
         let mut scorer = weight.scorer(seg, 1.0)?;
         let mut doc_id = scorer.doc();
         while doc_id != TERMINATED {
-            if tx.is_closed() {
+            if hctx.tx.is_closed() {
                 return Ok(());
             }
-            chunk_ids.push(extract_valid_torrent_id(&col, doc_id, index_dir)?);
+            chunk_ids.push(extract_valid_torrent_id(&col, doc_id, qctx.index_dir)?);
             doc_id = scorer.advance();
 
-            let batch_cap = limit.map_or(hydration_batch_size.get(), |lim| {
-                hydration_batch_size
+            let batch_cap = limit.map_or(qctx.hydration_batch_size.get(), |lim| {
+                qctx.hydration_batch_size
                     .get()
                     .min(lim.get().saturating_sub(hits_emitted))
                     .max(1)
             });
             if chunk_ids.len() >= batch_cap {
-                let done = flush_stream_chunk(
-                    &mut chunk_ids,
-                    fetcher,
-                    stats_lookup,
-                    include_files,
-                    limit,
-                    now_unix,
-                    &mut hits_emitted,
-                    tx,
-                )?;
+                let done = flush_stream_chunk(&mut chunk_ids, hctx, limit, &mut hits_emitted)?;
                 if done {
                     return Ok(());
                 }
@@ -363,46 +355,32 @@ where
     }
 
     if !chunk_ids.is_empty() {
-        let _ = flush_stream_chunk(
-            &mut chunk_ids,
-            fetcher,
-            stats_lookup,
-            include_files,
-            limit,
-            now_unix,
-            &mut hits_emitted,
-            tx,
-        )?;
+        let _ = flush_stream_chunk(&mut chunk_ids, hctx, limit, &mut hits_emitted)?;
     }
 
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn flush_stream_chunk<BF, S>(
     chunk_ids: &mut Vec<TorrentId>,
-    fetcher: &BF,
-    stats_lookup: &S,
-    include_files: bool,
+    hctx: &IndexedHydrationCtx<'_, BF, S>,
     limit: Option<NonZeroUsize>,
-    now_unix: u64,
     hits_emitted: &mut usize,
-    tx: &mpsc::Sender<Result<SearchHit, SearchError>>,
 ) -> Result<bool, SearchError>
 where
     BF: MetadataBatchFetcher,
     S: StatsLookup,
 {
     chunk_ids.sort_unstable();
-    let rows = fetcher.get_raw_by_ids(chunk_ids)?;
+    let rows = hctx.fetcher.get_raw_by_ids(chunk_ids)?;
     chunk_ids.clear();
 
     for row in rows {
-        if tx.is_closed() {
+        if hctx.tx.is_closed() {
             return Ok(true);
         }
-        let hit = hydrate_raw_row(row, include_files, stats_lookup, now_unix)?;
-        if tx.blocking_send(Ok(hit)).is_err() {
+        let hit = hydrate_raw_row(row, hctx.include_files, hctx.stats_lookup, hctx.now_unix)?;
+        if hctx.tx.blocking_send(Ok(hit)).is_err() {
             return Ok(true);
         }
         *hits_emitted += 1;
@@ -414,50 +392,45 @@ where
     Ok(false)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_indexed_ranked<BF, S>(
-    query: &dyn Query,
-    searcher: &Searcher,
-    index_dir: &Path,
-    fetcher: &BF,
-    stats_lookup: &S,
-    include_files: bool,
+    qctx: &IndexedQueryCtx<'_>,
+    hctx: &IndexedHydrationCtx<'_, BF, S>,
     effective_limit: NonZeroUsize,
-    hydration_batch_size: NonZeroUsize,
-    now_unix: u64,
-    tx: &mpsc::Sender<Result<SearchHit, SearchError>>,
 ) -> Result<(), SearchError>
 where
     BF: MetadataBatchFetcher,
     S: StatsLookup,
 {
-    let top_docs = searcher.search(
-        query,
+    let top_docs = qctx.searcher.search(
+        qctx.query,
         &TopDocs::with_limit(effective_limit.get()).order_by_score(),
     )?;
     if top_docs.is_empty() {
         return Ok(());
     }
 
-    let mut cached_cols: Vec<Option<Column<u64>>> = vec![None; searcher.segment_readers().len()];
+    let mut cached_cols: Vec<Option<Column<u64>>> =
+        vec![None; qctx.searcher.segment_readers().len()];
     let mut ranked = Vec::with_capacity(top_docs.len());
     for (score, addr) in top_docs {
         let seg_idx = usize::try_from(addr.segment_ord).unwrap_or(usize::MAX);
         let col = match cached_cols.get_mut(seg_idx) {
             Some(slot @ None) => {
-                let loaded =
-                    torrent_id_fast_column(searcher.segment_reader(addr.segment_ord), index_dir)?;
+                let loaded = torrent_id_fast_column(
+                    qctx.searcher.segment_reader(addr.segment_ord),
+                    qctx.index_dir,
+                )?;
                 slot.insert(loaded)
             }
             Some(Some(existing)) => existing,
             None => {
                 return Err(SearchError::IndexCorrupt {
-                    path: index_dir.to_path_buf(),
+                    path: qctx.index_dir.to_path_buf(),
                     reason: format!("segment ordinal {} out of range", addr.segment_ord),
                 });
             }
         };
-        let tid = extract_valid_torrent_id(col, addr.doc_id, index_dir)?;
+        let tid = extract_valid_torrent_id(col, addr.doc_id, qctx.index_dir)?;
         ranked.push((score, tid));
     }
     ranked.sort_by(|(sa, ia), (sb, ib)| sb.total_cmp(sa).then_with(|| ia.cmp(ib)));
@@ -468,22 +441,22 @@ where
 
     let mut rows_by_id: HashMap<TorrentId, RawScannedRow> =
         HashMap::with_capacity(unique_ids.len());
-    for id_chunk in unique_ids.chunks(hydration_batch_size.get()) {
-        if tx.is_closed() {
+    for id_chunk in unique_ids.chunks(qctx.hydration_batch_size.get()) {
+        if hctx.tx.is_closed() {
             return Ok(());
         }
-        for row in fetcher.get_raw_by_ids(id_chunk)? {
+        for row in hctx.fetcher.get_raw_by_ids(id_chunk)? {
             rows_by_id.insert(row.id, row);
         }
     }
 
     for (_, tid) in ranked {
-        if tx.is_closed() {
+        if hctx.tx.is_closed() {
             return Ok(());
         }
         if let Some(row) = rows_by_id.remove(&tid) {
-            let hit = hydrate_raw_row(row, include_files, stats_lookup, now_unix)?;
-            if tx.blocking_send(Ok(hit)).is_err() {
+            let hit = hydrate_raw_row(row, hctx.include_files, hctx.stats_lookup, hctx.now_unix)?;
+            if hctx.tx.blocking_send(Ok(hit)).is_err() {
                 return Ok(());
             }
         }
