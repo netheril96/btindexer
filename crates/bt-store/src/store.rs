@@ -928,6 +928,25 @@ impl ReadOnlyLookupStore {
         }))
     }
 
+    /// Fetches a hydrated torrent and read-time decayed [`SwarmStats`] by permanent [`TorrentId`]
+    /// without acquiring the write path or running a SQLite tail scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite, Fjall, or payload decoding failure.
+    pub fn get_by_id(
+        &self,
+        id: TorrentId,
+        now_unix: u64,
+    ) -> Result<Option<TorrentWithStats>, StoreError> {
+        let reader = self.open_metadata_reader()?;
+        let Some(torrent) = reader.get_by_id(id)? else {
+            return Ok(None);
+        };
+        let stats = read_decayed_offline_stats(&self.derived, id, now_unix)?;
+        Ok(Some(TorrentWithStats { torrent, stats }))
+    }
+
     /// Reads and time-decays [`SwarmStats`] for `id` at `now_unix` from Fjall.
     ///
     /// # Errors
@@ -3435,5 +3454,184 @@ mod tests {
         // Flushing drains dirty entries and immediately resets stats_buffer_needs_flush() to false.
         assert_eq!(store.flush_stats().expect("flush_stats"), 4);
         assert!(!store.stats_buffer_needs_flush());
+    }
+
+    #[test]
+    fn read_only_lookup_store_get_by_id_hydrates_layouts_and_decays_stats() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = test_storage_cfg(tmp.path());
+
+        let v1_single = v1_hash(41);
+        let v2_multi = v2_hash(42);
+        let hyb_v1 = v1_hash(43);
+        let hyb_v2 = v2_hash(43);
+
+        let t0 = 10_000_u64;
+        let single_rec = NewTorrentRecord::new(
+            InfoHash::V1(v1_single),
+            "single-v1".to_owned(),
+            2048,
+            StoredFilesLayout::SingleFile,
+            false,
+            Some("dht".to_owned()),
+            t0,
+            5,
+        )
+        .expect("valid single-file record");
+        let v2_rec = make_record(InfoHash::V2(v2_multi), "multi-v2", t0);
+        let hyb_rec = make_record(
+            InfoHash::Hybrid {
+                v1: hyb_v1,
+                v2: hyb_v2,
+            },
+            "multi-hybrid",
+            t0,
+        );
+
+        let (store, _) = TorrentStore::open(&cfg).expect("open");
+        let outcome = store
+            .persist_batch(&[single_rec, v2_rec, hyb_rec])
+            .expect("persist indexed");
+        let id_single = outcome.inserted[0].0;
+        let id_v2 = outcome.inserted[1].0;
+        let id_hybrid = outcome.inserted[2].0;
+        assert_eq!(id_single, TorrentId::try_from_u64(1).expect("id 1"));
+
+        // Record a passive DHT hit at t0 so recent_activity_milli = 1_000, then flush via sync().
+        let triage = store
+            .triage_batch(&[v1_single.to_dht_hash()], t0)
+            .expect("triage");
+        assert_eq!(
+            triage,
+            vec![(v1_single.to_dht_hash(), TriageDecision::SkipKnown(id_single))]
+        );
+        store.sync().expect("sync");
+        drop(store);
+
+        let ro = ReadOnlyLookupStore::open_existing(&cfg).expect("open ReadOnlyLookupStore");
+
+        // Boundary ID=1 found (single-file: files empty, file_count == 1) + stats at t0.
+        let got_single_t0 = ro
+            .get_by_id(id_single, t0)
+            .expect("get_by_id t0")
+            .expect("id 1 exists");
+        assert_eq!(got_single_t0.torrent.id, id_single);
+        assert_eq!(got_single_t0.torrent.info_hash, InfoHash::V1(v1_single));
+        assert_eq!(got_single_t0.torrent.name, "single-v1");
+        assert_eq!(got_single_t0.torrent.total_size, 2048);
+        assert_eq!(got_single_t0.torrent.file_count, 1);
+        assert_eq!(got_single_t0.torrent.files, [] as [TorrentFile; 0]);
+        assert_eq!(
+            got_single_t0.stats,
+            Some(SwarmStats {
+                last_seen_at: t0,
+                discovery_peers: 5,
+                passive_hits_total: 1,
+                recent_activity_milli: 1_000,
+            })
+        );
+
+        // 24h half-life decay at t1 = t0 + 86_400.
+        let got_single_t1 = ro
+            .get_by_id(id_single, t0 + 86_400)
+            .expect("get_by_id t1")
+            .expect("id 1 exists");
+        assert_eq!(
+            got_single_t1.stats,
+            Some(SwarmStats {
+                last_seen_at: t0,
+                discovery_peers: 5,
+                passive_hits_total: 1,
+                recent_activity_milli: 500,
+            })
+        );
+
+        // Backward wall-clock jump (now_unix < last_seen_at) yields zero decay, no underflow.
+        let got_single_back = ro
+            .get_by_id(id_single, t0 - 500)
+            .expect("get_by_id backward")
+            .expect("id 1 exists");
+        assert_eq!(got_single_back.stats, got_single_t0.stats);
+
+        // Multi-file v2 and hybrid torrents hydrate full InfoHash + files.
+        let got_v2 = ro.get_by_id(id_v2, t0).unwrap().expect("v2 exists");
+        assert_eq!(got_v2.torrent.info_hash, InfoHash::V2(v2_multi));
+        assert_eq!(got_v2.torrent.file_count, 2);
+        assert_eq!(got_v2.torrent.files.len(), 2);
+        assert_eq!(got_v2.torrent.files[0].path, "a.bin");
+
+        let got_hybrid = ro
+            .get_by_id(id_hybrid, t0)
+            .unwrap()
+            .expect("hybrid exists");
+        assert_eq!(
+            got_hybrid.torrent.info_hash,
+            InfoHash::Hybrid {
+                v1: hyb_v1,
+                v2: hyb_v2,
+            }
+        );
+        assert_eq!(got_hybrid.torrent.files.len(), 2);
+    }
+
+    #[test]
+    fn read_only_lookup_store_get_by_id_handles_unindexed_tail_rebuild_boundaries_and_missing_db() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = test_storage_cfg(tmp.path());
+
+        let t0 = 10_000_u64;
+        let (store, _) = TorrentStore::open(&cfg).expect("open");
+        let outcome = store
+            .persist_batch(&[make_record(InfoHash::V1(v1_hash(51)), "indexed-v1", t0)])
+            .expect("persist indexed");
+        let id_indexed = outcome.inserted[0].0;
+        store.sync().expect("sync");
+        drop(store);
+
+        // Append an unindexed multi-file tail row directly to SQLite (id > last_indexed_id).
+        let tail_id = {
+            let mut raw = SqliteMetadataStore::open(&cfg.metadata_db_path, &cfg.sqlite).unwrap();
+            let tail_rec = make_record(InfoHash::V1(v1_hash(52)), "tail-multi-v1", t0 + 100);
+            let compressed = compress_files(tail_rec.files_to_compress().unwrap()).unwrap();
+            let ids = raw
+                .append_batch(&[PreparedAppend::new(&tail_rec, Some(&compressed)).unwrap()])
+                .unwrap();
+            ids[0]
+        };
+        assert_eq!(tail_id.get(), 2);
+
+        let ro = ReadOnlyLookupStore::open_existing(&cfg).expect("open ReadOnlyLookupStore");
+        let (_, last_indexed_id) = ro.stats().expect("stats");
+        assert_eq!(last_indexed_id, 1);
+
+        // Boundary missing max i64 ID returns Ok(None) without SQLite integer error.
+        let max_id = TorrentId::try_from_i64(i64::MAX).expect("valid max TorrentId");
+        assert!(ro.get_by_id(max_id, t0).expect("missing max id").is_none());
+
+        // Unindexed tail row (id > last_indexed_id) returns Some(torrent) with files & stats=None.
+        let got_tail = ro.get_by_id(tail_id, t0).unwrap().expect("tail exists");
+        assert_eq!(got_tail.torrent.id, tail_id);
+        assert_eq!(got_tail.torrent.name, "tail-multi-v1");
+        assert_eq!(got_tail.torrent.files.len(), 2);
+        assert_eq!(got_tail.stats, None);
+
+        // After rebuild_derived, id <= last_indexed_id with no swarm_stats returns stats=None.
+        drop(ro);
+        let rebuilt = rebuild_derived(&cfg).expect("rebuild_derived");
+        assert_eq!(rebuilt.last_indexed_id, 2);
+        let ro_rebuilt = ReadOnlyLookupStore::open_existing(&cfg).expect("reopen after rebuild");
+        let after_rebuild = ro_rebuilt
+            .get_by_id(id_indexed, t0)
+            .expect("get_by_id after rebuild")
+            .expect("indexed row still exists");
+        assert_eq!(after_rebuild.torrent.id, id_indexed);
+        assert_eq!(after_rebuild.stats, None);
+
+        // Fail-closed failure path: deleted metadata.db returns Err(StoreError::NotFound(_)).
+        fs::remove_file(&cfg.metadata_db_path).expect("remove metadata.db");
+        assert!(matches!(
+            ro_rebuilt.get_by_id(id_indexed, t0),
+            Err(StoreError::NotFound(_))
+        ));
     }
 }
