@@ -199,8 +199,9 @@ pub fn save_persisted_nodes(
     })
 }
 
-/// Safely loads and validates persisted DHT contacts from `path` with TOCTOU and size-bound checks,
-/// filtering by routability and `families`, deduplicating, and capping each family to `max_per_family`.
+/// Safely loads and validates persisted DHT contacts from `path` with atomic `O_NOFOLLOW` +
+/// `O_NONBLOCK` open (on Unix), FD-bound metadata verification, and size-bound checks, filtering
+/// by routability and `families`, deduplicating, and capping each family to `max_per_family`.
 ///
 /// # Errors
 ///
@@ -211,28 +212,15 @@ pub fn load_persisted_nodes(
     families: &IpFamilies,
     max_per_family: NonZeroUsize,
 ) -> Result<LoadedNodesOutcome, NodePersistenceError> {
-    if validate_persistence_file_path(path)?.is_none() {
+    let Some(file) = open_persisted_file_no_toctou(path)? else {
         return Ok(LoadedNodesOutcome::Missing);
-    }
-
-    let file = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(LoadedNodesOutcome::Missing);
-        }
-        Err(source) => {
-            return Err(NodePersistenceError::Io {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
     };
 
     let file_meta = file.metadata().map_err(|source| NodePersistenceError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    if !file_meta.is_file() {
+    if !file_meta.file_type().is_file() {
         return Err(NodePersistenceError::UnsafePath {
             path: path.to_path_buf(),
             reason: "target is not a regular file".to_owned(),
@@ -311,6 +299,59 @@ pub fn load_persisted_nodes(
         saved_at_unix: decoded.saved_at_unix,
         discarded_unroutable_or_filtered,
     })
+}
+
+#[cfg(unix)]
+fn open_persisted_file_no_toctou(path: &Path) -> Result<Option<fs::File>, NodePersistenceError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    validate_path_syntax(path)?;
+    match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotADirectory => {
+            Err(NodePersistenceError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "parent path component is not a directory".to_owned(),
+            })
+        }
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            Err(NodePersistenceError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "target is a symlink (O_NOFOLLOW)".to_owned(),
+            })
+        }
+        Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {
+            Err(NodePersistenceError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "target exists and is not a regular file".to_owned(),
+            })
+        }
+        Err(source) => Err(NodePersistenceError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+#[cfg(not(unix))]
+fn open_persisted_file_no_toctou(path: &Path) -> Result<Option<fs::File>, NodePersistenceError> {
+    if validate_persistence_file_path(path)?.is_none() {
+        return Ok(None);
+    }
+
+    match fs::File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(NodePersistenceError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
 }
 
 fn validate_path_syntax(path: &Path) -> Result<(), NodePersistenceError> {
@@ -694,7 +735,8 @@ mod tests {
         ));
         assert!(matches!(
             load_persisted_nodes(&link_file, &dual_stack_families(), nz(10)),
-            Err(NodePersistenceError::UnsafePath { .. })
+            Err(NodePersistenceError::UnsafePath { ref reason, .. })
+                if reason.contains("O_NOFOLLOW")
         ));
 
         // Dangling symlink
@@ -706,10 +748,11 @@ mod tests {
         ));
         assert!(matches!(
             load_persisted_nodes(&dangling, &dual_stack_families(), nz(10)),
-            Err(NodePersistenceError::UnsafePath { .. })
+            Err(NodePersistenceError::UnsafePath { ref reason, .. })
+                if reason.contains("O_NOFOLLOW")
         ));
 
-        // FIFO (named pipe)
+        // FIFO (named pipe) — fails immediately without blocking
         let fifo = dir.path().join("pipe.pb");
         let status = std::process::Command::new("mkfifo")
             .arg(&fifo)
@@ -722,7 +765,17 @@ mod tests {
         ));
         assert!(matches!(
             load_persisted_nodes(&fifo, &dual_stack_families(), nz(10)),
-            Err(NodePersistenceError::UnsafePath { .. })
+            Err(NodePersistenceError::UnsafePath { ref reason, .. })
+                if reason.contains("not a regular file")
+        ));
+
+        // Unix domain socket — fails immediately with UnsafePath
+        let sock = dir.path().join("sock.pb");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(matches!(
+            load_persisted_nodes(&sock, &dual_stack_families(), nz(10)),
+            Err(NodePersistenceError::UnsafePath { ref reason, .. })
+                if reason.contains("not a regular file")
         ));
     }
 

@@ -312,6 +312,7 @@ version = "0.1.0"
 dependencies = [
  "bt-config",
  "bt-protocol",
+ "libc",
  "rand 0.9.4",
  "sha2 0.10.9",
  "socket2",
