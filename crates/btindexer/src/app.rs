@@ -12,7 +12,7 @@ use bt_config::{
     ApiConfigResolved, ApiListeners, ConfigSource, DEFAULT_MAX_CONCURRENT_SEARCHES,
     DEFAULT_SCAN_CHUNK_SIZE, DhtConfigResolved, HostResources, LoadOutcome, NodePersistenceConfig,
     ResolvedConfig, SearchConfigResolved, SearchIndexConfigResolved, StorageConfigResolved,
-    SysHostProbe,
+    SysHostProbe, WebUiDir,
 };
 use bt_crawler::{
     Crawler, CrawlerMetrics, CrawlerShutdownReport, LiveCrawlerDht, LiveCrawlerFetcher,
@@ -49,6 +49,7 @@ use crate::error::{ApiError, AppError, LookupError};
 use crate::logging::init_logging;
 use crate::server::{ApiServer, ApiServerHandle, BoundApiListeners};
 use crate::uds_client::UdsClient;
+use crate::web_ui::VerifiedWebUiDir;
 
 fn current_unix_secs() -> u64 {
     SystemTime::now()
@@ -596,7 +597,19 @@ pub(crate) async fn run_cli_with_env<W: Write>(
         } => run_stats(&cfg, env, format, offline, socket.as_deref(), out).await,
         Command::RebuildDerived => run_rebuild_derived(&cfg, out).await,
         Command::RebuildSearch { resume } => run_rebuild_search(&cfg, resume, out).await,
-        Command::Serve { search_only } => run_serve(cfg, &host, &config_source, search_only).await,
+        Command::Serve {
+            search_only,
+            web_ui_dir,
+        } => {
+            run_serve(
+                cfg,
+                &host,
+                &config_source,
+                search_only,
+                web_ui_dir.as_deref(),
+            )
+            .await
+        }
     }
 }
 
@@ -1046,11 +1059,42 @@ async fn run_rebuild_search_with_cancel<W: Write>(
     write_and_flush(out, summary.as_bytes())
 }
 
+fn resolve_web_ui_dir(
+    cli_override: Option<&Path>,
+    cfg: &ResolvedConfig,
+) -> Result<Option<WebUiDir>, AppError> {
+    match cli_override {
+        Some(raw) => {
+            if matches!(cfg.api, ApiConfigResolved::Disabled) {
+                return Err(AppError::Usage(
+                    "--web-ui-dir requires HTTP API to be enabled (api.disable_api is true)"
+                        .to_owned(),
+                ));
+            }
+            let validated =
+                WebUiDir::from_cli_path(raw).map_err(|err| AppError::Usage(err.to_string()))?;
+            bt_config::validate_web_ui_dir_no_storage_overlap(
+                validated.as_path(),
+                &cfg.storage,
+                &cfg.dht,
+                &cfg.api,
+            )
+            .map_err(|err| AppError::Usage(err.to_string()))?;
+            Ok(Some(validated))
+        }
+        None => match &cfg.api {
+            ApiConfigResolved::Enabled { web_ui_dir, .. } => Ok(web_ui_dir.clone()),
+            ApiConfigResolved::Disabled => Ok(None),
+        },
+    }
+}
+
 async fn run_serve(
     cfg: ResolvedConfig,
     host: &HostResources,
     config_source: &ConfigSource,
     search_only: bool,
+    cli_web_ui_dir: Option<&Path>,
 ) -> Result<(), AppError> {
     log_config_source(config_source, true);
     if search_only && matches!(cfg.api, ApiConfigResolved::Disabled) {
@@ -1058,6 +1102,20 @@ async fn run_serve(
             "--search-only requires HTTP API to be enabled (api.disable_api is true)".to_owned(),
         ));
     }
+    let effective_web_ui_dir = resolve_web_ui_dir(cli_web_ui_dir, &cfg)?;
+    let verified_web_ui_dir = if let Some(ref dir) = effective_web_ui_dir {
+        let protected_paths =
+            bt_config::collect_protected_runtime_paths(&cfg.storage, &cfg.dht, &cfg.api);
+        let cwd = std::env::current_dir()?;
+        let verified = VerifiedWebUiDir::open_existing(dir.as_path(), &protected_paths, &cwd)?;
+        tracing::info!(
+            web_ui_dir = %verified.as_path().display(),
+            "WebUI static asset serving enabled"
+        );
+        Some(verified)
+    } else {
+        None
+    };
 
     // Register OS signal handlers BEFORE binding any listeners.
     let signals = ShutdownSignal::register()?;
@@ -1081,10 +1139,10 @@ async fn run_serve(
         let bound = bound_listeners.ok_or_else(|| {
             AppError::Usage("--search-only requires HTTP API listeners".to_owned())
         })?;
-        return run_serve_search_only(cfg, bound, signals).await;
+        return run_serve_search_only(cfg, bound, verified_web_ui_dir, signals).await;
     }
 
-    run_serve_daemon(cfg, bound_listeners, signals).await
+    run_serve_daemon(cfg, bound_listeners, verified_web_ui_dir, signals).await
 }
 
 const DHT_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1114,12 +1172,14 @@ where
 async fn run_serve_search_only(
     cfg: ResolvedConfig,
     bound: BoundApiListeners,
+    web_ui_dir: Option<VerifiedWebUiDir>,
     signals: ShutdownSignal,
 ) -> Result<(), AppError> {
     drive_shutdown_signal(signals, |sig_rx| {
         run_serve_search_only_with_shutdown(
             cfg,
             bound,
+            web_ui_dir,
             async move { sig_rx.await.unwrap_or("SIGINT") },
         )
     })
@@ -1129,6 +1189,7 @@ async fn run_serve_search_only(
 async fn run_serve_search_only_with_shutdown<F: Future<Output = &'static str>>(
     cfg: ResolvedConfig,
     bound: BoundApiListeners,
+    web_ui_dir: Option<VerifiedWebUiDir>,
     shutdown_signal: F,
 ) -> Result<(), AppError> {
     let ApiConfigResolved::Enabled {
@@ -1226,7 +1287,7 @@ async fn run_serve_search_only_with_shutdown<F: Future<Output = &'static str>>(
         }),
         health: Arc::new(ReadOnlyHealthService { store }),
         shutdown_rx,
-        web_ui_dir: None,
+        web_ui_dir,
     };
 
     let api_handle = ApiServer::serve(bound, state, shutdown_tx);
@@ -1353,10 +1414,11 @@ async fn persist_dht_nodes_on_shutdown(dht: &DhtService, dht_cfg: &DhtConfigReso
 async fn run_serve_daemon(
     cfg: ResolvedConfig,
     bound_listeners: Option<BoundApiListeners>,
+    web_ui_dir: Option<VerifiedWebUiDir>,
     signals: ShutdownSignal,
 ) -> Result<(), AppError> {
     drive_shutdown_signal(signals, |sig_rx| {
-        run_serve_daemon_with_shutdown(cfg, bound_listeners, async move {
+        run_serve_daemon_with_shutdown(cfg, bound_listeners, web_ui_dir, async move {
             sig_rx.await.unwrap_or("SIGINT")
         })
     })
@@ -1415,6 +1477,7 @@ async fn open_daemon_search_writer(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_daemon_api(
     bound_listeners: Option<BoundApiListeners>,
     daemon_search: Option<Arc<DaemonSearchEngine>>,
@@ -1423,6 +1486,7 @@ fn start_daemon_api(
     dht_metrics: Arc<DhtMetrics>,
     metainfo_metrics: Arc<MetainfoMetrics>,
     crawler_metrics: Arc<CrawlerMetrics>,
+    web_ui_dir: Option<VerifiedWebUiDir>,
 ) -> Option<ApiServerHandle> {
     let (Some(bound), Some(search)) = (bound_listeners, daemon_search) else {
         return None;
@@ -1444,7 +1508,7 @@ fn start_daemon_api(
             store: Arc::clone(store),
         }),
         shutdown_rx,
-        web_ui_dir: None,
+        web_ui_dir,
     };
     Some(ApiServer::serve(bound, state, shutdown_tx))
 }
@@ -1575,6 +1639,7 @@ async fn start_daemon_dht_and_crawler(
 async fn run_serve_daemon_with_shutdown<F: Future<Output = &'static str>>(
     cfg: ResolvedConfig,
     bound_listeners: Option<BoundApiListeners>,
+    web_ui_dir: Option<VerifiedWebUiDir>,
     shutdown_signal: F,
 ) -> Result<(), AppError> {
     let storage_cfg = cfg.storage.clone();
@@ -1617,6 +1682,7 @@ async fn run_serve_daemon_with_shutdown<F: Future<Output = &'static str>>(
         pipeline.dht_metrics,
         pipeline.metainfo_metrics,
         pipeline.crawler_metrics,
+        web_ui_dir,
     );
 
     let search_indexer_handle: Option<SearchIndexerHandle> = search_handles.map(|h| {
@@ -1798,7 +1864,10 @@ mod tests {
         // 2. serve --search-only with disable_api: true -> exit 2
         let serve_contradiction = Cli {
             config: Some(cfg_path.clone()),
-            command: Command::Serve { search_only: true },
+            command: Command::Serve {
+                search_only: true,
+                web_ui_dir: None,
+            },
         };
         let err = run_cli_with_env(serve_contradiction, &CliEnv::empty(), &mut Vec::new())
             .await
@@ -2082,7 +2151,7 @@ mod tests {
             .config;
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-        let daemon = tokio::spawn(run_serve_daemon_with_shutdown(cfg, None, async move {
+        let daemon = tokio::spawn(run_serve_daemon_with_shutdown(cfg, None, None, async move {
             let _ = shutdown_rx.await;
             "SIGTERM"
         }));
@@ -2226,7 +2295,7 @@ mod tests {
         let cfg = load_from_str(&cfg_text).expect("config").config;
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-        let daemon = tokio::spawn(run_serve_daemon_with_shutdown(cfg, None, async move {
+        let daemon = tokio::spawn(run_serve_daemon_with_shutdown(cfg, None, None, async move {
             let _ = shutdown_rx.await;
             "SIGTERM"
         }));
@@ -2298,7 +2367,7 @@ mod tests {
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
 
-        run_serve_daemon_with_shutdown(cfg, None, async { "SIGTERM" })
+        run_serve_daemon_with_shutdown(cfg, None, None, async { "SIGTERM" })
             .await
             .expect("corrupt dht_nodes.pb must fail open");
         drop(silent_boot);
@@ -2348,7 +2417,7 @@ mod tests {
         .expect("config")
         .config;
 
-        run_serve_daemon_with_shutdown(cfg, None, async { "SIGTERM" })
+        run_serve_daemon_with_shutdown(cfg, None, None, async { "SIGTERM" })
             .await
             .expect("clean shutdown");
         drop(silent_boot);
@@ -2373,7 +2442,7 @@ mod tests {
         ))
         .expect("config")
         .config;
-        run_serve_daemon_with_shutdown(cfg.clone(), None, async { "SIGTERM" })
+        run_serve_daemon_with_shutdown(cfg.clone(), None, None, async { "SIGTERM" })
             .await
             .expect("clean shutdown");
         assert!(!persisted_path.exists());
@@ -2381,7 +2450,7 @@ mod tests {
         // 2. Existing sentinel file is neither loaded nor overwritten
         let sentinel = b"disabled-persistence-sentinel";
         std::fs::write(&persisted_path, sentinel).expect("write sentinel");
-        run_serve_daemon_with_shutdown(cfg, None, async { "SIGTERM" })
+        run_serve_daemon_with_shutdown(cfg, None, None, async { "SIGTERM" })
             .await
             .expect("clean shutdown");
         assert_eq!(std::fs::read(&persisted_path).expect("read"), sentinel);
@@ -2422,7 +2491,7 @@ mod tests {
         };
         let bound = ApiServer::bind(listeners).await.expect("bind API");
 
-        run_serve_search_only_with_shutdown(cfg, bound, async { "SIGTERM" })
+        run_serve_search_only_with_shutdown(cfg, bound, None, async { "SIGTERM" })
             .await
             .expect("clean search-only shutdown");
         assert_eq!(std::fs::read(&persisted_path).expect("read"), sentinel);
@@ -2483,6 +2552,7 @@ mod tests {
             &outcome.host,
             &ConfigSource::Explicit(cfg_path),
             true,
+            None,
         )
         .await
         .expect_err("missing metadata.db should fail fast after logging resources");
@@ -2635,7 +2705,7 @@ mod tests {
         .expect("config")
         .config;
 
-        run_serve_daemon_with_shutdown(daemon_cfg.clone(), None, async { "SIGTERM" })
+        run_serve_daemon_with_shutdown(daemon_cfg.clone(), None, None, async { "SIGTERM" })
             .await
             .expect("clean daemon shutdown");
         drop(silent_boot);
@@ -3059,7 +3129,7 @@ mod tests {
         let bound = ApiServer::bind(listeners).await.expect("bind");
         let (server_stop_tx, server_stop_rx) = tokio::sync::oneshot::channel::<()>();
         let server_task = tokio::spawn(async move {
-            run_serve_search_only_with_shutdown(cfg, bound, async move {
+            run_serve_search_only_with_shutdown(cfg, bound, None, async move {
                 let _ = server_stop_rx.await;
                 "SIGTERM"
             })
@@ -3344,6 +3414,16 @@ mod tests {
         assert!(si.commits_total.is_none());
     }
 
+    async fn tcp_http_get(addr: std::net::SocketAddr, path: &str) -> io::Result<String> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut stream = tokio::net::TcpStream::connect(addr).await?;
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).await?;
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await?;
+        Ok(raw)
+    }
+
     #[tokio::test]
     async fn daemon_with_disabled_api_fails_fast_when_search_index_locked_and_indexes_with_api() {
         let dir = TempDir::new().expect("tempdir");
@@ -3378,7 +3458,7 @@ mod tests {
                 .expect("acquire search lock");
         let mut no_api_cfg = cfg.clone();
         no_api_cfg.api = ApiConfigResolved::Disabled;
-        let lock_err = run_serve_daemon_with_shutdown(no_api_cfg, None, async { "SIGTERM" })
+        let lock_err = run_serve_daemon_with_shutdown(no_api_cfg, None, None, async { "SIGTERM" })
             .await
             .expect_err("daemon must fail fast on locked search index even when API is disabled");
         assert!(matches!(
@@ -3387,8 +3467,16 @@ mod tests {
         ));
         drop(held_lock);
 
-        // 2. Live daemon with API catches up pre-existing SQLite row, serves /v1/stats, and releases
-        //    search index writer lock cleanly on shutdown.
+        // 2. Live daemon with API catches up pre-existing SQLite row, serves /v1/stats and WebUI /,
+        //    and releases search index writer lock cleanly on shutdown.
+        let web_ui_dir = dir.path().join("webui");
+        std::fs::create_dir_all(&web_ui_dir).expect("mkdir webui");
+        std::fs::write(web_ui_dir.join("index.html"), "<!doctype html><h1>daemon UI</h1>")
+            .expect("write index.html");
+        let protected = bt_config::collect_protected_runtime_paths(&cfg.storage, &cfg.dht, &cfg.api);
+        let verified_ui = VerifiedWebUiDir::open_existing(&web_ui_dir, &protected, dir.path())
+            .expect("verify daemon webui");
+
         let ApiConfigResolved::Enabled { ref listeners, .. } = cfg.api else {
             panic!("expected enabled API");
         };
@@ -3398,6 +3486,7 @@ mod tests {
         let daemon_handle = tokio::spawn(run_serve_daemon_with_shutdown(
             cfg.clone(),
             Some(bound),
+            Some(verified_ui),
             async move {
                 let _ = stop_rx.await;
                 "SIGTERM"
@@ -3406,25 +3495,16 @@ mod tests {
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            if let Ok(mut stream) = tokio::net::TcpStream::connect(tcp_addr).await {
-                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-                let _ = stream
-                    .write_all(
-                        b"GET /v1/stats HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
-                let mut raw = String::new();
-                if stream.read_to_string(&mut raw).await.is_ok()
-                    && let Some((_, body)) = raw.split_once("\r\n\r\n")
-                    && let Ok(dto) = serde_json::from_str::<StatsDto>(body)
-                    && let Some(si) = dto.search_index
-                    && si.last_indexed_id == 1
-                    && si.lag_rows == 0
-                    && si.docs == 1
-                    && si.commits_total.is_some_and(|c| c >= 1)
-                {
-                    break;
-                }
+            if let Ok(raw) = tcp_http_get(tcp_addr, "/v1/stats").await
+                && let Some((_, body)) = raw.split_once("\r\n\r\n")
+                && let Ok(dto) = serde_json::from_str::<StatsDto>(body)
+                && let Some(si) = dto.search_index
+                && si.last_indexed_id == 1
+                && si.lag_rows == 0
+                && si.docs == 1
+                && si.commits_total.is_some_and(|c| c >= 1)
+            {
+                break;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -3433,11 +3513,83 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
+        // Confirm daemon-mode HTTP server also serves the verified static WebUI on GET /.
+        let raw = tcp_http_get(tcp_addr, "/").await.expect("GET /");
+        assert!(raw.starts_with("HTTP/1.1 200 OK"), "unexpected GET /:\n{raw}");
+        assert!(raw.contains("<h1>daemon UI</h1>"), "missing body:\n{raw}");
+
         let _ = stop_tx.send(());
         daemon_handle
             .await
             .expect("join daemon")
             .expect("clean daemon shutdown");
         drop(silent_boot);
+    }
+
+    #[test]
+    fn resolve_web_ui_dir_enforces_precedence_api_enabled_validation_and_overlap() {
+        let base = load_from_str(
+            "storage {\n  data_dir: \"/srv/bt/data\"\n}\napi {\n  listen_unix: \"/run/bt/api.sock\"\n  web_ui_dir: \"/srv/bt/from-cfg\"\n}\n",
+        )
+        .expect("load base")
+        .config;
+
+        // 1. None CLI falls back to config api.web_ui_dir.
+        assert_eq!(
+            resolve_web_ui_dir(None, &base)
+                .expect("config fallback")
+                .as_ref()
+                .map(WebUiDir::as_path),
+            Some(Path::new("/srv/bt/from-cfg"))
+        );
+
+        // 2. CLI overrides valid config web_ui_dir.
+        assert_eq!(
+            resolve_web_ui_dir(Some(Path::new("/srv/bt/from-cli")), &base)
+                .expect("cli override")
+                .as_ref()
+                .map(WebUiDir::as_path),
+            Some(Path::new("/srv/bt/from-cli"))
+        );
+
+        // 3. CLI overrides broken/missing config web_ui_dir without touching disk.
+        let broken_cfg = load_from_str(
+            "storage {\n  data_dir: \"/srv/bt/data\"\n}\napi {\n  web_ui_dir: \"/definitely/missing/dir\"\n}\n",
+        )
+        .expect("load broken")
+        .config;
+        assert_eq!(
+            resolve_web_ui_dir(Some(Path::new("/srv/bt/cli-wins")), &broken_cfg)
+                .expect("cli overrides broken config")
+                .as_ref()
+                .map(WebUiDir::as_path),
+            Some(Path::new("/srv/bt/cli-wins"))
+        );
+
+        // 4. Empty, whitespace-only, or NUL CLI -> AppError::Usage (exit 2).
+        for bad in ["", "   ", "/tmp/bad\0ui"] {
+            let err = resolve_web_ui_dir(Some(Path::new(bad)), &base)
+                .expect_err("malformed CLI path must fail");
+            assert!(matches!(err, AppError::Usage(_)));
+            assert_eq!(err.exit_code_u8(), 2);
+        }
+
+        // 5. CLI overlapping storage.data_dir or api.listen_unix -> AppError::Usage (exit 2).
+        for overlap in ["/srv/bt/data", "/srv/bt/data/ui", "/run/bt/api.sock", "/run/bt"] {
+            let err = resolve_web_ui_dir(Some(Path::new(overlap)), &base)
+                .expect_err("overlapping CLI path must fail");
+            assert!(matches!(err, AppError::Usage(_)), "overlap={overlap}");
+            assert_eq!(err.exit_code_u8(), 2, "overlap={overlap}");
+        }
+
+        // 6. api.disable_api: true + CLI override -> AppError::Usage (exit 2); None -> Ok(None).
+        let disabled_cfg = load_from_str("api {\n  disable_api: true\n}\n")
+            .expect("load disabled")
+            .config;
+        assert_eq!(resolve_web_ui_dir(None, &disabled_cfg).expect("none"), None);
+        let err = resolve_web_ui_dir(Some(Path::new("/srv/bt/ui")), &disabled_cfg)
+            .expect_err("cli with disabled api must fail");
+        assert!(matches!(err, AppError::Usage(_)));
+        assert_eq!(err.exit_code_u8(), 2);
     }
 }

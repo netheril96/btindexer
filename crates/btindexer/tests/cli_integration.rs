@@ -29,6 +29,10 @@ impl ChildGuard {
         self.0.as_ref().expect("child active").id()
     }
 
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.0.as_mut().expect("child active").try_wait()
+    }
+
     fn wait_status(&mut self) -> std::process::ExitStatus {
         self.0.take().expect("child active").wait().expect("wait")
     }
@@ -1953,6 +1957,285 @@ fn bin_search_index_disabled_returns_503_and_allows_linear_fallback() {
 
     let metrics_body = uds_get_body(&uds_path, "/metrics", "HTTP/1.1 200 OK");
     assert!(!metrics_body.contains("btindexer_search_index_"));
+
+    let pid_str = child_guard.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid_str])
+            .status()
+            .expect("kill")
+            .success()
+    );
+    assert_eq!(child_guard.wait_status().code(), Some(0));
+}
+
+#[test]
+fn bin_serve_web_ui_dir_fail_fast_exit_2_and_exit_1_without_creating_store() {
+    let dir = temp_dir_with_spaces("btindexer webui failfast ");
+    let data_dir = dir.path().join("data");
+    let valid_ui = dir.path().join("valid ui");
+    fs::create_dir_all(&valid_ui).expect("mkdir valid ui");
+    fs::write(valid_ui.join("index.html"), "<!doctype html><h1>ok</h1>").expect("write index");
+    let empty_ui = dir.path().join("empty ui");
+    fs::create_dir_all(&empty_ui).expect("mkdir empty ui");
+    let missing_ui = dir.path().join("missing ui");
+
+    let enabled_cfg = write_config(dir.path(), &data_dir, None, None, false);
+    let disabled_dir = dir.path().join("disabled cfg");
+    fs::create_dir_all(&disabled_dir).expect("mkdir disabled");
+    let disabled_cfg = write_config(&disabled_dir, &data_dir, None, None, true);
+
+    let enabled_str = enabled_cfg.to_str().expect("utf8");
+    let disabled_str = disabled_cfg.to_str().expect("utf8");
+    let valid_ui_str = valid_ui.to_str().expect("utf8");
+    let data_dir_str = data_dir.to_str().expect("utf8");
+
+    // 1. Exit 2 (usage/validation): empty, whitespace, disable_api: true, storage overlap.
+    for (cfg_arg, ui_arg) in [
+        (enabled_str, ""),
+        (enabled_str, "   "),
+        (disabled_str, valid_ui_str),
+        (enabled_str, data_dir_str),
+    ] {
+        let out = btindexer_cmd()
+            .args(["--config", cfg_arg, "serve", "--web-ui-dir", ui_arg])
+            .output()
+            .expect("run serve invalid web-ui-dir");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for ui={ui_arg:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!data_dir.exists(), "data_dir must not be created on exit 2");
+    }
+
+    // 2. Exit 1 in both daemon mode and --search-only mode for missing dir / missing index.html.
+    for bad_ui in [&missing_ui, &empty_ui] {
+        let bad_ui_str = bad_ui.to_str().expect("utf8");
+        for extra in [&[][..], &["--search-only"][..]] {
+            let mut args = vec!["--config", enabled_str, "serve"];
+            args.extend_from_slice(extra);
+            args.extend_from_slice(&["--web-ui-dir", bad_ui_str]);
+            let out = btindexer_cmd().args(&args).output().expect("run serve bad ui");
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "expected exit 1 for args={args:?}, stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("invalid web UI directory"),
+                "expected web UI validation error for args={args:?}, got:\n{stderr}"
+            );
+            assert!(
+                !data_dir.exists(),
+                "validation must run before store creation for args={args:?}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+fn tcp_get_response(addr: SocketAddr, uri: &str, expected_status: &str) -> (String, String) {
+    let req = format!("GET {uri} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let resp = send_http_request_tcp(addr, &req).expect("TCP GET");
+    assert!(
+        resp.starts_with(expected_status),
+        "expected {expected_status} for {uri}, got:\n{resp}"
+    );
+    let (headers, body) = resp
+        .split_once("\r\n\r\n")
+        .expect("HTTP headers/body separator");
+    (headers.to_owned(), body.to_owned())
+}
+
+#[cfg(unix)]
+fn wait_for_tcp_healthz(addr: SocketAddr, child: &mut ChildGuard) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            panic!("btindexer exited early with {status} before /healthz became ready at {addr}");
+        }
+        if let Ok(resp) = send_http_request_tcp(
+            addr,
+            "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        ) && resp.starts_with("HTTP/1.1 200 OK")
+            && resp.contains(r#"{"status":"ok"}"#)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for TCP /healthz at {addr}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(unix)]
+fn seed_web_ui_search_only_fixture(
+    root: &Path,
+    config_web_ui_dir: Option<&Path>,
+) -> (PathBuf, PathBuf, SocketAddr) {
+    let data_dir = root.join("store data");
+    let valid_ui = root.join("web ui assets");
+    fs::create_dir_all(valid_ui.join("assets")).expect("mkdir assets");
+    fs::write(valid_ui.join("index.html"), "<!doctype html><title>btindexer UI</title>")
+        .expect("write index.html");
+    fs::write(valid_ui.join("assets/app-123.js"), "console.log('btindexer');")
+        .expect("write app-123.js");
+    fs::write(
+        valid_ui.join("favicon.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+    )
+    .expect("write favicon.svg");
+
+    let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let tcp_addr = probe.local_addr().expect("local addr");
+    drop(probe);
+
+    let cfg_path = root.join("btindexer webui.textproto");
+    let mut api_cfg = format!("  listen_addr: \"{tcp_addr}\"\n");
+    if let Some(ui_path) = config_web_ui_dir {
+        let _ = writeln!(api_cfg, "  web_ui_dir: \"{}\"", ui_path.display());
+    }
+    fs::write(
+        &cfg_path,
+        format!(
+            "storage {{\n  data_dir: \"{}\"\n}}\napi {{\n{api_cfg}}}\n",
+            data_dir.display()
+        ),
+    )
+    .expect("write cfg");
+
+    let live = populate_store(&cfg_path);
+    drop(live);
+    let rebuild = btindexer_cmd()
+        .args([
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+            "rebuild-search",
+        ])
+        .output()
+        .expect("rebuild-search");
+    assert_eq!(rebuild.status.code(), Some(0));
+
+    (cfg_path, valid_ui, tcp_addr)
+}
+
+#[cfg(unix)]
+fn assert_live_web_ui_and_api_endpoints(tcp_addr: SocketAddr) {
+    let (idx_hdrs, idx_body) = tcp_get_response(tcp_addr, "/", "HTTP/1.1 200 OK");
+    let idx_lower = idx_hdrs.to_ascii_lowercase();
+    assert!(idx_body.contains("<title>btindexer UI</title>"));
+    assert!(idx_lower.contains("content-security-policy:"));
+    assert!(idx_lower.contains("form-action 'self'"));
+    assert!(idx_lower.contains("cache-control: no-store"));
+    assert!(idx_lower.contains("x-content-type-options: nosniff"));
+    assert!(idx_lower.contains("referrer-policy: no-referrer"));
+
+    let (js_hdrs, js_body) =
+        tcp_get_response(tcp_addr, "/assets/app-123.js", "HTTP/1.1 200 OK");
+    assert_eq!(js_body, "console.log('btindexer');");
+    assert!(js_hdrs
+        .to_ascii_lowercase()
+        .contains("cache-control: public, max-age=31536000, immutable"));
+
+    let (svg_hdrs, svg_body) = tcp_get_response(tcp_addr, "/favicon.svg", "HTTP/1.1 200 OK");
+    let svg_lower = svg_hdrs.to_ascii_lowercase();
+    assert!(svg_body.contains("<svg"));
+    assert!(svg_lower.contains("content-security-policy:"));
+    assert!(svg_lower.contains("cache-control: no-store"));
+
+    let (_, search_body) = tcp_get_response(
+        tcp_addr,
+        "/v1/search?q=ubuntu%20NOT%20beta",
+        "HTTP/1.1 200 OK",
+    );
+    assert!(search_body.contains("Ubuntu 24.04 LTS"));
+    assert!(!search_body.contains("Ubuntu 24.10 beta"));
+
+    let (_, lookup_body) = tcp_get_response(
+        tcp_addr,
+        &format!("/v1/torrents/{}", sample_v1()),
+        "HTTP/1.1 200 OK",
+    );
+    let lookup_json: serde_json::Value = serde_json::from_str(&lookup_body).expect("lookup json");
+    assert_eq!(lookup_json["files"].as_array().expect("files").len(), 2);
+
+    for missing_route in ["/v1/unknown", "/v1/"] {
+        let (_, body) = tcp_get_response(tcp_addr, missing_route, "HTTP/1.1 404 Not Found");
+        let err_json: serde_json::Value = serde_json::from_str(&body).expect("404 json");
+        assert_eq!(err_json["code"], "not_found");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn bin_live_serve_web_ui_cli_override_beats_broken_config_and_serves_http() {
+    let dir = temp_dir_with_spaces("btindexer webui cli ");
+    let broken_cfg_ui = dir.path().join("definitely missing config webui");
+    let (cfg_path, valid_ui, tcp_addr) =
+        seed_web_ui_search_only_fixture(dir.path(), Some(&broken_cfg_ui));
+
+    let child = btindexer_cmd()
+        .args([
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+            "serve",
+            "--search-only",
+            "--web-ui-dir",
+            valid_ui.to_str().expect("utf8"),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve --search-only --web-ui-dir");
+    let mut child_guard = ChildGuard::new(child);
+
+    wait_for_tcp_healthz(tcp_addr, &mut child_guard);
+    assert_live_web_ui_and_api_endpoints(tcp_addr);
+
+    let pid_str = child_guard.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid_str])
+            .status()
+            .expect("kill")
+            .success()
+    );
+    assert_eq!(child_guard.wait_status().code(), Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn bin_live_serve_web_ui_from_config_serves_http_with_spaces_path() {
+    let dir = temp_dir_with_spaces("btindexer webui cfg ");
+    let (cfg_path, valid_ui, tcp_addr) = seed_web_ui_search_only_fixture(dir.path(), None);
+    let cfg_text = fs::read_to_string(&cfg_path).expect("read cfg");
+    let updated_cfg = cfg_text.replace(
+        "api {\n",
+        &format!("api {{\n  web_ui_dir: \"{}\"\n", valid_ui.display()),
+    );
+    fs::write(&cfg_path, updated_cfg).expect("rewrite cfg");
+
+    let child = btindexer_cmd()
+        .args([
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+            "serve",
+            "--search-only",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve --search-only");
+    let mut child_guard = ChildGuard::new(child);
+
+    wait_for_tcp_healthz(tcp_addr, &mut child_guard);
+    assert_live_web_ui_and_api_endpoints(tcp_addr);
 
     let pid_str = child_guard.id().to_string();
     assert!(

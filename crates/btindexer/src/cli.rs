@@ -61,6 +61,9 @@ pub enum Command {
         /// Serve read-only search/lookup/stats/health HTTP endpoints from existing `metadata.db` and `derived/` without binding DHT/uTP sockets.
         #[arg(long)]
         search_only: bool,
+        /// Directory containing prebuilt static web UI assets (`index.html`, `assets/`), overriding `api.web_ui_dir`.
+        #[arg(long, value_name = "PATH")]
+        web_ui_dir: Option<PathBuf>,
     },
     /// Search indexed torrents (queries the running daemon over UDS by default, or reads `metadata.db` with `--offline`).
     #[command(after_help = SEARCH_AFTER_HELP)]
@@ -219,13 +222,49 @@ mod tests {
     fn clap_parses_serve_default_and_search_only() {
         let default_cli = Cli::try_parse_from(["btindexer", "serve"]).expect("serve parses");
         assert_eq!(default_cli.config, None);
-        assert_eq!(default_cli.command, Command::Serve { search_only: false });
+        assert_eq!(
+            default_cli.command,
+            Command::Serve {
+                search_only: false,
+                web_ui_dir: None,
+            }
+        );
 
         let search_only_cli =
             Cli::try_parse_from(["btindexer", "serve", "--search-only"]).expect("search-only");
         assert_eq!(
             search_only_cli.command,
-            Command::Serve { search_only: true }
+            Command::Serve {
+                search_only: true,
+                web_ui_dir: None,
+            }
+        );
+
+        let web_ui_cli =
+            Cli::try_parse_from(["btindexer", "serve", "--web-ui-dir", "/path/to/webui"])
+                .expect("serve --web-ui-dir");
+        assert_eq!(
+            web_ui_cli.command,
+            Command::Serve {
+                search_only: false,
+                web_ui_dir: Some(PathBuf::from("/path/to/webui")),
+            }
+        );
+
+        let both_cli = Cli::try_parse_from([
+            "btindexer",
+            "serve",
+            "--search-only",
+            "--web-ui-dir",
+            "/path with spaces",
+        ])
+        .expect("serve --search-only --web-ui-dir");
+        assert_eq!(
+            both_cli.command,
+            Command::Serve {
+                search_only: true,
+                web_ui_dir: Some(PathBuf::from("/path with spaces")),
+            }
         );
     }
 
