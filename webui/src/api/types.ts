@@ -53,6 +53,41 @@ export type NdjsonLineResult =
   | { kind: "stream_error"; error: ApiErrorDto }
   | { kind: "malformed"; raw: string };
 
+/** Target field scope accepted by `QueryAstNode` (`field` variant). */
+export type QueryField = "name" | "files";
+
+/** Term inside a `near` proximity AST node (matches `bt_search::NearTermAst`). */
+export interface NearTermAst {
+  readonly value: string;
+  readonly quoted: boolean;
+}
+
+/** Public query AST node returned by `GET /v1/search/parse` (matches `bt_search::QueryAstNode`). */
+export type QueryAstNode =
+  | { readonly type: "term"; readonly value: string; readonly quoted: boolean }
+  | { readonly type: "near"; readonly slop: number; readonly terms: readonly NearTermAst[] }
+  | { readonly type: "field"; readonly field: QueryField; readonly child: QueryAstNode }
+  | { readonly type: "boost"; readonly weight: number; readonly child: QueryAstNode }
+  | { readonly type: "not"; readonly child: QueryAstNode }
+  | { readonly type: "and"; readonly children: readonly QueryAstNode[] }
+  | { readonly type: "or"; readonly children: readonly QueryAstNode[] }
+  | {
+      readonly type: "any";
+      readonly min_match: number;
+      readonly children: readonly QueryAstNode[];
+    };
+
+/** JSON response payload returned by `GET /v1/search/parse` (matches `dto::ParseQueryDto`). */
+export interface ParseQueryDto {
+  readonly ast: QueryAstNode;
+}
+
+/** Tagged result of calling `GET /v1/search/parse`. */
+export type QueryParseResult =
+  | { readonly kind: "ok"; readonly ast: QueryAstNode }
+  | { readonly kind: "aborted" }
+  | { readonly kind: "error"; readonly httpStatus?: number; readonly error: ApiErrorDto };
+
 /** Minimal fetch signature injected into API clients for deterministic testing. */
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
@@ -61,7 +96,8 @@ const V2_HASH_RE = /^[0-9a-fA-F]{64}$/;
 const POSITIVE_INT_RE = /^[1-9]\d*$/;
 const UNSAFE_URI_CHARS_RE = /[\x00-\x20\x7f]/;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+/** Returns `true` if `value` is a non-null, non-array object record. */
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
