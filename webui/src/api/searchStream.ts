@@ -83,6 +83,16 @@ function stripTrailingCr(line: string): string {
   return line.endsWith("\r") ? line.slice(0, -1) : line;
 }
 
+function isNdjsonContentType(headers: Headers): boolean {
+  const raw = headers.get("content-type");
+  if (raw === null) {
+    return false;
+  }
+  const semiIdx = raw.indexOf(";");
+  const mediaType = (semiIdx === -1 ? raw : raw.slice(0, semiIdx)).trim().toLowerCase();
+  return mediaType === "application/x-ndjson";
+}
+
 /** Validates `params` and constructs the `/v1/search` URL with encoded query parameters. */
 export function buildSearchUrl(params: SearchRequestParams): string {
   const q = params.q.trim();
@@ -201,6 +211,28 @@ export async function streamSearch(
       status: "http_error",
       httpStatus: response.status,
       error,
+    };
+  }
+
+  if (signal.aborted) {
+    void response.body?.cancel().catch(() => {});
+    return {
+      status: "stopped",
+      elapsedMs: Math.max(0, nowMs() - startedAtMs),
+      totalHits: 0,
+      malformedLineCount: 0,
+    };
+  }
+
+  if (!isNdjsonContentType(response.headers)) {
+    void response.body?.cancel().catch(() => {});
+    return {
+      status: "http_error",
+      httpStatus: response.status,
+      error: {
+        error: "Unexpected response Content-Type (expected application/x-ndjson)",
+        code: "invalid_content_type",
+      },
     };
   }
 

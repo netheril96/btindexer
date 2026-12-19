@@ -168,7 +168,11 @@ describe("streamSearch", () => {
         nowMs: () => 500,
         onBatch: (batch) => hits.push(...batch),
         onMalformedLine: (raw) => malformed.push(raw),
-        fetchFn: async () => new Response(makeByteStream([encoder.encode(payload)]), { status: 200 }),
+        fetchFn: async () =>
+          new Response(makeByteStream([encoder.encode(payload)]), {
+            status: 200,
+            headers: { "Content-Type": "application/x-ndjson" },
+          }),
       },
     );
 
@@ -238,7 +242,11 @@ describe("streamSearch", () => {
         signal: controller.signal,
         nowMs: () => 1000,
         onBatch: (batch) => hits.push(...batch),
-        fetchFn: async () => new Response(makeByteStream([encoder.encode(payload)]), { status: 200 }),
+        fetchFn: async () =>
+          new Response(makeByteStream([encoder.encode(payload)]), {
+            status: 200,
+            headers: { "Content-Type": "application/x-ndjson" },
+          }),
       },
     );
 
@@ -273,7 +281,11 @@ describe("streamSearch", () => {
         batchMaxSize: 250,
         nowMs: () => Date.now(),
         onBatch: (hits) => batches.push(hits),
-        fetchFn: async () => new Response(stream, { status: 200 }),
+        fetchFn: async () =>
+          new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "application/x-ndjson" },
+          }),
       },
     );
 
@@ -322,7 +334,11 @@ describe("streamSearch", () => {
         batchMaxSize: 3,
         nowMs: () => Date.now(),
         onBatch: (hits) => batches.push(hits.map((h) => h.id)),
-        fetchFn: async () => new Response(stream, { status: 200 }),
+        fetchFn: async () =>
+          new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "application/x-ndjson" },
+          }),
       },
     );
 
@@ -392,7 +408,10 @@ describe("streamSearch", () => {
         onBatch: () => {},
         fetchFn: async () => {
           controller.abort();
-          return new Response(neverEndingStream, { status: 200 });
+          return new Response(neverEndingStream, {
+            status: 200,
+            headers: { "Content-Type": "application/x-ndjson" },
+          });
         },
       },
     );
@@ -476,7 +495,11 @@ describe("streamSearch", () => {
         batchIntervalMs: 60,
         nowMs: () => Date.now(),
         onBatch: (hits) => batches.push(hits.map((h) => h.id)),
-        fetchFn: async () => new Response(failingStream, { status: 200 }),
+        fetchFn: async () =>
+          new Response(failingStream, {
+            status: 200,
+            headers: { "Content-Type": "application/x-ndjson" },
+          }),
       },
     );
 
@@ -504,7 +527,10 @@ describe("streamSearch", () => {
         onBatch: (batch) => hits.push(...batch.map((h) => h.id)),
         // No trailing newline!
         fetchFn: async () =>
-          new Response(makeByteStream([encoder.encode(makeTorrentJson(99))]), { status: 200 }),
+          new Response(makeByteStream([encoder.encode(makeTorrentJson(99))]), {
+            status: 200,
+            headers: { "Content-Type": "application/x-ndjson" },
+          }),
       },
     );
 
@@ -515,5 +541,81 @@ describe("streamSearch", () => {
       totalHits: 1,
       malformedLineCount: 0,
     });
+  });
+
+  it("accepts application/x-ndjson Content-Type case-insensitively with optional parameters", async () => {
+    for (const contentType of [
+      "application/x-ndjson",
+      "Application/X-NDJSON; charset=utf-8",
+      " application/x-ndjson ; charset=utf-8 ",
+    ]) {
+      const hits: number[] = [];
+      const controller = new AbortController();
+
+      const result = await streamSearch(
+        { q: "ubuntu", mode: "stream", limit: null, includeFiles: false },
+        {
+          signal: controller.signal,
+          nowMs: () => 100,
+          onBatch: (batch) => hits.push(...batch.map((h) => h.id)),
+          fetchFn: async () =>
+            new Response(makeByteStream([encoder.encode(`${makeTorrentJson(42)}\n`)]), {
+              status: 200,
+              headers: { "Content-Type": contentType },
+            }),
+        },
+      );
+
+      expect(hits).toEqual([42]);
+      expect(result).toEqual({
+        status: "eof",
+        elapsedMs: 0,
+        totalHits: 1,
+        malformedLineCount: 0,
+      });
+    }
+  });
+
+  it("rejects missing or non-ndjson Content-Type on 200 OK, cancels body, and fires zero callbacks", async () => {
+    for (const contentType of [
+      null,
+      "text/html",
+      "text/html; charset=utf-8",
+      "application/json",
+      "text/plain",
+    ]) {
+      const controller = new AbortController();
+      const onBatch = vi.fn();
+      const onMalformedLine = vi.fn();
+      const stream = makeByteStream([encoder.encode(`${makeTorrentJson(1)}\n{corrupt\n`)]);
+      const cancelSpy = vi.spyOn(stream, "cancel");
+
+      const response =
+        contentType === null
+          ? new Response(stream, { status: 200 })
+          : new Response(stream, { status: 200, headers: { "Content-Type": contentType } });
+
+      const result = await streamSearch(
+        { q: "ubuntu", mode: "stream", limit: null, includeFiles: false },
+        {
+          signal: controller.signal,
+          onBatch,
+          onMalformedLine,
+          fetchFn: async () => response,
+        },
+      );
+
+      expect(result).toEqual({
+        status: "http_error",
+        httpStatus: 200,
+        error: {
+          error: "Unexpected response Content-Type (expected application/x-ndjson)",
+          code: "invalid_content_type",
+        },
+      });
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      expect(onBatch).not.toHaveBeenCalled();
+      expect(onMalformedLine).not.toHaveBeenCalled();
+    }
   });
 });

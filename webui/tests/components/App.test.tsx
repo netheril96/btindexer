@@ -52,7 +52,10 @@ function makeNdjsonResponse(torrents: TorrentDto[]): Response {
       ctrl.close();
     },
   });
-  return new Response(stream, { status: 200 });
+  return new Response(stream, {
+    status: 200,
+    headers: { "Content-Type": "application/x-ndjson" },
+  });
 }
 
 describe("App", () => {
@@ -85,7 +88,10 @@ describe("App", () => {
     const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.startsWith("/v1/search")) {
-        return new Response(stream, { status: 200 });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "application/x-ndjson" },
+        });
       }
       return new Response(JSON.stringify({ ...t1, files: [{ path: "z.iso", size: 1000 }] }), {
         status: 200,
@@ -716,7 +722,12 @@ describe("App", () => {
               ctrl.enqueue(encoder.encode(`${JSON.stringify(t1)}\n`));
             },
           });
-          return Promise.resolve(new Response(s1, { status: 200 }));
+          return Promise.resolve(
+            new Response(s1, {
+              status: 200,
+              headers: { "Content-Type": "application/x-ndjson" },
+            }),
+          );
         }
         search2Signal = init?.signal;
         const s2 = new ReadableStream<Uint8Array>({
@@ -724,7 +735,12 @@ describe("App", () => {
             ctrl.enqueue(encoder.encode(`${JSON.stringify(t2)}\n`));
           },
         });
-        return Promise.resolve(new Response(s2, { status: 200 }));
+        return Promise.resolve(
+          new Response(s2, {
+            status: 200,
+            headers: { "Content-Type": "application/x-ndjson" },
+          }),
+        );
       }
       detailSignal = init?.signal;
       return new Promise<Response>(() => {
@@ -802,7 +818,7 @@ describe("App", () => {
               ctrl.close();
             },
           }),
-          { status: 200 },
+          { status: 200, headers: { "Content-Type": "application/x-ndjson" } },
         );
       }
       if (modeToServe === "stream_err_zero") {
@@ -814,7 +830,7 @@ describe("App", () => {
               ctrl.close();
             },
           }),
-          { status: 200 },
+          { status: 200, headers: { "Content-Type": "application/x-ndjson" } },
         );
       }
       return makeNdjsonResponse([]);
