@@ -1935,6 +1935,16 @@ fn resolve_dht_ip_families(raw: Option<&proto::DhtConfig>) -> Result<IpFamilies,
             "dht.disable_ipv4 and dht.disable_ipv6 cannot both be true".to_owned(),
         ));
     }
+    if disable_ipv4 && raw.is_some_and(|d| d.listen_ipv4.is_some()) {
+        return Err(ConfigError::InvalidConstraint(
+            "dht.disable_ipv4 is true, so dht.listen_ipv4 must not be set".to_owned(),
+        ));
+    }
+    if disable_ipv6 && raw.is_some_and(|d| d.listen_ipv6.is_some()) {
+        return Err(ConfigError::InvalidConstraint(
+            "dht.disable_ipv6 is true, so dht.listen_ipv6 must not be set".to_owned(),
+        ));
+    }
 
     let parsed_v4 = raw
         .and_then(|d| d.listen_ipv4.as_deref())
@@ -2134,6 +2144,18 @@ fn resolve_metainfo(
     if disable_tcp && disable_utp {
         return Err(ConfigError::InvalidConstraint(
             "metainfo.disable_tcp and metainfo.disable_utp cannot both be true".to_owned(),
+        ));
+    }
+    if disable_tcp && raw.is_some_and(|m| m.tcp_connect_timeout_ms.is_some()) {
+        return Err(ConfigError::InvalidConstraint(
+            "metainfo.disable_tcp is true, so metainfo.tcp_connect_timeout_ms must not be set"
+                .to_owned(),
+        ));
+    }
+    if disable_utp && raw.is_some_and(|m| m.utp_connect_timeout_ms.is_some()) {
+        return Err(ConfigError::InvalidConstraint(
+            "metainfo.disable_utp is true, so metainfo.utp_connect_timeout_ms must not be set"
+                .to_owned(),
         ));
     }
 
@@ -5528,6 +5550,129 @@ mod tests {
                     Err(ConfigError::StoragePathConflict { .. })
                 ),
                 "expected StoragePathConflict for derived={derived_dir}, listen_unix={listen_unix}, disable_persist={disable_persist}"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_dht_ip_families_reject_listen_overrides_and_round_trip() {
+        let host = hdd_host();
+
+        for bad_v4 in ["0.0.0.0:6881", "", "   ", "not-an-endpoint"] {
+            let raw = proto::Config {
+                dht: Some(proto::DhtConfig {
+                    disable_ipv4: true,
+                    listen_ipv4: Some(bad_v4.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_with_resources(&raw, &host),
+                    Err(ConfigError::InvalidConstraint(_))
+                ),
+                "expected InvalidConstraint for disable_ipv4=true with listen_ipv4={bad_v4:?}"
+            );
+        }
+
+        for bad_v6 in ["[::]:6881", "", "   ", "not-an-endpoint"] {
+            let raw = proto::Config {
+                dht: Some(proto::DhtConfig {
+                    disable_ipv6: true,
+                    listen_ipv6: Some(bad_v6.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_with_resources(&raw, &host),
+                    Err(ConfigError::InvalidConstraint(_))
+                ),
+                "expected InvalidConstraint for disable_ipv6=true with listen_ipv6={bad_v6:?}"
+            );
+        }
+
+        for dht in [
+            proto::DhtConfig {
+                disable_ipv4: true,
+                ..Default::default()
+            },
+            proto::DhtConfig {
+                disable_ipv6: true,
+                ..Default::default()
+            },
+        ] {
+            let raw = proto::Config {
+                dht: Some(dht),
+                ..Default::default()
+            };
+            let resolved = resolve_with_resources(&raw, &host).expect("valid single-family config");
+            assert_eq!(
+                resolve_with_resources(&resolved.to_proto(), &host).expect("round-trip"),
+                resolved
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_metainfo_transports_reject_timeout_overrides_and_round_trip() {
+        let host = hdd_host();
+
+        for bad_ms in [5_000_u32, 0] {
+            let raw_tcp = proto::Config {
+                metainfo: Some(proto::MetainfoConfig {
+                    disable_tcp: true,
+                    tcp_connect_timeout_ms: Some(bad_ms),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_with_resources(&raw_tcp, &host),
+                    Err(ConfigError::InvalidConstraint(_))
+                ),
+                "expected InvalidConstraint for disable_tcp=true with tcp_connect_timeout_ms={bad_ms}"
+            );
+
+            let raw_utp = proto::Config {
+                metainfo: Some(proto::MetainfoConfig {
+                    disable_utp: true,
+                    utp_connect_timeout_ms: Some(bad_ms),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    resolve_with_resources(&raw_utp, &host),
+                    Err(ConfigError::InvalidConstraint(_))
+                ),
+                "expected InvalidConstraint for disable_utp=true with utp_connect_timeout_ms={bad_ms}"
+            );
+        }
+
+        for metainfo in [
+            proto::MetainfoConfig {
+                disable_tcp: true,
+                ..Default::default()
+            },
+            proto::MetainfoConfig {
+                disable_utp: true,
+                ..Default::default()
+            },
+        ] {
+            let raw = proto::Config {
+                metainfo: Some(metainfo),
+                ..Default::default()
+            };
+            let resolved =
+                resolve_with_resources(&raw, &host).expect("valid single-transport config");
+            assert_eq!(
+                resolve_with_resources(&resolved.to_proto(), &host).expect("round-trip"),
+                resolved
             );
         }
     }

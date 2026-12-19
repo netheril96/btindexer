@@ -178,7 +178,9 @@ search {
 
 - **Contradictory `disable_*` flags:**
   - `dht.disable_ipv4` and `dht.disable_ipv6` cannot both be `true`.
+  - `dht.disable_ipv4: true` rejects setting `dht.listen_ipv4`, and `dht.disable_ipv6: true` rejects setting `dht.listen_ipv6`.
   - `metainfo.disable_tcp` and `metainfo.disable_utp` cannot both be `true`.
+  - `metainfo.disable_tcp: true` rejects setting `metainfo.tcp_connect_timeout_ms`, and `metainfo.disable_utp: true` rejects setting `metainfo.utp_connect_timeout_ms`.
   - `dht.disable_default_bootstrap_nodes: true` fails if `dht.bootstrap_nodes` is empty.
   - `dht.disable_node_persistence: true` rejects setting `dht.persisted_nodes_path` or `dht.max_persisted_nodes_per_family`.
   - `api.disable_api: true` rejects setting any other `api.*` field (`listen_addr`, `listen_unix`, `unix_socket_mode`, `scan_chunk_size`, `max_concurrent_searches`, `web_ui_dir`).

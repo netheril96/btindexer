@@ -281,19 +281,27 @@ pub fn parse_cgroup_v1_cpu_quota(
 }
 
 #[cfg(target_os = "linux")]
-fn read_bounded_string(path: &Path) -> Option<String> {
-    use std::io::Read as _;
+fn read_bounded_result(path: &Path) -> Result<String, std::io::Error> {
+    use std::io::{self, Read as _};
 
-    let file = fs::File::open(path).ok()?;
+    let file = fs::File::open(path)?;
     let cap = u64::try_from(MAX_SYSFS_READ_BYTES)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
     let mut buf = Vec::new();
-    file.take(cap).read_to_end(&mut buf).ok()?;
+    file.take(cap).read_to_end(&mut buf)?;
     if buf.len() > MAX_SYSFS_READ_BYTES {
-        return None;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds {MAX_SYSFS_READ_BYTES} byte read cap"),
+        ));
     }
-    String::from_utf8(buf).ok()
+    String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+#[cfg(target_os = "linux")]
+fn read_bounded_string(path: &Path) -> Option<String> {
+    read_bounded_result(path).ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -527,6 +535,42 @@ impl SysHostProbe {
     }
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
+fn probe_non_linux_with_cpu_fn<C>(cpu_fn: C) -> HostResources
+where
+    C: FnOnce() -> Option<NonZeroUsize>,
+{
+    let mut warnings = vec![ProbeWarning::RamFallback];
+    let cpu_count = if let Some(n) = cpu_fn() {
+        n
+    } else {
+        warnings.push(ProbeWarning::CpuFallback);
+        DEFAULT_CPU_COUNT
+    };
+    warnings.extend([
+        ProbeWarning::StorageFallback {
+            role: StorageRole::Metadata,
+            reason: "non-Linux platform".to_owned(),
+        },
+        ProbeWarning::StorageFallback {
+            role: StorageRole::Derived,
+            reason: "non-Linux platform".to_owned(),
+        },
+        ProbeWarning::StorageFallback {
+            role: StorageRole::SearchIndex,
+            reason: "non-Linux platform".to_owned(),
+        },
+    ]);
+    HostResources {
+        total_ram_bytes: DEFAULT_RAM_BYTES,
+        cpu_count,
+        metadata_storage: StorageKind::Hdd,
+        derived_storage: StorageKind::Hdd,
+        search_index_storage: StorageKind::Hdd,
+        warnings,
+    }
+}
+
 impl HostProbe for SysHostProbe {
     #[cfg(target_os = "linux")]
     fn probe(
@@ -550,29 +594,7 @@ impl HostProbe for SysHostProbe {
         _derived_path: &Path,
         _search_index_path: &Path,
     ) -> HostResources {
-        HostResources {
-            total_ram_bytes: DEFAULT_RAM_BYTES,
-            cpu_count: DEFAULT_CPU_COUNT,
-            metadata_storage: StorageKind::Hdd,
-            derived_storage: StorageKind::Hdd,
-            search_index_storage: StorageKind::Hdd,
-            warnings: vec![
-                ProbeWarning::RamFallback,
-                ProbeWarning::CpuFallback,
-                ProbeWarning::StorageFallback {
-                    role: StorageRole::Metadata,
-                    reason: "non-Linux platform".to_owned(),
-                },
-                ProbeWarning::StorageFallback {
-                    role: StorageRole::Derived,
-                    reason: "non-Linux platform".to_owned(),
-                },
-                ProbeWarning::StorageFallback {
-                    role: StorageRole::SearchIndex,
-                    reason: "non-Linux platform".to_owned(),
-                },
-            ],
-        }
+        probe_non_linux_with_cpu_fn(|| std::thread::available_parallelism().ok())
     }
 }
 
@@ -627,13 +649,22 @@ fn read_rotational_from_sysfs(
     let block_dir = sys_root.join("dev/block").join(format!("{major}:{minor}"));
     let direct_path = block_dir.join("queue/rotational");
 
-    if let Ok(contents) = fs::read_to_string(&direct_path) {
-        return parse_rotational(&contents).ok_or_else(|| {
-            format!(
-                "unrecognized rotational value in '{}'",
+    match read_bounded_result(&direct_path) {
+        Ok(contents) => {
+            return parse_rotational(&contents).ok_or_else(|| {
+                format!(
+                    "unrecognized rotational value in '{}'",
+                    direct_path.display()
+                )
+            });
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "cannot read rotational flag at '{}': {err}",
                 direct_path.display()
-            )
-        });
+            ));
+        }
     }
 
     let canonical_block = fs::canonicalize(&block_dir).map_err(|e| {
@@ -653,7 +684,7 @@ fn read_rotational_from_sysfs(
         })?
         .join("queue/rotational");
 
-    let contents = fs::read_to_string(&parent_rotational).map_err(|e| {
+    let contents = read_bounded_result(&parent_rotational).map_err(|e| {
         format!(
             "cannot read rotational flag at '{}': {e}",
             parent_rotational.display()
@@ -1425,5 +1456,47 @@ malformed_no_colons
                 }
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_rotational_from_sysfs_enforces_bounded_read_limit() {
+        let temp = TempDir::new().expect("create tempdir");
+        let sys_root = temp.path().join("sys");
+
+        // 1. Direct `dev/block/<major>:<minor>/queue/rotational` exceeding 64 KiB fails closed.
+        let direct_queue = sys_root.join("dev/block/8:0/queue");
+        fs::create_dir_all(&direct_queue).unwrap();
+        let mut oversized = vec![b' '; MAX_SYSFS_READ_BYTES];
+        oversized.extend_from_slice(b"0\n");
+        fs::write(direct_queue.join("rotational"), &oversized).unwrap();
+        let direct_err = read_rotational_from_sysfs(&sys_root, 8, 0)
+            .expect_err("oversized direct rotational file must fail");
+        assert!(direct_err.contains("cannot read rotational flag"));
+
+        // 2. Partition symlink parent `queue/rotational` exceeding 64 KiB also fails closed.
+        let disk_dir = sys_root.join("devices/pci/sda");
+        let part_dir = disk_dir.join("sda1");
+        fs::create_dir_all(disk_dir.join("queue")).unwrap();
+        fs::create_dir_all(&part_dir).unwrap();
+        fs::write(disk_dir.join("queue/rotational"), &oversized).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&part_dir, sys_root.join("dev/block/8:1")).unwrap();
+        let parent_err = read_rotational_from_sysfs(&sys_root, 8, 1)
+            .expect_err("oversized parent rotational file must fail");
+        assert!(parent_err.contains("cannot read rotational flag"));
+    }
+
+    #[test]
+    fn probe_non_linux_uses_detected_cpus_and_warns_only_on_fallback() {
+        let detected = probe_non_linux_with_cpu_fn(|| NonZeroUsize::new(12));
+        assert_eq!(detected.cpu_count.get(), 12);
+        assert_eq!(detected.total_ram_bytes, DEFAULT_RAM_BYTES);
+        assert!(!detected.warnings.contains(&ProbeWarning::CpuFallback));
+        assert!(detected.warnings.contains(&ProbeWarning::RamFallback));
+
+        let fallback = probe_non_linux_with_cpu_fn(|| None);
+        assert_eq!(fallback.cpu_count, DEFAULT_CPU_COUNT);
+        assert!(fallback.warnings.contains(&ProbeWarning::CpuFallback));
     }
 }
