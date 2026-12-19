@@ -321,6 +321,7 @@ describe("DetailsPane", () => {
       />,
     );
     expect(screen.getByText(/HTTP 501 \[lookup_unavailable\]/)).toBeInTheDocument();
+    expect(screen.getByText(/Point lookup is unavailable on this server/i)).toBeInTheDocument();
     expect(screen.getByText(/re-run the search to inspect file lists/i)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Retry" }));
     expect(onRetry).toHaveBeenCalledTimes(1);

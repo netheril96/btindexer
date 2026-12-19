@@ -409,7 +409,7 @@ fn render_lookup_result(result: Result<Option<TorrentWithStats>, LookupError>) -
         Ok(None) => api_error_response(StatusCode::NOT_FOUND, "torrent not found", "not_found"),
         Err(LookupError::Unavailable) => api_error_response(
             StatusCode::NOT_IMPLEMENTED,
-            "point lookup is unavailable in search-only mode",
+            "point lookup is unavailable",
             "lookup_unavailable",
         ),
         Err(LookupError::Cancelled) => api_error_response(
@@ -1151,6 +1151,7 @@ mod tests {
         let json_501: serde_json::Value =
             serde_json::from_str(&response_text(resp_501).await).expect("json 501");
         assert_eq!(json_501["code"], "lookup_unavailable");
+        assert_eq!(json_501["error"], "point lookup is unavailable");
 
         // 503 Cancelled
         let (state_503, _tx5) = test_state(

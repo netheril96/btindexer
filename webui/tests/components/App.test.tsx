@@ -357,7 +357,7 @@ describe("App", () => {
           return Promise.resolve(
             new Response(
               JSON.stringify({
-                error: "point lookup is unavailable in search-only mode",
+                error: "point lookup is unavailable",
                 code: "lookup_unavailable",
               }),
               { status: 501 },
@@ -402,6 +402,7 @@ describe("App", () => {
     // First B lookup returns 501 lookup_unavailable with explicit include_files hint & Retry button.
     await waitFor(() => {
       expect(screen.getByText(/lookup_unavailable/)).toBeInTheDocument();
+      expect(screen.getByText(/Point lookup is unavailable on this server/i)).toBeInTheDocument();
       expect(screen.getByText(/re-run the search to inspect file lists/i)).toBeInTheDocument();
     });
 

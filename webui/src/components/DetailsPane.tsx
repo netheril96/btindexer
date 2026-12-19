@@ -129,7 +129,7 @@ export function DetailsPane({
           </div>
           {isLookupUnavailable && (
             <div className="banner banner--info">
-              Point lookup is unavailable in search-only mode. Enable <code>include_files</code> and
+              Point lookup is unavailable on this server. Enable <code>include_files</code> and
               re-run the search to inspect file lists.
             </div>
           )}
