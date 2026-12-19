@@ -12,6 +12,7 @@ workspace = true
 bt-config = { path = "../bt-config" }
 bt-dht = { path = "../bt-dht" }
 bt-protocol = { path = "../bt-protocol" }
+btindexer = { path = "../btindexer" }
 clap.workspace = true
 http.workspace = true
 http-body-util.workspace = true

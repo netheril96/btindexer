@@ -8,7 +8,9 @@ use bt_dht::DhtMetricsSnapshot;
 use bt_metainfo::MetainfoMetricsSnapshot;
 use bt_protocol::infohash::InfoHash;
 use bt_protocol::metainfo::TorrentFile;
-use bt_search::{QueryAstNode, SearchHit, SearchIndexMetricsSnapshot, SearchIndexStatsSnapshot};
+use bt_search::{
+    QueryAstNode, SearchHit, SearchIndexMetricsSnapshot, SearchIndexStatsSnapshot, SearchMode,
+};
 use bt_store::{StoreStats, SwarmStats, TorrentFlags, TorrentId, TorrentWithStats};
 use serde::{Deserialize, Serialize};
 
@@ -102,6 +104,51 @@ impl ServerMode {
         match self {
             Self::Daemon => "daemon",
             Self::SearchOnly => "search_only",
+        }
+    }
+}
+
+/// Search execution strategy query parameter for `GET /v1/search`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiSearchMode {
+    /// Unranked streaming lookup using the Tantivy inverted index (default).
+    #[default]
+    Stream,
+    /// BM25-ranked top-K lookup using the Tantivy inverted index.
+    Ranked,
+    /// Case-insensitive literal substring scan directly over `metadata.db`.
+    Linear,
+}
+
+impl ApiSearchMode {
+    /// Returns the stable `snake_case` wire string for this search mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stream => "stream",
+            Self::Ranked => "ranked",
+            Self::Linear => "linear",
+        }
+    }
+}
+
+impl From<ApiSearchMode> for SearchMode {
+    fn from(mode: ApiSearchMode) -> Self {
+        match mode {
+            ApiSearchMode::Stream => Self::IndexedStream,
+            ApiSearchMode::Ranked => Self::IndexedRanked,
+            ApiSearchMode::Linear => Self::LinearScan,
+        }
+    }
+}
+
+impl From<SearchMode> for ApiSearchMode {
+    fn from(mode: SearchMode) -> Self {
+        match mode {
+            SearchMode::IndexedStream => Self::Stream,
+            SearchMode::IndexedRanked => Self::Ranked,
+            SearchMode::LinearScan => Self::Linear,
         }
     }
 }
@@ -323,10 +370,20 @@ pub struct StatsDto {
 }
 
 /// Response body returned by `GET /healthz`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthDto {
     /// Readiness status string (e.g. `"ok"`).
-    pub status: &'static str,
+    pub status: Cow<'static, str>,
+}
+
+impl HealthDto {
+    /// Returns a healthy `"ok"` readiness payload.
+    #[must_use]
+    pub const fn ok() -> Self {
+        Self {
+            status: Cow::Borrowed("ok"),
+        }
+    }
 }
 
 impl From<TorrentFile> for FileDto {
@@ -968,9 +1025,43 @@ mod tests {
             })
         );
 
-        let health = HealthDto { status: "ok" };
+        let health = HealthDto::ok();
         let health_val = serde_json::to_value(&health).expect("serialize health");
         assert_eq!(health_val, serde_json::json!({ "status": "ok" }));
+    }
+
+    #[test]
+    fn health_dto_serde_round_trip() {
+        let health = HealthDto::ok();
+        let json = serde_json::to_string(&health).expect("serialize health");
+        assert_eq!(json, r#"{"status":"ok"}"#);
+        let decoded: HealthDto = serde_json::from_str(&json).expect("deserialize health");
+        assert_eq!(decoded, health);
+        assert_eq!(decoded.status, "ok");
+    }
+
+    #[test]
+    fn api_search_mode_wire_strings_and_round_trip() {
+        for (api_mode, search_mode, wire) in [
+            (ApiSearchMode::Stream, SearchMode::IndexedStream, "stream"),
+            (ApiSearchMode::Ranked, SearchMode::IndexedRanked, "ranked"),
+            (ApiSearchMode::Linear, SearchMode::LinearScan, "linear"),
+        ] {
+            assert_eq!(api_mode.as_str(), wire);
+            assert_eq!(SearchMode::from(api_mode), search_mode);
+            assert_eq!(ApiSearchMode::from(search_mode), api_mode);
+            assert_eq!(ApiSearchMode::from(SearchMode::from(api_mode)), api_mode);
+            assert_eq!(SearchMode::from(ApiSearchMode::from(search_mode)), search_mode);
+            assert_eq!(
+                serde_json::to_value(api_mode).expect("serialize ApiSearchMode"),
+                serde_json::json!(wire)
+            );
+            assert_eq!(
+                serde_json::from_str::<ApiSearchMode>(&format!("\"{wire}\""))
+                    .expect("deserialize ApiSearchMode"),
+                api_mode
+            );
+        }
     }
 
     #[test]

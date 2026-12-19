@@ -111,7 +111,7 @@ mod unix_impl {
 
     use super::{MAX_BODY_BYTES, MAX_NDJSON_LINE_BYTES, UdsClient, percent_encode_query_value};
     use crate::cli::LookupHash;
-    use crate::dto::{ApiErrorDto, StatsDto, TorrentDto};
+    use crate::dto::{ApiErrorDto, ApiSearchMode, StatsDto, TorrentDto};
     use crate::error::AppError;
     use std::fmt::Write as _;
     use std::num::NonZeroUsize;
@@ -191,11 +191,7 @@ mod unix_impl {
         where
             F: FnMut(TorrentDto) -> Result<(), AppError>,
         {
-            let mode_str = match mode {
-                SearchMode::IndexedStream => "stream",
-                SearchMode::IndexedRanked => "ranked",
-                SearchMode::LinearScan => "linear",
-            };
+            let mode_str = ApiSearchMode::from(mode).as_str();
             let mut uri = format!(
                 "/v1/search?q={}&include_files={include_files}&mode={mode_str}",
                 percent_encode_query_value(raw_query)

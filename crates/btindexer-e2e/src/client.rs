@@ -3,164 +3,25 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use btindexer::uds_client::percent_encode_query_value;
 use http::header::{CACHE_CONTROL, CONNECTION, CONTENT_TYPE, HOST, X_CONTENT_TYPE_OPTIONS};
 use http::{HeaderMap, HeaderName, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt as _, Empty, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
-use serde::Deserialize;
 use tokio::net::UnixStream;
 use tokio::task::JoinHandle;
+
+pub use btindexer::dto::{
+    ApiErrorDto, CrawlerStatsDto, DhtStatsDto, FileDto, HealthDto, MetainfoStatsDto,
+    SearchIndexStatsDto, ServerMode, StatsDto, StoreStatsDto, SwarmStatsDto, TorrentDto,
+};
 
 use crate::error::E2eError;
 
 const EXPECTED_CONTENT_TYPE_NDJSON: &str = "application/x-ndjson";
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NDJSON_LINE_BYTES: usize = 4 * 1024 * 1024;
-
-/// Deserialized file entry returned by `/v1/torrents/{hash}` and `/v1/search?include_files=true`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct FileDto {
-    pub path: String,
-    pub size: u64,
-}
-
-/// Deserialized swarm discovery and passive DHT activity metrics.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct SwarmStatsDto {
-    pub last_seen_at: u64,
-    pub discovery_peers: u32,
-    pub passive_hits_total: u64,
-    pub recent_activity_milli: u32,
-}
-
-/// Deserialized torrent record returned by `/v1/torrents/{hash}` and `/v1/search`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct TorrentDto {
-    pub id: u64,
-    pub v1_hash: Option<String>,
-    pub v2_hash: Option<String>,
-    pub magnet: String,
-    pub name: String,
-    pub total_size: u64,
-    pub file_count: u64,
-    pub source: Option<String>,
-    pub private: bool,
-    pub files_truncated: bool,
-    pub files_unknown: bool,
-    pub discovered_at: u64,
-    pub files: Option<Vec<FileDto>>,
-    pub stats: Option<SwarmStatsDto>,
-}
-
-/// Deserialized JSON error body returned by `btindexer` API handlers.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ApiErrorDto {
-    pub error: String,
-    pub code: String,
-}
-
-/// Deserialized permanent SQLite and derived Fjall store metrics.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct StoreStatsDto {
-    pub max_id: u64,
-    pub torrent_count: u64,
-    pub db_size_bytes: u64,
-    pub last_indexed_id: Option<u64>,
-    pub derived_locked: bool,
-    pub dirty_stats_entries: Option<usize>,
-    pub dropped_stats_updates: Option<u64>,
-    pub triage_cache_len: Option<usize>,
-    pub in_flight_count: Option<usize>,
-}
-
-/// Deserialized DHT metrics snapshot (mirrors Plan 03 / Plan 08 `DhtStatsDto`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub struct DhtStatsDto {
-    pub packets_sent: u64,
-    pub packets_received: u64,
-    pub malformed_dropped: u64,
-    pub rate_limited_dropped: u64,
-    pub passive_announces_emitted: u64,
-    pub passive_announces_dropped: u64,
-    pub outbound_timeouts: u64,
-    pub bep42_rekeys: u64,
-}
-
-/// Deserialized metainfo fetcher metrics snapshot (mirrors Plan 04 / Plan 08 `MetainfoStatsDto`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub struct MetainfoStatsDto {
-    pub tcp_attempts: u64,
-    pub utp_attempts: u64,
-    pub tcp_success: u64,
-    pub utp_success: u64,
-    pub rate_limited: u64,
-    pub timeouts: u64,
-    pub peer_rejects: u64,
-    pub hash_mismatches: u64,
-    pub invalid_metainfo: u64,
-}
-
-/// Deserialized crawler pipeline metrics snapshot (mirrors Plan 07 / Plan 08 `CrawlerStatsDto`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub struct CrawlerStatsDto {
-    pub bootstrap_runs: u64,
-    pub bootstrap_errors: u64,
-    pub discovered_nodes_dropped: u64,
-    pub samples_received: u64,
-    pub passive_announces_received: u64,
-    pub triaged_new: u64,
-    pub triaged_known: u64,
-    pub triaged_skipped: u64,
-    pub triage_errors: u64,
-    pub get_peers_ok: u64,
-    pub get_peers_empty: u64,
-    pub metadata_fetched: u64,
-    pub metadata_failed: u64,
-    pub metadata_rate_limited: u64,
-    pub filter_rejected_private: u64,
-    pub filter_rejected_name_short: u64,
-    pub filter_rejected_size_small: u64,
-    pub invalid_record_errors: u64,
-    pub torrents_persisted: u64,
-    pub persist_errors: u64,
-    pub failed_batch_errors: u64,
-    pub banned_batch_errors: u64,
-    pub stats_flushed: u64,
-    pub stats_flush_errors: u64,
-    pub wal_checkpoint_errors: u64,
-}
-
-/// Deserialized Tantivy search index metrics (mirrors Plan 19 `SearchIndexStatsDto`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub struct SearchIndexStatsDto {
-    pub last_indexed_id: u64,
-    pub lag_rows: u64,
-    pub docs: u64,
-    pub segments: u64,
-    pub disk_bytes: u64,
-    pub commits_total: Option<u64>,
-    pub docs_indexed_total: Option<u64>,
-    pub last_commit_duration_ms: Option<u64>,
-    pub catching_up: Option<bool>,
-}
-
-/// Deserialized `GET /v1/stats` response payload.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct StatsDto {
-    pub mode: String,
-    pub store: StoreStatsDto,
-    pub search_index: Option<SearchIndexStatsDto>,
-    pub dht: Option<DhtStatsDto>,
-    pub metainfo: Option<MetainfoStatsDto>,
-    pub crawler: Option<CrawlerStatsDto>,
-}
-
-/// Deserialized `GET /healthz` response payload.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct HealthDto {
-    pub status: String,
-}
 
 /// Async HTTP/1.1 client speaking to `btindexer` over a host-mounted Unix domain socket.
 #[derive(Debug, Clone)]
@@ -228,9 +89,7 @@ impl UdsApiClient {
     ///
     /// Returns [`E2eError::Io`] on socket connect failure or [`E2eError::Http`] on protocol/status errors.
     pub async fn lookup_torrent(&self, hash: &str) -> Result<Option<TorrentDto>, E2eError> {
-        let mut path = String::with_capacity(80);
-        path.push_str("/v1/torrents/");
-        percent_encode_query_value(hash, &mut path);
+        let path = format!("/v1/torrents/{}", percent_encode_query_value(hash));
         let (status, headers, body) = self.get_raw(&path).await?;
         verify_security_headers(&headers)?;
         match status {
@@ -262,10 +121,10 @@ impl UdsApiClient {
         include_files: bool,
         limit: Option<usize>,
     ) -> Result<Vec<TorrentDto>, E2eError> {
-        let mut path = String::with_capacity(64);
-        path.push_str("/v1/search?q=");
-        percent_encode_query_value(query, &mut path);
-        let _ = write!(path, "&include_files={include_files}");
+        let mut path = format!(
+            "/v1/search?q={}&include_files={include_files}",
+            percent_encode_query_value(query)
+        );
         if let Some(limit) = limit {
             let _ = write!(path, "&limit={limit}");
         }
@@ -513,22 +372,6 @@ fn parse_ndjson_line(line: &[u8]) -> Result<TorrentDto, E2eError> {
     }
 }
 
-fn percent_encode_query_value(input: &str, out: &mut String) {
-    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
-    for &byte in input.as_bytes() {
-        if matches!(
-            byte,
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~'
-        ) {
-            out.push(char::from(byte));
-        } else {
-            out.push('%');
-            out.push(char::from(HEX_UPPER[usize::from(byte >> 4)]));
-            out.push(char::from(HEX_UPPER[usize::from(byte & 0x0f)]));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -596,8 +439,8 @@ mod tests {
                     "mode":"daemon",
                     "store":{"max_id":7,"torrent_count":7,"db_size_bytes":65536,"last_indexed_id":7,"derived_locked":false,"dirty_stats_entries":0,"dropped_stats_updates":0,"triage_cache_len":7,"in_flight_count":0},
                     "search_index":{"last_indexed_id":7,"lag_rows":0,"docs":7,"segments":1,"disk_bytes":4096,"commits_total":1,"docs_indexed_total":7,"last_commit_duration_ms":5,"catching_up":false},
-                    "dht":{"packets_sent":100,"packets_received":90,"malformed_dropped":0,"rate_limited_dropped":0,"passive_announces_emitted":2,"passive_announces_dropped":0,"outbound_timeouts":1,"bep42_rekeys":2},
-                    "metainfo":{"tcp_attempts":6,"utp_attempts":2,"tcp_success":6,"utp_success":1,"rate_limited":0,"timeouts":0,"peer_rejects":0,"hash_mismatches":0,"invalid_metainfo":0}
+                    "dht":{"packets_sent":100,"packets_received":90,"malformed_dropped":0,"rate_limited_dropped":0,"passive_announces_emitted":2,"passive_announces_dropped":0,"outbound_timeouts":1,"bep42_rekeys":2,"routing_nodes_v4":0,"routing_nodes_v6":0},
+                    "metainfo":{"tcp_attempts":6,"utp_attempts":2,"tcp_success":6,"utp_success":1,"v4_attempts":8,"v4_success":7,"v6_attempts":0,"v6_success":0,"rate_limited":0,"timeouts":0,"connect_errors":0,"handshake_errors":0,"missing_metadata":0,"protocol_errors":0,"peer_rejects":0,"hash_mismatches":0,"invalid_metainfo":0}
                 }"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\n\r\n{body}",
@@ -645,7 +488,7 @@ mod tests {
         assert_eq!(health.status, "ok");
 
         let stats = client.stats().await.unwrap();
-        assert_eq!(stats.mode, "daemon");
+        assert_eq!(stats.mode, ServerMode::Daemon);
         assert_eq!(stats.store.torrent_count, 7);
         let search_index = stats.search_index.expect("search_index stats");
         assert_eq!(search_index.last_indexed_id, 7);

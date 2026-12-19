@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use btindexer_e2e::client::{StatsDto, TorrentDto, UdsApiClient};
+use btindexer_e2e::client::{ServerMode, StatsDto, TorrentDto, UdsApiClient};
 use btindexer_e2e::configs::{
     QbtConfigVariant, render_btindexer_textproto, render_qbittorrent_conf,
     render_transmission_settings_json,
@@ -669,7 +669,7 @@ async fn seed_phase_b_and_wait_convergence(
         POLL_INTERVAL,
         || async {
             let stats = client.stats().await?;
-            let converged = stats.mode == "daemon"
+            let converged = stats.mode == ServerMode::Daemon
                 && stats.store.torrent_count >= 7
                 && stats.search_index.is_some_and(|si| {
                     si.lag_rows == 0

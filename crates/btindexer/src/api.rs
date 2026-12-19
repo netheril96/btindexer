@@ -20,7 +20,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{any, get};
-use bt_search::{ParsedQuery, SearchEngine, SearchError, SearchMode, SearchRequest, SearchStream};
+use bt_search::{ParsedQuery, SearchEngine, SearchError, SearchRequest, SearchStream};
 use bt_store::{TorrentId, TorrentWithStats};
 use futures_util::stream;
 use serde::Deserialize;
@@ -28,6 +28,7 @@ use tokio::sync::watch;
 use tower_http::services::ServeDir;
 
 use crate::cli::{LookupHash, parse_lookup_hash};
+pub use crate::dto::ApiSearchMode;
 use crate::dto::{ApiErrorDto, HealthDto, ParseQueryDto, StatsDto, TorrentDto};
 use crate::error::{ApiError, LookupError};
 use crate::metrics::{CONTENT_TYPE_PROMETHEUS, render_prometheus_metrics};
@@ -83,29 +84,6 @@ pub struct ApiState {
     pub shutdown_rx: watch::Receiver<bool>,
     /// Verified static web UI directory, if enabled.
     pub web_ui_dir: Option<VerifiedWebUiDir>,
-}
-
-/// Search execution strategy query parameter for `GET /v1/search`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApiSearchMode {
-    /// Unranked streaming lookup using the Tantivy inverted index (default).
-    #[default]
-    Stream,
-    /// BM25-ranked top-K lookup using the Tantivy inverted index.
-    Ranked,
-    /// Case-insensitive literal substring scan directly over `metadata.db`.
-    Linear,
-}
-
-impl From<ApiSearchMode> for SearchMode {
-    fn from(mode: ApiSearchMode) -> Self {
-        match mode {
-            ApiSearchMode::Stream => Self::IndexedStream,
-            ApiSearchMode::Ranked => Self::IndexedRanked,
-            ApiSearchMode::Linear => Self::LinearScan,
-        }
-    }
 }
 
 /// Query parameters for `GET /v1/search`.
@@ -511,7 +489,7 @@ async fn metrics_handler(State(state): State<ApiState>) -> Response {
 
 async fn healthz_handler(State(state): State<ApiState>) -> Response {
     match state.health.check().await {
-        Ok(()) => (StatusCode::OK, Json(HealthDto { status: "ok" })).into_response(),
+        Ok(()) => (StatusCode::OK, Json(HealthDto::ok())).into_response(),
         Err(err) => {
             tracing::warn!(error = %err, "health check failed");
             api_error_response(
@@ -563,7 +541,7 @@ mod tests {
     use axum::http::Request;
     use bt_protocol::infohash::{InfoHash, InfoHashV1, InfoHashV2};
     use bt_protocol::metainfo::TorrentFile;
-    use bt_search::{SEARCH_CHANNEL_CAPACITY, SearchFuture, SearchHit};
+    use bt_search::{SEARCH_CHANNEL_CAPACITY, SearchFuture, SearchHit, SearchMode};
     use bt_store::{StoreError, StoredTorrent, SwarmStats, TorrentFlags, TorrentId};
     use http_body_util::BodyExt as _;
     use tokio::sync::mpsc;

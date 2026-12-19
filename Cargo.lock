@@ -428,6 +428,7 @@ dependencies = [
  "bt-config",
  "bt-dht",
  "bt-protocol",
+ "btindexer",
  "clap",
  "http",
  "http-body-util",
