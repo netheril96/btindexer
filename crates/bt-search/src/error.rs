@@ -59,7 +59,7 @@ pub enum QueryError {
         offset: usize,
     },
 
-    /// Parenthesis or `NOT` nesting exceeded [`crate::MAX_QUERY_DEPTH`].
+    /// Parenthesis, `NOT`, or field-scope nesting exceeded [`crate::MAX_QUERY_DEPTH`].
     #[error("query nesting exceeds maximum depth of {max}")]
     NestingTooDeep {
         /// Configured maximum nesting depth.
@@ -90,6 +90,27 @@ pub enum QueryError {
     #[error("empty parentheses at byte offset {offset}")]
     EmptyParens {
         /// Byte offset of the opening `(`.
+        offset: usize,
+    },
+
+    /// Advanced query syntax (such as field scopes) cannot be negated or contain `NOT`.
+    #[error("advanced query syntax cannot be negated or contain `NOT` at byte offset {offset}")]
+    NegatedAdvancedSyntax {
+        /// Byte offset of the offending `NOT` or advanced syntax token.
+        offset: usize,
+    },
+
+    /// Field prefix (`name:` / `files:`) lacked an immediately attached operand.
+    #[error("missing operand immediately after field prefix at byte offset {offset}")]
+    MissingFieldOperand {
+        /// Byte offset of the field prefix token.
+        offset: usize,
+    },
+
+    /// Field prefix (`name:` / `files:`) was nested inside another field scope.
+    #[error("nested field scopes are not allowed at byte offset {offset}")]
+    NestedFieldScope {
+        /// Byte offset of the nested field prefix token.
         offset: usize,
     },
 }

@@ -5,7 +5,7 @@ use tantivy::query::{AllQuery, BooleanQuery, BoostQuery, Occur, PhraseQuery, Que
 use tantivy::schema::{Field, IndexRecordOption};
 
 use crate::error::SearchError;
-use crate::query::{ParsedQuery, QueryExpr};
+use crate::query::{ParsedQuery, QueryExpr, QueryField};
 use crate::tokenizer::{EmittedToken, TokenizerConfig, tokenize_query_term};
 
 /// Hard cap on total Tantivy posting-list clauses emitted across `name` and `files`
@@ -60,6 +60,7 @@ pub fn compile_query(
         tokenizer_cfg,
         name_boost,
         &mut compiled_clauses,
+        None,
     )
 }
 
@@ -69,6 +70,7 @@ fn compile_expr(
     tokenizer_cfg: &TokenizerConfig,
     name_boost: Option<f32>,
     compiled_clauses: &mut usize,
+    active_field: Option<QueryField>,
 ) -> Result<Box<dyn Query>, SearchError> {
     match expr {
         QueryExpr::Term(term) => compile_term(
@@ -77,10 +79,26 @@ fn compile_expr(
             tokenizer_cfg,
             name_boost,
             compiled_clauses,
+            active_field,
+        ),
+        QueryExpr::Field { field, child } => compile_expr(
+            child,
+            fields,
+            tokenizer_cfg,
+            name_boost,
+            compiled_clauses,
+            Some(*field),
         ),
         QueryExpr::Not(_) => {
             let (negated, inner) = peel_nots(expr);
-            let inner_q = compile_expr(inner, fields, tokenizer_cfg, name_boost, compiled_clauses)?;
+            let inner_q = compile_expr(
+                inner,
+                fields,
+                tokenizer_cfg,
+                name_boost,
+                compiled_clauses,
+                active_field,
+            )?;
             if negated {
                 Ok(Box::new(BooleanQuery::new(vec![
                     (Occur::Must, Box::new(AllQuery)),
@@ -95,7 +113,14 @@ fn compile_expr(
             let mut has_must = false;
             for child in children {
                 let (negated, inner) = peel_nots(child);
-                let sub = compile_expr(inner, fields, tokenizer_cfg, name_boost, compiled_clauses)?;
+                let sub = compile_expr(
+                    inner,
+                    fields,
+                    tokenizer_cfg,
+                    name_boost,
+                    compiled_clauses,
+                    active_field,
+                )?;
                 if negated {
                     subqueries.push((Occur::MustNot, sub));
                 } else {
@@ -111,7 +136,14 @@ fn compile_expr(
         QueryExpr::Or(children) => {
             let mut subqueries = Vec::with_capacity(children.len());
             for child in children {
-                let sub = compile_expr(child, fields, tokenizer_cfg, name_boost, compiled_clauses)?;
+                let sub = compile_expr(
+                    child,
+                    fields,
+                    tokenizer_cfg,
+                    name_boost,
+                    compiled_clauses,
+                    active_field,
+                )?;
                 subqueries.push((Occur::Should, sub));
             }
             Ok(Box::new(BooleanQuery::new(subqueries)))
@@ -125,9 +157,14 @@ fn compile_term(
     tokenizer_cfg: &TokenizerConfig,
     name_boost: Option<f32>,
     compiled_clauses: &mut usize,
+    active_field: Option<QueryField>,
 ) -> Result<Box<dyn Query>, SearchError> {
     let tokens = tokenize_query_term(raw, tokenizer_cfg)?;
-    let added = tokens.len().saturating_mul(2);
+    let field_multiplier = match active_field {
+        None => 2,
+        Some(QueryField::Name | QueryField::Files) => 1,
+    };
+    let added = tokens.len().saturating_mul(field_multiplier);
     *compiled_clauses = compiled_clauses.saturating_add(added);
     if *compiled_clauses > MAX_COMPILED_CLAUSES {
         return Err(SearchError::QueryTooComplex {
@@ -142,14 +179,37 @@ fn compile_term(
         IndexRecordOption::Basic
     };
 
-    let raw_name_q = build_field_query(fields.name, &tokens, term_record_option);
-    let name_q = match name_boost {
+    match active_field {
+        None => {
+            let name_q = build_name_query(fields.name, &tokens, term_record_option, name_boost);
+            let files_q = build_field_query(fields.files, &tokens, term_record_option);
+            Ok(Box::new(BooleanQuery::union(vec![name_q, files_q])))
+        }
+        Some(QueryField::Name) => Ok(build_name_query(
+            fields.name,
+            &tokens,
+            term_record_option,
+            name_boost,
+        )),
+        Some(QueryField::Files) => Ok(build_field_query(
+            fields.files,
+            &tokens,
+            term_record_option,
+        )),
+    }
+}
+
+fn build_name_query(
+    name_field: Field,
+    tokens: &[EmittedToken],
+    term_record_option: IndexRecordOption,
+    name_boost: Option<f32>,
+) -> Box<dyn Query> {
+    let raw_name_q = build_field_query(name_field, tokens, term_record_option);
+    match name_boost {
         Some(boost) => Box::new(BoostQuery::new(raw_name_q, boost)),
         None => raw_name_q,
-    };
-    let files_q = build_field_query(fields.files, &tokens, term_record_option);
-
-    Ok(Box::new(BooleanQuery::union(vec![name_q, files_q])))
+    }
 }
 
 fn build_field_query(
@@ -461,5 +521,82 @@ mod tests {
 
         let q2 = ParsedQuery::parse("NOT NOT NOT a").unwrap();
         assert!(peel_nots(q2.root()).0);
+    }
+
+    #[test]
+    fn field_scoped_queries_and_clause_budget() {
+        let corpus = TestCorpus::build(&[
+            (1, "ubuntu 24.04", &["readme.txt", "data.bin"]),
+            (2, "random pack", &["ubuntu/ubuntu_file.iso", "notes.txt"]),
+            (3, "alpha beta", &["gamma/delta.mkv"]),
+            (4, "gamma delta", &["alpha/beta.mkv"]),
+        ]);
+
+        // Field isolation: `name:` matches only name, `files:` matches only files.
+        assert_eq!(corpus.search_ids("name:ubuntu"), vec![1]);
+        assert_eq!(corpus.search_ids("files:ubuntu"), vec![2]);
+        assert_eq!(corpus.search_ids("name:(alpha AND beta)"), vec![3]);
+        assert_eq!(corpus.search_ids("files:(gamma AND delta)"), vec![3]);
+        assert_eq!(corpus.search_ids("name:alpha AND files:delta"), vec![3]);
+        assert_eq!(corpus.search_ids("name:gamma OR files:beta"), vec![4]);
+
+        // Ranked name_boost applies to `name:` and not `files:`.
+        let ranked = corpus.search_ranked("name:ubuntu OR files:ubuntu", 2.5);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].1, 1);
+        assert_eq!(ranked[1].1, 2);
+        assert!(ranked[0].0 > ranked[1].0);
+
+        // Explicitly verify `files:` score invariance and `name:` score scaling with `name_boost`.
+        let files_boost_1 = corpus.search_ranked("files:ubuntu", 1.0);
+        let files_boost_4 = corpus.search_ranked("files:ubuntu", 4.0);
+        assert_eq!(files_boost_1.len(), 1);
+        assert_eq!(files_boost_4.len(), 1);
+        assert!((files_boost_1[0].0 - files_boost_4[0].0).abs() <= f32::EPSILON);
+
+        let name_boost_1 = corpus.search_ranked("name:ubuntu", 1.0);
+        let name_boost_4 = corpus.search_ranked("name:ubuntu", 4.0);
+        assert_eq!(name_boost_1.len(), 1);
+        assert_eq!(name_boost_4.len(), 1);
+        assert!(name_boost_4[0].0 > name_boost_1[0].0);
+
+        // Clause budget is halved for field-scoped queries:
+        // L=1026 CJK produces 513 strided bigrams -> 1026 clauses unscoped (fails),
+        // 513 clauses under `name:` or `files:` (succeeds).
+        let cjk_513 = "影".repeat(1_026);
+        let unscoped = ParsedQuery::parse(&cjk_513).unwrap();
+        assert!(matches!(
+            compile_query(&unscoped, &corpus.fields, &corpus.cfg, None),
+            Err(SearchError::QueryTooComplex {
+                clauses: 1_026,
+                max: MAX_COMPILED_CLAUSES
+            })
+        ));
+        let name_scoped = ParsedQuery::parse(&format!("name:{cjk_513}")).unwrap();
+        assert!(compile_query(&name_scoped, &corpus.fields, &corpus.cfg, None).is_ok());
+        let files_scoped = ParsedQuery::parse(&format!("files:{cjk_513}")).unwrap();
+        assert!(compile_query(&files_scoped, &corpus.fields, &corpus.cfg, None).is_ok());
+
+        // Single-field exact boundary: 1024 clauses passes, 1025 fails.
+        let words_32 = (0..32)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let clauses_1024 = (0..32)
+            .map(|_| format!("\"{words_32}\""))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let exact_single_field = ParsedQuery::parse(&format!("name:({clauses_1024})")).unwrap();
+        assert!(compile_query(&exact_single_field, &corpus.fields, &corpus.cfg, None).is_ok());
+
+        let over_single_field =
+            ParsedQuery::parse(&format!("name:({clauses_1024} OR extra)")).unwrap();
+        assert!(matches!(
+            compile_query(&over_single_field, &corpus.fields, &corpus.cfg, None),
+            Err(SearchError::QueryTooComplex {
+                clauses: 1_025,
+                max: MAX_COMPILED_CLAUSES
+            })
+        ));
     }
 }

@@ -10,7 +10,7 @@ use crate::error::QueryError;
 /// Maximum permitted raw query byte length (`4 KiB`).
 pub const MAX_QUERY_BYTES: usize = 4_096;
 
-/// Maximum permitted nesting depth across `(` and `NOT` operators.
+/// Maximum permitted nesting depth across `(`, `NOT`, and field-scope operators.
 pub const MAX_QUERY_DEPTH: usize = 32;
 
 /// Maximum permitted number of leaf search terms in a single parsed query.
@@ -45,7 +45,7 @@ impl ParsedQuery {
         }
 
         let mut parser = Parser::new(tokens);
-        let root = parser.parse_or_expr()?;
+        let root = parser.parse_or_expr(ParserContext::root())?;
         if let Some(trailing) = parser.peek() {
             return Err(QueryError::UnexpectedToken {
                 found: trailing.kind.describe().to_owned(),
@@ -69,6 +69,16 @@ impl ParsedQuery {
     }
 }
 
+/// Field scope selector for field-qualified queries (`name:` / `files:`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryField {
+    /// Restrict matching to the torrent `name`.
+    Name,
+    /// Restrict matching to the torrent `files` list.
+    Files,
+}
+
 /// Public, serializable AST representation of a parsed [`ParsedQuery`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -79,6 +89,13 @@ pub enum QueryAstNode {
         value: String,
         /// Whether the term was written inside double quotes `"..."`.
         quoted: bool,
+    },
+    /// Field-scoped subexpression (`name:<expr>` / `files:<expr>`).
+    Field {
+        /// Target field scope.
+        field: QueryField,
+        /// Scoped child expression.
+        child: Box<Self>,
     },
     /// Logical negation (`NOT <expr>`).
     Not {
@@ -100,6 +117,10 @@ pub enum QueryAstNode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum QueryExpr {
     Term(CompiledTerm),
+    Field {
+        field: QueryField,
+        child: Box<QueryExpr>,
+    },
     Not(Box<QueryExpr>),
     And(Vec<QueryExpr>),
     Or(Vec<QueryExpr>),
@@ -111,6 +132,10 @@ impl QueryExpr {
             Self::Term(term) => QueryAstNode::Term {
                 value: term.raw().to_owned(),
                 quoted: term.is_quoted(),
+            },
+            Self::Field { field, child } => QueryAstNode::Field {
+                field: *field,
+                child: Box::new(child.to_ast()),
             },
             Self::Not(child) => QueryAstNode::Not {
                 child: Box::new(child.to_ast()),
@@ -199,6 +224,10 @@ impl<'a> Haystack<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
     Term { text: String, quoted: bool },
+    FieldPrefix {
+        field: QueryField,
+        adjacent_operand: bool,
+    },
     And,
     Or,
     Not,
@@ -210,6 +239,14 @@ impl Token {
     const fn describe(&self) -> &'static str {
         match self {
             Self::Term { .. } => "term",
+            Self::FieldPrefix {
+                field: QueryField::Name,
+                ..
+            } => "name:",
+            Self::FieldPrefix {
+                field: QueryField::Files,
+                ..
+            } => "files:",
             Self::And => "AND",
             Self::Or => "OR",
             Self::Not => "NOT",
@@ -273,11 +310,11 @@ fn lex(input: &str) -> Result<Vec<SpannedToken>, QueryError> {
             }
             _ => {
                 let token = lex_unquoted(&mut chars)?;
+                can_start_quote = matches!(token, Token::FieldPrefix { .. });
                 tokens.push(SpannedToken {
                     kind: token,
                     offset,
                 });
-                can_start_quote = false;
             }
         }
     }
@@ -367,6 +404,31 @@ fn lex_unquoted(chars: &mut Peekable<std::str::CharIndices<'_>>) -> Result<Token
             return Err(QueryError::InvalidCharacter { ch, offset });
         }
         chars.next();
+        if ch == ':' {
+            let field = match word.as_str() {
+                "name" => Some(QueryField::Name),
+                "files" => Some(QueryField::Files),
+                _ => None,
+            };
+            if let Some(field) = field {
+                if let Some(&(next_offset, next_ch)) = chars.peek()
+                    && !next_ch.is_whitespace()
+                    && next_ch.is_ascii_control()
+                {
+                    return Err(QueryError::InvalidCharacter {
+                        ch: next_ch,
+                        offset: next_offset,
+                    });
+                }
+                let adjacent_operand = chars
+                    .peek()
+                    .is_some_and(|&(_, next_ch)| !next_ch.is_whitespace() && next_ch != ')');
+                return Ok(Token::FieldPrefix {
+                    field,
+                    adjacent_operand,
+                });
+            }
+        }
         word.push(ch);
     }
 
@@ -379,6 +441,23 @@ fn lex_unquoted(chars: &mut Peekable<std::str::CharIndices<'_>>) -> Result<Token
             quoted: false,
         },
     })
+}
+
+#[derive(Clone, Copy)]
+struct ParserContext {
+    in_not: bool,
+    forbid_not: bool,
+    active_field: Option<QueryField>,
+}
+
+impl ParserContext {
+    const fn root() -> Self {
+        Self {
+            in_not: false,
+            forbid_not: false,
+            active_field: None,
+        }
+    }
 }
 
 struct Parser {
@@ -425,8 +504,8 @@ impl Parser {
         Ok(())
     }
 
-    fn parse_or_expr(&mut self) -> Result<QueryExpr, QueryError> {
-        let first = self.parse_and_expr()?;
+    fn parse_or_expr(&mut self, ctx: ParserContext) -> Result<QueryExpr, QueryError> {
+        let first = self.parse_and_expr(ctx)?;
         if !matches!(self.peek().map(|t| &t.kind), Some(Token::Or)) {
             return Ok(first);
         }
@@ -434,13 +513,13 @@ impl Parser {
         let mut items = vec![first];
         while matches!(self.peek().map(|t| &t.kind), Some(Token::Or)) {
             let _ = self.tokens.next();
-            items.push(self.parse_and_expr()?);
+            items.push(self.parse_and_expr(ctx)?);
         }
         Ok(QueryExpr::Or(items))
     }
 
-    fn parse_and_expr(&mut self) -> Result<QueryExpr, QueryError> {
-        let first = self.parse_not_expr()?;
+    fn parse_and_expr(&mut self, ctx: ParserContext) -> Result<QueryExpr, QueryError> {
+        let first = self.parse_not_expr(ctx)?;
         if !self.peek_continues_and() {
             return Ok(first);
         }
@@ -450,10 +529,15 @@ impl Parser {
             match self.peek().map(|t| &t.kind) {
                 Some(Token::And) => {
                     let _ = self.tokens.next();
-                    items.push(self.parse_not_expr()?);
+                    items.push(self.parse_not_expr(ctx)?);
                 }
-                Some(Token::Not | Token::Term { .. } | Token::LParen) => {
-                    items.push(self.parse_not_expr()?);
+                Some(
+                    Token::Not
+                    | Token::Term { .. }
+                    | Token::FieldPrefix { .. }
+                    | Token::LParen,
+                ) => {
+                    items.push(self.parse_not_expr(ctx)?);
                 }
                 _ => break,
             }
@@ -464,22 +548,37 @@ impl Parser {
     fn peek_continues_and(&mut self) -> bool {
         matches!(
             self.peek().map(|t| &t.kind),
-            Some(Token::And | Token::Not | Token::Term { .. } | Token::LParen)
+            Some(
+                Token::And
+                    | Token::Not
+                    | Token::Term { .. }
+                    | Token::FieldPrefix { .. }
+                    | Token::LParen
+            )
         )
     }
 
-    fn parse_not_expr(&mut self) -> Result<QueryExpr, QueryError> {
+    fn parse_not_expr(&mut self, ctx: ParserContext) -> Result<QueryExpr, QueryError> {
         if matches!(self.peek().map(|t| &t.kind), Some(Token::Not)) {
-            let _ = self.tokens.next();
+            let not_token = self.tokens.next().expect("peeked NOT");
+            if ctx.forbid_not {
+                return Err(QueryError::NegatedAdvancedSyntax {
+                    offset: not_token.offset,
+                });
+            }
             self.enter_depth()?;
-            let inner = self.parse_not_expr()?;
+            let inner_ctx = ParserContext {
+                in_not: true,
+                ..ctx
+            };
+            let inner = self.parse_not_expr(inner_ctx)?;
             self.exit_depth();
             return Ok(QueryExpr::Not(Box::new(inner)));
         }
-        self.parse_primary()
+        self.parse_primary(ctx)
     }
 
-    fn parse_primary(&mut self) -> Result<QueryExpr, QueryError> {
+    fn parse_primary(&mut self, ctx: ParserContext) -> Result<QueryExpr, QueryError> {
         let Some(token) = self.tokens.next() else {
             return Err(QueryError::UnexpectedEof);
         };
@@ -489,6 +588,38 @@ impl Parser {
                 self.record_term()?;
                 Ok(QueryExpr::Term(CompiledTerm::new(&text, quoted)))
             }
+            Token::FieldPrefix {
+                field,
+                adjacent_operand,
+            } => {
+                if ctx.in_not {
+                    return Err(QueryError::NegatedAdvancedSyntax {
+                        offset: token.offset,
+                    });
+                }
+                if ctx.active_field.is_some() {
+                    return Err(QueryError::NestedFieldScope {
+                        offset: token.offset,
+                    });
+                }
+                if !adjacent_operand {
+                    return Err(QueryError::MissingFieldOperand {
+                        offset: token.offset,
+                    });
+                }
+                self.enter_depth()?;
+                let field_ctx = ParserContext {
+                    in_not: ctx.in_not,
+                    forbid_not: true,
+                    active_field: Some(field),
+                };
+                let child = self.parse_not_expr(field_ctx)?;
+                self.exit_depth();
+                Ok(QueryExpr::Field {
+                    field,
+                    child: Box::new(child),
+                })
+            }
             Token::LParen => {
                 self.enter_depth()?;
                 if matches!(self.peek().map(|t| &t.kind), Some(Token::RParen)) {
@@ -496,7 +627,7 @@ impl Parser {
                         offset: token.offset,
                     });
                 }
-                let inner = self.parse_or_expr()?;
+                let inner = self.parse_or_expr(ctx)?;
                 match self.tokens.next() {
                     Some(SpannedToken {
                         kind: Token::RParen,
@@ -1116,6 +1247,12 @@ mod tests {
             r#"{"type":"and","children":null}"#,
             r#"{"type":"or"}"#,
             r#"{"type":"or","children":null}"#,
+            r#"{"type":"field"}"#,
+            r#"{"type":"field","field":"name"}"#,
+            r#"{"type":"field","child":{"type":"term","value":"a","quoted":false}}"#,
+            r#"{"type":"field","field":"unknown","child":{"type":"term","value":"a","quoted":false}}"#,
+            r#"{"type":"field","field":null,"child":{"type":"term","value":"a","quoted":false}}"#,
+            r#"{"type":"field","field":"name","child":null}"#,
         ];
 
         for raw in invalid_cases {
@@ -1131,5 +1268,278 @@ mod tests {
         )
         .expect("unknown fields should be ignored");
         assert_eq!(forward_compat, ast_term("a", false));
+
+        let forward_field: QueryAstNode = serde_json::from_str(
+            r#"{"type":"field","field":"files","child":{"type":"term","value":"a","quoted":false},"future":true}"#,
+        )
+        .expect("unknown fields on field variant should be ignored");
+        assert_eq!(
+            forward_field,
+            QueryAstNode::Field {
+                field: QueryField::Files,
+                child: Box::new(ast_term("a", false)),
+            }
+        );
+    }
+
+    #[test]
+    fn field_scope_valid_parsing_and_ast_round_trip() {
+        assert_ast_round_trip(
+            "name:ubuntu",
+            &QueryAstNode::Field {
+                field: QueryField::Name,
+                child: Box::new(ast_term("ubuntu", false)),
+            },
+            r#"{"type":"field","field":"name","child":{"type":"term","value":"ubuntu","quoted":false}}"#,
+        );
+        assert_ast_round_trip(
+            "files:mkv",
+            &QueryAstNode::Field {
+                field: QueryField::Files,
+                child: Box::new(ast_term("mkv", false)),
+            },
+            r#"{"type":"field","field":"files","child":{"type":"term","value":"mkv","quoted":false}}"#,
+        );
+        assert_ast_round_trip(
+            r#"name:"foo bar""#,
+            &QueryAstNode::Field {
+                field: QueryField::Name,
+                child: Box::new(ast_term("foo bar", true)),
+            },
+            r#"{"type":"field","field":"name","child":{"type":"term","value":"foo bar","quoted":true}}"#,
+        );
+        assert_ast_round_trip(
+            "name:(ubuntu OR debian)",
+            &QueryAstNode::Field {
+                field: QueryField::Name,
+                child: Box::new(QueryAstNode::Or {
+                    children: vec![ast_term("ubuntu", false), ast_term("debian", false)],
+                }),
+            },
+            r#"{"type":"field","field":"name","child":{"type":"or","children":[{"type":"term","value":"ubuntu","quoted":false},{"type":"term","value":"debian","quoted":false}]}}"#,
+        );
+        assert_ast_round_trip(
+            "name:(ubuntu debian)",
+            &QueryAstNode::Field {
+                field: QueryField::Name,
+                child: Box::new(QueryAstNode::And {
+                    children: vec![ast_term("ubuntu", false), ast_term("debian", false)],
+                }),
+            },
+            r#"{"type":"field","field":"name","child":{"type":"and","children":[{"type":"term","value":"ubuntu","quoted":false},{"type":"term","value":"debian","quoted":false}]}}"#,
+        );
+        assert_ast_round_trip(
+            "ubuntu name:lts",
+            &QueryAstNode::And {
+                children: vec![
+                    ast_term("ubuntu", false),
+                    QueryAstNode::Field {
+                        field: QueryField::Name,
+                        child: Box::new(ast_term("lts", false)),
+                    },
+                ],
+            },
+            r#"{"type":"and","children":[{"type":"term","value":"ubuntu","quoted":false},{"type":"field","field":"name","child":{"type":"term","value":"lts","quoted":false}}]}"#,
+        );
+        assert_ast_round_trip(
+            "name:ubuntu files:iso",
+            &QueryAstNode::And {
+                children: vec![
+                    QueryAstNode::Field {
+                        field: QueryField::Name,
+                        child: Box::new(ast_term("ubuntu", false)),
+                    },
+                    QueryAstNode::Field {
+                        field: QueryField::Files,
+                        child: Box::new(ast_term("iso", false)),
+                    },
+                ],
+            },
+            r#"{"type":"and","children":[{"type":"field","field":"name","child":{"type":"term","value":"ubuntu","quoted":false}},{"type":"field","field":"files","child":{"type":"term","value":"iso","quoted":false}}]}"#,
+        );
+        assert_ast_round_trip(
+            "name:re:zero",
+            &QueryAstNode::Field {
+                field: QueryField::Name,
+                child: Box::new(ast_term("re:zero", false)),
+            },
+            r#"{"type":"field","field":"name","child":{"type":"term","value":"re:zero","quoted":false}}"#,
+        );
+    }
+
+    #[test]
+    fn colon_literals_and_field_depth_boundaries() {
+        for (raw, value, quoted) in [
+            ("re:zero", "re:zero", false),
+            ("http://example.com", "http://example.com", false),
+            ("NAME:foo", "NAME:foo", false),
+            ("FILES:foo", "FILES:foo", false),
+            (r#""name:foo""#, "name:foo", true),
+        ] {
+            assert_eq!(
+                ParsedQuery::parse(raw).expect("valid literal").to_ast(),
+                ast_term(value, quoted),
+                "expected literal term for {raw}"
+            );
+        }
+
+        assert_eq!(
+            ParsedQuery::parse("name:()"),
+            Err(QueryError::EmptyParens { offset: 5 })
+        );
+        assert_eq!(
+            ParsedQuery::parse(r#"name:"""#),
+            Err(QueryError::EmptyQuotedTerm { offset: 5 })
+        );
+
+        // Field scope counts toward MAX_QUERY_DEPTH (1 for `name:` + 31 parens = 32 ok, 32 parens = 33 err).
+        let depth_32 = format!("name:{}a{}", "(".repeat(31), ")".repeat(31));
+        assert!(ParsedQuery::parse(&depth_32).is_ok());
+        let depth_33 = format!("name:{}a{}", "(".repeat(32), ")".repeat(32));
+        assert_eq!(
+            ParsedQuery::parse(&depth_33),
+            Err(QueryError::NestingTooDeep {
+                max: MAX_QUERY_DEPTH,
+            })
+        );
+    }
+
+    #[test]
+    fn field_scope_context_unwinding() {
+        // Exiting `name:(...)` leaves subsequent sibling terms unscoped and allows `NOT`.
+        assert_eq!(
+            ParsedQuery::parse("name:(a) b").unwrap().to_ast(),
+            QueryAstNode::And {
+                children: vec![
+                    QueryAstNode::Field {
+                        field: QueryField::Name,
+                        child: Box::new(ast_term("a", false)),
+                    },
+                    ast_term("b", false),
+                ],
+            }
+        );
+        assert_eq!(
+            ParsedQuery::parse("name:(a) NOT b").unwrap().to_ast(),
+            QueryAstNode::And {
+                children: vec![
+                    QueryAstNode::Field {
+                        field: QueryField::Name,
+                        child: Box::new(ast_term("a", false)),
+                    },
+                    QueryAstNode::Not {
+                        child: Box::new(ast_term("b", false)),
+                    },
+                ],
+            }
+        );
+
+        // Exiting `NOT` allows subsequent field-scoped siblings.
+        assert_eq!(
+            ParsedQuery::parse("NOT a name:b").unwrap().to_ast(),
+            QueryAstNode::And {
+                children: vec![
+                    QueryAstNode::Not {
+                        child: Box::new(ast_term("a", false)),
+                    },
+                    QueryAstNode::Field {
+                        field: QueryField::Name,
+                        child: Box::new(ast_term("b", false)),
+                    },
+                ],
+            }
+        );
+        assert_eq!(
+            ParsedQuery::parse("NOT a OR files:b").unwrap().to_ast(),
+            QueryAstNode::Or {
+                children: vec![
+                    QueryAstNode::Not {
+                        child: Box::new(ast_term("a", false)),
+                    },
+                    QueryAstNode::Field {
+                        field: QueryField::Files,
+                        child: Box::new(ast_term("b", false)),
+                    },
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn field_scope_fail_fast_errors() {
+        for (missing, offset) in [
+            ("name:", 0),
+            ("files:", 0),
+            ("name: ubuntu", 0),
+            ("name:\tubuntu", 0),
+            ("name:\n", 0),
+            ("name:\r", 0),
+            ("name:\u{3000}a", 0),
+            ("(name:)", 1),
+            // "東京" is 6 UTF-8 bytes + 1 space = byte offset 7.
+            ("東京 name:", 7),
+        ] {
+            assert_eq!(
+                ParsedQuery::parse(missing),
+                Err(QueryError::MissingFieldOperand { offset }),
+                "expected MissingFieldOperand at {offset} for {missing:?}"
+            );
+        }
+
+        for (bad_ctrl, ch, offset) in [
+            ("name:\0", '\0', 5),
+            ("name:\x07", '\x07', 5),
+            ("東京 name:\x1f", '\x1f', 12),
+        ] {
+            assert_eq!(
+                ParsedQuery::parse(bad_ctrl),
+                Err(QueryError::InvalidCharacter { ch, offset }),
+                "expected InvalidCharacter for {bad_ctrl:?}"
+            );
+        }
+
+        for (bad_tok, found, offset) in [("name:AND", "AND", 5), ("name:OR", "OR", 5)] {
+            assert_eq!(
+                ParsedQuery::parse(bad_tok),
+                Err(QueryError::UnexpectedToken {
+                    found: found.to_owned(),
+                    offset,
+                })
+            );
+        }
+
+        for (negated, offset) in [
+            ("name:NOT a", 5),
+            ("NOT name:ubuntu", 4),
+            ("NOT name:", 4),
+            ("NOT (a files:b)", 7),
+            ("name:(NOT a)", 6),
+            ("name:(a OR (NOT b))", 12),
+        ] {
+            assert_eq!(
+                ParsedQuery::parse(negated),
+                Err(QueryError::NegatedAdvancedSyntax { offset }),
+                "expected NegatedAdvancedSyntax at {offset} for {negated:?}"
+            );
+        }
+
+        for (nested, offset) in [
+            ("name:files:mkv", 5),
+            ("name:files:", 5),
+            ("name:(files:)", 6),
+            ("name:(files:mkv)", 6),
+            ("name:(a name:b)", 8),
+        ] {
+            assert_eq!(
+                ParsedQuery::parse(nested),
+                Err(QueryError::NestedFieldScope { offset }),
+                "expected NestedFieldScope at {offset} for {nested:?}"
+            );
+        }
+
+        assert_eq!(
+            ParsedQuery::parse(r#"name:foo"bar""#),
+            Err(QueryError::UnexpectedQuote { offset: 8 })
+        );
     }
 }

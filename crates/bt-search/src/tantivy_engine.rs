@@ -610,7 +610,7 @@ mod tests {
         CURRENT_SCHEMA_VERSION, IndexCommitPayload, SearchIndexWriter, build_schema,
     };
     use crate::indexer::{RebuildSearchMode, rebuild_search_index};
-    use crate::query::{ParsedQuery, QueryExpr};
+    use crate::query::{ParsedQuery, QueryExpr, QueryField};
     use crate::tokenizer::{
         CURRENT_TOKENIZER_VERSION, TokenizeMode, TokenizerConfig, tokenize_query_term,
         tokenize_text,
@@ -1611,18 +1611,45 @@ mod tests {
         }
 
         fn eval_expr(&self, expr: &QueryExpr, cfg: &TokenizerConfig) -> bool {
+            self.eval_expr_scoped(expr, cfg, None)
+        }
+
+        fn eval_expr_scoped(
+            &self,
+            expr: &QueryExpr,
+            cfg: &TokenizerConfig,
+            active_field: Option<QueryField>,
+        ) -> bool {
             match expr {
                 QueryExpr::Term(term) => {
                     let qtoks = tokenize_query_term(term.raw(), cfg).expect("query term");
-                    Self::matches_field_phrase(&self.name_positions, &qtoks)
-                        || self
+                    match active_field {
+                        None => {
+                            Self::matches_field_phrase(&self.name_positions, &qtoks)
+                                || self
+                                    .component_positions
+                                    .iter()
+                                    .any(|comp| Self::matches_field_phrase(comp, &qtoks))
+                        }
+                        Some(QueryField::Name) => {
+                            Self::matches_field_phrase(&self.name_positions, &qtoks)
+                        }
+                        Some(QueryField::Files) => self
                             .component_positions
                             .iter()
-                            .any(|comp| Self::matches_field_phrase(comp, &qtoks))
+                            .any(|comp| Self::matches_field_phrase(comp, &qtoks)),
+                    }
                 }
-                QueryExpr::Not(inner) => !self.eval_expr(inner, cfg),
-                QueryExpr::And(children) => children.iter().all(|c| self.eval_expr(c, cfg)),
-                QueryExpr::Or(children) => children.iter().any(|c| self.eval_expr(c, cfg)),
+                QueryExpr::Field { field, child } => {
+                    self.eval_expr_scoped(child, cfg, Some(*field))
+                }
+                QueryExpr::Not(inner) => !self.eval_expr_scoped(inner, cfg, active_field),
+                QueryExpr::And(children) => children
+                    .iter()
+                    .all(|c| self.eval_expr_scoped(c, cfg, active_field)),
+                QueryExpr::Or(children) => children
+                    .iter()
+                    .any(|c| self.eval_expr_scoped(c, cfg, active_field)),
             }
         }
     }
@@ -1699,17 +1726,21 @@ mod tests {
             "\"2026 論壇\"",
         ];
         let mut out: Vec<String> = query_terms.iter().map(|s| (*s).to_owned()).collect();
-        for _ in 0..60 {
+        for _ in 0..80 {
             let t1 = query_terms[rng.gen_range(query_terms.len())];
             let t2 = query_terms[rng.gen_range(query_terms.len())];
             let t3 = query_terms[rng.gen_range(query_terms.len())];
-            let q = match rng.gen_range(6) {
+            let q = match rng.gen_range(10) {
                 0 => format!("{t1} AND {t2}"),
                 1 => format!("{t1} OR {t2}"),
                 2 => format!("NOT {t1}"),
                 3 => format!("{t1} AND NOT {t2}"),
                 4 => format!("({t1} OR NOT {t2}) AND NOT ({t3} AND NOT NOT {t1})"),
-                _ => format!("NOT ({t1} OR {t2})"),
+                5 => format!("NOT ({t1} OR {t2})"),
+                6 => format!("name:{t1}"),
+                7 => format!("files:{t1}"),
+                8 => format!("name:({t1} OR {t2}) AND files:{t3}"),
+                _ => format!("name:{t1} AND NOT {t2}"),
             };
             out.push(q);
         }
