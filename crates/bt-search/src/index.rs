@@ -3,13 +3,17 @@
 
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bt_config::SearchIndexConfigResolved;
+use bt_config::path_safety::{
+    self, DanglingSymlinkPolicy, DirAdvisoryLock, DirLockError, PathSafetyError,
+    is_same_or_descendant, lexical_normalize,
+};
 use bt_protocol::metainfo::TorrentFile;
 use bt_store::TorrentId;
 use serde::{Deserialize, Serialize};
@@ -106,10 +110,7 @@ pub fn build_schema() -> (Schema, SearchFields) {
 /// Held for the lifetime of [`SearchIndexWriter`] and offline rebuilds to prevent TOCTOU races
 /// around `.tantivy-writer.lock` and directory resets.
 #[derive(Debug)]
-pub struct SearchIndexLock {
-    _file: File,
-    path: PathBuf,
-}
+pub struct SearchIndexLock(DirAdvisoryLock);
 
 impl SearchIndexLock {
     /// Acquires an exclusive non-blocking OS lock on `<search_index_dir>.lock`, creating parent
@@ -121,32 +122,19 @@ impl SearchIndexLock {
     /// terminal directory component (such as `/`), [`SearchError::IndexLocked`] if another
     /// writer or rebuild holds the lock, or [`SearchError::Io`] on filesystem error.
     pub fn acquire(search_index_dir: &Path) -> Result<Self, SearchError> {
-        let lock_path = lock_path_for_dir(search_index_dir)?;
-        if let Some(parent) = lock_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self {
-                _file: file,
-                path: lock_path,
-            }),
-            Err(TryLockError::WouldBlock) => Err(SearchError::IndexLocked(lock_path)),
-            Err(TryLockError::Error(err)) => Err(SearchError::Io(err)),
-        }
+        DirAdvisoryLock::acquire_for_dir(search_index_dir)
+            .map(Self)
+            .map_err(|err| match err {
+                DirLockError::InvalidPath(path) => map_invalid_lock_dir(path),
+                DirLockError::AlreadyLocked(path) => SearchError::IndexLocked(path),
+                DirLockError::Io(io_err) => SearchError::Io(io_err),
+            })
     }
 
     /// Returns the path of the sibling `.lock` file.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        self.0.path()
     }
 }
 
@@ -883,23 +871,20 @@ fn measure_dir_bytes(dir: &Path) -> Result<u64, SearchError> {
     Ok(total)
 }
 
-fn lock_path_for_dir(dir: &Path) -> Result<PathBuf, SearchError> {
-    if dir.as_os_str().is_empty() {
-        return Err(SearchError::InvalidIndexPath {
-            path: dir.to_path_buf(),
-            reason: "search_index_dir must not be empty".to_owned(),
-        });
-    }
-    let norm = lexical_normalize(dir);
-    let Some(name) = norm.file_name() else {
-        return Err(SearchError::InvalidIndexPath {
-            path: dir.to_path_buf(),
-            reason: "search_index_dir must have a terminal directory name".to_owned(),
-        });
+fn map_invalid_lock_dir(path: PathBuf) -> SearchError {
+    let reason = if path.as_os_str().is_empty() {
+        "search_index_dir must not be empty"
+    } else {
+        "search_index_dir must have a terminal directory name"
     };
-    let mut lock_name = OsString::from(name);
-    lock_name.push(".lock");
-    Ok(norm.with_file_name(lock_name))
+    SearchError::InvalidIndexPath {
+        path,
+        reason: reason.to_owned(),
+    }
+}
+
+fn lock_path_for_dir(dir: &Path) -> Result<PathBuf, SearchError> {
+    DirAdvisoryLock::lock_path_for_dir(dir).ok_or_else(|| map_invalid_lock_dir(dir.to_path_buf()))
 }
 
 fn inspect_target_dir_entry(search_index_dir: &Path) -> Result<bool, SearchError> {
@@ -978,85 +963,28 @@ fn check_disjoint_against(
 }
 
 fn anchor_and_normalize(path: &Path) -> Result<PathBuf, SearchError> {
-    let anchored = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    Ok(lexical_normalize(&anchored))
-}
-
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    let mut normal_depth = 0_usize;
-    let mut is_abs = false;
-
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => {
-                is_abs = true;
-                out.push(Component::RootDir.as_os_str());
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if normal_depth > 0 {
-                    out.pop();
-                    normal_depth -= 1;
-                } else if !is_abs {
-                    out.push(Component::ParentDir.as_os_str());
-                }
-            }
-            Component::Normal(seg) => {
-                out.push(seg);
-                normal_depth += 1;
-            }
-        }
-    }
-    if out.as_os_str().is_empty() {
-        out.push(".");
-    }
-    out
+    Ok(path_safety::anchor_and_normalize(path)?)
 }
 
 fn canonicalize_with_existing_ancestor(abs_norm: &Path) -> Result<PathBuf, SearchError> {
-    if let Ok(canon) = fs::canonicalize(abs_norm) {
-        return Ok(canon);
-    }
-    let mut suffix: Vec<OsString> = Vec::new();
-    let mut cursor = abs_norm.to_path_buf();
-    loop {
-        if let Ok(canon) = fs::canonicalize(&cursor) {
-            let mut joined = canon;
-            for part in suffix.into_iter().rev() {
-                joined.push(part);
-            }
-            return Ok(joined);
-        }
-        if let Ok(meta) = fs::symlink_metadata(&cursor)
-            && meta.file_type().is_symlink()
-        {
-            return Err(SearchError::InvalidIndexPath {
+    path_safety::canonicalize_with_existing_ancestor(abs_norm, DanglingSymlinkPolicy::Reject)
+        .map_err(|err| match err {
+            PathSafetyError::DanglingSymlink(cursor) => SearchError::InvalidIndexPath {
                 path: abs_norm.to_path_buf(),
                 reason: format!("dangling symlink at `{}`", cursor.display()),
-            });
-        }
-        let Some(name) = cursor.file_name() else {
-            return Ok(abs_norm.to_path_buf());
-        };
-        suffix.push(name.to_os_string());
-        if !cursor.pop() {
-            return Ok(abs_norm.to_path_buf());
-        }
-    }
+            },
+            PathSafetyError::SymlinkLoop { .. } | PathSafetyError::InvalidPath(_) => {
+                SearchError::InvalidIndexPath {
+                    path: abs_norm.to_path_buf(),
+                    reason: err.to_string(),
+                }
+            }
+            PathSafetyError::Io(io_err) => SearchError::Io(io_err),
+        })
 }
 
 fn is_filesystem_root(path: &Path) -> bool {
     path.parent().is_none()
-}
-
-fn is_same_or_descendant(candidate: &Path, ancestor: &Path) -> bool {
-    candidate == ancestor || candidate.starts_with(ancestor)
 }
 
 #[cfg(test)]

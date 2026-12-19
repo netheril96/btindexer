@@ -7,6 +7,7 @@ use prost_reflect::{DescriptorError, DescriptorPool, MessageDescriptor};
 pub mod error;
 pub mod hardware;
 pub mod loader;
+pub mod path_safety;
 pub mod resolved;
 
 pub use error::ConfigError;

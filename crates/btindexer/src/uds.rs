@@ -6,6 +6,7 @@ use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _}
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 
+pub(crate) use bt_config::path_safety::normalize_parent_dir;
 use bt_config::{MAX_UNIX_SOCKET_PATH_BYTES, UnixSocketMode};
 use tokio::net::UnixListener;
 
@@ -86,13 +87,6 @@ impl UdsPublishOps for RealUdsPublishOps {
 
     fn rename(&self, src: &Path, dst: &Path) -> io::Result<()> {
         fs::rename(src, dst)
-    }
-}
-
-pub(crate) fn normalize_parent_dir(final_path: &Path) -> &Path {
-    match final_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
     }
 }
 

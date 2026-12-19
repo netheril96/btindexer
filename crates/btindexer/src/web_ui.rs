@@ -1,8 +1,9 @@
 //! Verified static web UI directory validation and canonical storage-overlap checks.
 
 use std::fs::{self, File};
-use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
+
+use bt_config::path_safety::{DanglingSymlinkPolicy, canonicalize_with_existing_ancestor_from};
 
 use crate::error::ApiError;
 
@@ -83,8 +84,14 @@ impl VerifiedWebUiDir {
         }
 
         for (label, protected_path) in protected_paths {
-            let canonical_protected = canonicalize_with_existing_ancestor(protected_path, cwd)
-                .map_err(|err| ApiError::WebUiDir {
+            let canonical_protected = canonicalize_with_existing_ancestor_from(
+                protected_path,
+                cwd,
+                DanglingSymlinkPolicy::ResolveBounded {
+                    max_hops: MAX_SYMLINK_HOPS,
+                },
+            )
+            .map_err(|err| ApiError::WebUiDir {
                     path: dir.to_path_buf(),
                     reason: format!(
                         "failed to canonicalize protected {label} ('{}'): {err}",
@@ -119,153 +126,10 @@ impl VerifiedWebUiDir {
 
 const MAX_SYMLINK_HOPS: usize = 40;
 
-/// Resolves `path` (joining relative paths onto canonicalized `cwd`) by canonicalizing the
-/// deepest existing ancestor via [`fs::canonicalize`], following dangling symlinks up to
-/// [`MAX_SYMLINK_HOPS`], and lexically normalizing only the non-existent tail.
-///
-/// Strips `Component::CurDir` (`.`) prior to canonicalization without collapsing `..`, preserving
-/// POSIX symlink-before-`..` traversal semantics.
-fn canonicalize_with_existing_ancestor(path: &Path, cwd: &Path) -> Result<PathBuf, io::Error> {
-    if path.as_os_str().is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path must not be empty",
-        ));
-    }
-
-    let abs_cwd = if path.is_relative() {
-        Some(fs::canonicalize(cwd)?)
-    } else {
-        None
-    };
-    let joined = match abs_cwd {
-        Some(ref base) => base.join(path),
-        None => path.to_path_buf(),
-    };
-    let mut current = strip_cur_dir(&joined);
-    let mut tail_rev: Vec<std::ffi::OsString> = Vec::new();
-    let mut symlink_hops: usize = 0;
-
-    loop {
-        if current.as_os_str().is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no existing ancestor found for '{}'", path.display()),
-            ));
-        }
-
-        match fs::canonicalize(&current) {
-            Ok(canon_ancestor) => {
-                return Ok(append_normalized_tail(
-                    &canon_ancestor,
-                    tail_rev.iter().rev().map(Path::new),
-                ));
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                match fs::symlink_metadata(&current) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        symlink_hops = symlink_hops.saturating_add(1);
-                        if symlink_hops > MAX_SYMLINK_HOPS {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!(
-                                    "too many symbolic link levels while resolving '{}'",
-                                    path.display()
-                                ),
-                            ));
-                        }
-                        let target = fs::read_link(&current)?;
-                        let mut next_path = if target.is_relative() {
-                            let parent_or_cwd = current
-                                .parent()
-                                .filter(|p| !p.as_os_str().is_empty());
-                            match parent_or_cwd {
-                                Some(parent) => parent.join(&target),
-                                None => match abs_cwd {
-                                    Some(ref base) => base.join(&target),
-                                    None => fs::canonicalize(cwd)?.join(&target),
-                                },
-                            }
-                        } else {
-                            target
-                        };
-                        for seg in tail_rev.drain(..).rev() {
-                            next_path.push(seg);
-                        }
-                        current = strip_cur_dir(&next_path);
-                        continue;
-                    }
-                    Err(meta_err) if meta_err.kind() != io::ErrorKind::NotFound => {
-                        return Err(meta_err);
-                    }
-                    Ok(_) | Err(_) => {}
-                }
-
-                let parent_candidate = {
-                    let mut comps: Vec<Component<'_>> = current.components().collect();
-                    let Some(popped) = comps.pop() else {
-                        return Err(err);
-                    };
-                    if matches!(popped, Component::Prefix(_) | Component::RootDir) {
-                        return Err(err);
-                    }
-                    tail_rev.push(popped.as_os_str().to_os_string());
-                    comps.iter().collect::<PathBuf>()
-                };
-                current = parent_candidate;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
-fn strip_cur_dir(path: &Path) -> PathBuf {
-    let out: PathBuf = path
-        .components()
-        .filter(|c| !matches!(c, Component::CurDir))
-        .collect();
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
-}
-
-fn append_normalized_tail<'a>(
-    canon_ancestor: &Path,
-    tail: impl Iterator<Item = &'a Path>,
-) -> PathBuf {
-    let mut is_absolute = false;
-    let mut out: Vec<Component<'_>> = Vec::new();
-    for comp in canon_ancestor.components() {
-        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
-            is_absolute = true;
-        }
-        out.push(comp);
-    }
-
-    for seg in tail {
-        for comp in seg.components() {
-            match comp {
-                Component::CurDir | Component::Prefix(_) | Component::RootDir => {}
-                Component::ParentDir => match out.last() {
-                    Some(Component::Normal(_)) => {
-                        out.pop();
-                    }
-                    _ if !is_absolute => out.push(Component::ParentDir),
-                    _ => {}
-                },
-                Component::Normal(_) => out.push(comp),
-            }
-        }
-    }
-
-    out.iter().collect()
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Component;
     use tempfile::TempDir;
 
     use super::*;

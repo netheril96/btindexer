@@ -3,14 +3,18 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, OpenOptions, TryLockError};
 use std::io;
 use std::num::NonZeroUsize;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use bt_config::path_safety::{
+    self, DanglingSymlinkPolicy, DirAdvisoryLock, DirLockError, PathSafetyError,
+    is_same_or_descendant,
+};
 use bt_config::{BackoffPolicy, StorageConfigResolved};
 use bt_protocol::id::DhtHash;
 use bt_protocol::infohash::{InfoHash, InfoHashV1, InfoHashV2};
@@ -116,10 +120,7 @@ struct PersistState {
 
 /// Advisory exclusive OS lock on `<derived_dir>.lock` protecting live store & offline rebuilds.
 #[derive(Debug)]
-pub struct StoreLock {
-    _file: File,
-    path: PathBuf,
-}
+pub struct StoreLock(DirAdvisoryLock);
 
 impl StoreLock {
     /// Acquires an exclusive non-blocking OS lock on `<derived_dir>.lock`, creating parent
@@ -130,32 +131,19 @@ impl StoreLock {
     /// Returns [`StoreError::InvalidPath`] if `derived_dir` lacks a terminal directory name,
     /// [`StoreError::StoreLocked`] if the lock is already held, or [`StoreError::Io`] on I/O error.
     pub fn acquire(derived_dir: &Path) -> Result<Self, StoreError> {
-        let lock_path = lock_path_for_derived_dir(derived_dir)?;
-        if let Some(parent) = lock_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self {
-                _file: file,
-                path: lock_path,
-            }),
-            Err(TryLockError::WouldBlock) => Err(StoreError::StoreLocked(lock_path)),
-            Err(TryLockError::Error(err)) => Err(StoreError::Io(err)),
-        }
+        DirAdvisoryLock::acquire_for_dir(derived_dir)
+            .map(Self)
+            .map_err(|err| match err {
+                DirLockError::InvalidPath(path) => StoreError::InvalidPath(path),
+                DirLockError::AlreadyLocked(path) => StoreError::StoreLocked(path),
+                DirLockError::Io(io_err) => StoreError::Io(io_err),
+            })
     }
 
     /// Returns the filesystem path of the `.lock` file.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        self.0.path()
     }
 }
 
@@ -1326,16 +1314,8 @@ fn read_decayed_offline_stats(
 }
 
 fn lock_path_for_derived_dir(derived_dir: &Path) -> Result<PathBuf, StoreError> {
-    if derived_dir.as_os_str().is_empty() {
-        return Err(StoreError::InvalidPath(derived_dir.to_path_buf()));
-    }
-    let norm = lexical_normalize(derived_dir);
-    let Some(name) = norm.file_name() else {
-        return Err(StoreError::InvalidPath(derived_dir.to_path_buf()));
-    };
-    let mut lock_name = OsString::from(name);
-    lock_name.push(".lock");
-    Ok(norm.with_file_name(lock_name))
+    DirAdvisoryLock::lock_path_for_dir(derived_dir)
+        .ok_or_else(|| StoreError::InvalidPath(derived_dir.to_path_buf()))
 }
 
 /// Validates that a temporary spill/spool parent directory does not collide with or reside
@@ -1615,86 +1595,24 @@ fn check_disjoint_against(
 }
 
 fn anchor_and_normalize(path: &Path) -> Result<PathBuf, StoreError> {
-    let anchored = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    Ok(lexical_normalize(&anchored))
-}
-
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    let mut normal_depth = 0usize;
-    let mut is_abs = false;
-
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => {
-                is_abs = true;
-                out.push(Component::RootDir.as_os_str());
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if normal_depth > 0 {
-                    out.pop();
-                    normal_depth -= 1;
-                } else if !is_abs {
-                    out.push(Component::ParentDir.as_os_str());
-                }
-            }
-            Component::Normal(seg) => {
-                out.push(seg);
-                normal_depth += 1;
-            }
-        }
-    }
-    if out.as_os_str().is_empty() {
-        out.push(".");
-    }
-    out
+    Ok(path_safety::anchor_and_normalize(path)?)
 }
 
 fn canonicalize_with_existing_ancestor(abs_norm: &Path) -> Result<PathBuf, StoreError> {
-    if let Ok(canon) = fs::canonicalize(abs_norm) {
-        return Ok(canon);
-    }
-
-    let mut suffix: Vec<OsString> = Vec::new();
-    let mut cursor = abs_norm.to_path_buf();
-    loop {
-        if let Ok(canon) = fs::canonicalize(&cursor) {
-            let mut joined = canon;
-            for part in suffix.into_iter().rev() {
-                joined.push(part);
+    path_safety::canonicalize_with_existing_ancestor(abs_norm, DanglingSymlinkPolicy::Reject)
+        .map_err(|err| match err {
+            PathSafetyError::DanglingSymlink(cursor) => {
+                StoreError::UnsafeRebuildPath(format!("dangling symlink at '{}'", cursor.display()))
             }
-            return Ok(joined);
-        }
-        if let Ok(meta) = fs::symlink_metadata(&cursor)
-            && meta.file_type().is_symlink()
-        {
-            return Err(StoreError::UnsafeRebuildPath(format!(
-                "dangling symlink at '{}'",
-                cursor.display()
-            )));
-        }
-        let Some(name) = cursor.file_name() else {
-            return Ok(abs_norm.to_path_buf());
-        };
-        suffix.push(name.to_os_string());
-        if !cursor.pop() {
-            return Ok(abs_norm.to_path_buf());
-        }
-    }
+            PathSafetyError::SymlinkLoop { .. } | PathSafetyError::InvalidPath(_) => {
+                StoreError::UnsafeRebuildPath(err.to_string())
+            }
+            PathSafetyError::Io(io_err) => StoreError::Io(io_err),
+        })
 }
 
 fn is_filesystem_root(path: &Path) -> bool {
     path.parent().is_none()
-}
-
-fn is_same_or_descendant(candidate: &Path, ancestor: &Path) -> bool {
-    candidate == ancestor || candidate.starts_with(ancestor)
 }
 
 #[cfg(test)]

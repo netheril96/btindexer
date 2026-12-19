@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use crate::error::ConfigError;
 use crate::hardware::{AutoDefaults, HostResources};
+use crate::path_safety::{is_same_or_descendant_normalized, lexical_normalize};
+pub use crate::path_safety::is_same_or_descendant;
 use crate::proto;
 
 /// Default root data directory when `storage.data_dir` is omitted.
@@ -1645,109 +1647,6 @@ fn validate_storage_path_str(raw: &str, field: &'static str) -> Result<(), Confi
         });
     }
     Ok(())
-}
-
-/// Pure lexical normalization of `.` and `..` without touching the filesystem.
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut is_absolute = false;
-    let mut out: Vec<Component<'_>> = Vec::new();
-
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(_) | Component::RootDir => {
-                is_absolute = true;
-                out.push(comp);
-            }
-            Component::CurDir => {}
-            Component::ParentDir => match out.last() {
-                Some(Component::Normal(_)) => {
-                    out.pop();
-                }
-                _ if !is_absolute => {
-                    out.push(Component::ParentDir);
-                }
-                _ => {}
-            },
-            Component::Normal(_) => out.push(comp),
-        }
-    }
-
-    if out.is_empty() {
-        PathBuf::from(".")
-    } else {
-        out.iter().collect()
-    }
-}
-
-fn is_posix_root(path: &Path) -> bool {
-    let mut comps = path.components();
-    matches!(comps.next(), Some(Component::RootDir)) && comps.next().is_none()
-}
-
-/// If `path` is a normalized pure-relative ancestor consisting only of `.` (`Some(0)`) or
-/// `n >= 1` `..` components (`Some(n)`), returns that upward depth; otherwise returns `None`.
-fn pure_relative_upward_depth(path: &Path) -> Option<usize> {
-    let mut comps = path.components();
-    let first = comps.next()?;
-    match first {
-        Component::CurDir => comps.next().is_none().then_some(0),
-        Component::ParentDir => {
-            let mut depth = 1usize;
-            for comp in comps {
-                match comp {
-                    Component::ParentDir => depth = depth.saturating_add(1),
-                    _ => return None,
-                }
-            }
-            Some(depth)
-        }
-        _ => None,
-    }
-}
-
-fn is_same_or_descendant_normalized(candidate: &Path, ancestor: &Path) -> bool {
-    if candidate.as_os_str().is_empty() || ancestor.as_os_str().is_empty() {
-        return false;
-    }
-    if candidate == ancestor {
-        return true;
-    }
-    if is_posix_root(ancestor) {
-        return !candidate
-            .components()
-            .any(|c| matches!(c, Component::Prefix(_)));
-    }
-    if let Some(ancestor_up_depth) = pure_relative_upward_depth(ancestor) {
-        if candidate
-            .components()
-            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
-        {
-            return false;
-        }
-        let candidate_up_depth = candidate
-            .components()
-            .take_while(|c| matches!(c, Component::ParentDir))
-            .count();
-        return candidate_up_depth <= ancestor_up_depth;
-    }
-    if candidate.is_absolute() != ancestor.is_absolute() {
-        return false;
-    }
-    candidate.starts_with(ancestor)
-}
-
-/// Returns `true` if `candidate` equals `ancestor` or lexically sits underneath `ancestor`
-/// after pure lexical `.`/`..` normalization.
-///
-/// Empty paths always return `false`.
-#[must_use]
-pub fn is_same_or_descendant(candidate: &Path, ancestor: &Path) -> bool {
-    if candidate.as_os_str().is_empty() || ancestor.as_os_str().is_empty() {
-        return false;
-    }
-    let norm_candidate = lexical_normalize(candidate);
-    let norm_ancestor = lexical_normalize(ancestor);
-    is_same_or_descendant_normalized(&norm_candidate, &norm_ancestor)
 }
 
 fn validate_persisted_nodes_path_str(raw: &str) -> Result<(), ConfigError> {

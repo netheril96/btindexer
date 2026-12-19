@@ -7,6 +7,7 @@ use std::num::NonZeroUsize;
 use std::path::{Component, Path, PathBuf};
 
 use bt_config::IpFamilies;
+pub use bt_config::path_safety::normalize_parent_dir;
 use bt_protocol::dht_nodes_proto::{
     DhtNodesProtoError, MAX_PERSISTED_NODES_FILE_BYTES, PersistedNodeSnapshot,
     decode_persisted_nodes, encode_persisted_nodes,
@@ -96,16 +97,6 @@ impl LoadedNodesOutcome {
             }
         }
         out
-    }
-}
-
-/// Normalizes a file path's parent directory so bare relative filenames (`"dht_nodes.pb"`)
-/// map to `"."` instead of an empty path (`""`).
-#[must_use]
-pub fn normalize_parent_dir(path: &Path) -> &Path {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
     }
 }
 
