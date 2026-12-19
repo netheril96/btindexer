@@ -163,7 +163,6 @@ impl StoreLock {
 /// S3-FIFO triage cache, and passive swarm stats buffering.
 #[derive(Debug)]
 pub struct TorrentStore {
-    _lock: StoreLock,
     metadata_db_path: PathBuf,
     sqlite: Mutex<SqliteMetadataStore>,
     derived: DerivedStore,
@@ -172,6 +171,8 @@ pub struct TorrentStore {
     persist_lock: Mutex<PersistState>,
     #[cfg(test)]
     fail_next_derived_commit: AtomicBool,
+    /// Drop `sqlite`, `derived`, and all internal handles before releasing `<derived_dir>.lock`.
+    _lock: StoreLock,
 }
 
 impl TorrentStore {
@@ -206,7 +207,6 @@ impl TorrentStore {
         };
 
         let store = Self {
-            _lock: lock,
             metadata_db_path: cfg.metadata_db_path.clone(),
             sqlite: Mutex::new(sqlite),
             derived,
@@ -215,6 +215,7 @@ impl TorrentStore {
             persist_lock: Mutex::new(PersistState::default()),
             #[cfg(test)]
             fail_next_derived_commit: AtomicBool::new(false),
+            _lock: lock,
         };
         let report = OpenReport {
             sqlite_max_id,
@@ -806,9 +807,10 @@ impl TorrentStore {
 /// running `sync_tail()`.
 #[derive(Debug)]
 pub struct ReadOnlyLookupStore {
-    _lock: StoreLock,
     derived: DerivedStore,
     metadata_db_path: PathBuf,
+    /// Drop `derived` (and its Fjall handles/threads) before releasing `<derived_dir>.lock`.
+    _lock: StoreLock,
 }
 
 enum TailRange {
@@ -827,9 +829,9 @@ impl ReadOnlyLookupStore {
     /// [`StoreError::DerivedAheadOfMetadata`] if `derived.last_indexed_id > sqlite.max_id`, or
     /// any underlying SQLite/Fjall/I/O error.
     pub fn open_existing(cfg: &StorageConfigResolved) -> Result<Self, StoreError> {
-        let (lock, reader, derived) = open_offline_handles(cfg)?;
-        let derived_id = derived.last_indexed_id()?;
-        let sqlite_max_id = reader.max_id()?;
+        let handles = open_offline_handles(cfg)?;
+        let derived_id = handles.derived.last_indexed_id()?;
+        let sqlite_max_id = handles.sqlite.max_id()?;
         if derived_id > sqlite_max_id {
             return Err(StoreError::DerivedAheadOfMetadata {
                 derived_id,
@@ -837,9 +839,9 @@ impl ReadOnlyLookupStore {
             });
         }
         Ok(Self {
-            _lock: lock,
-            derived,
+            derived: handles.derived,
             metadata_db_path: cfg.metadata_db_path.clone(),
+            _lock: handles.lock,
         })
     }
 
@@ -998,9 +1000,9 @@ pub fn lookup_offline_v1(
     v1: InfoHashV1,
     now_unix: u64,
 ) -> Result<Option<TorrentWithStats>, StoreError> {
-    let (_lock, reader, derived) = open_offline_handles(cfg)?;
-    lookup_v1_inner(&derived, &reader, v1, |id| {
-        read_decayed_offline_stats(&derived, id, now_unix)
+    let handles = open_offline_handles(cfg)?;
+    lookup_v1_inner(&handles.derived, &handles.sqlite, v1, |id| {
+        read_decayed_offline_stats(&handles.derived, id, now_unix)
     })
 }
 
@@ -1019,9 +1021,9 @@ pub fn lookup_offline_v2(
     v2: InfoHashV2,
     now_unix: u64,
 ) -> Result<Option<TorrentWithStats>, StoreError> {
-    let (_lock, reader, derived) = open_offline_handles(cfg)?;
-    lookup_v2_inner(&derived, &reader, v2, |id| {
-        read_decayed_offline_stats(&derived, id, now_unix)
+    let handles = open_offline_handles(cfg)?;
+    lookup_v2_inner(&handles.derived, &handles.sqlite, v2, |id| {
+        read_decayed_offline_stats(&handles.derived, id, now_unix)
     })
 }
 
@@ -1036,16 +1038,17 @@ pub fn lookup_offline_v2(
 /// if `derived_dir` is missing or uninitialized, [`StoreError::StoreLocked`] if a live store or
 /// rebuild holds the lock, or any underlying SQLite/Fjall error.
 pub fn inspect_derived_watermark(cfg: &StorageConfigResolved) -> Result<Option<u64>, StoreError> {
-    let (_lock, _reader, derived) = open_offline_handles(cfg)?;
-    Ok(Some(derived.last_indexed_id()?))
+    let handles = open_offline_handles(cfg)?;
+    Ok(Some(handles.derived.last_indexed_id()?))
 }
 
 /// Offline regeneration of the disposable Fjall `derived_dir` from permanent SQLite `metadata.db`.
 ///
 /// Safety guarantees:
-/// 1. Validates lexical and canonicalized path disjointness against `metadata_db_path` and its
-///    `-wal`/`-shm`/`-journal` sidecars, rejecting root `/`, regular files, and symlinks pointing
-///    into `metadata_db_path`'s directory (`StoreError::UnsafeRebuildPath`) before touching disk.
+/// 1. Validates lexical and canonicalized path disjointness against `metadata_db_path` (and its
+///    `-wal`/`-shm`/`-journal` sidecars) as well as `search_index_dir` (and `<search_index_dir>.lock`),
+///    rejecting root `/`, regular files, dangling symlinks, and symlinks pointing into protected
+///    metadata or search index paths (`StoreError::UnsafeRebuildPath`) before touching disk.
 /// 2. Acquires exclusive `<derived_dir>.lock` (`StoreError::StoreLocked` if live store is open).
 /// 3. Opens and validates `metadata.db` strictly read-only (`PRAGMA user_version` in `1..=2`)
 ///    **before** deleting `derived_dir`.
@@ -1057,7 +1060,7 @@ pub fn inspect_derived_watermark(cfg: &StorageConfigResolved) -> Result<Option<u
 /// Returns [`StoreError::UnsafeRebuildPath`], [`StoreError::StoreLocked`], [`StoreError::NotFound`],
 /// [`StoreError::UnsupportedSchemaVersion`], or any SQLite/Fjall/I/O error.
 pub fn rebuild_derived(cfg: &StorageConfigResolved) -> Result<RebuildStats, StoreError> {
-    validate_rebuild_paths(&cfg.metadata_db_path, &cfg.derived_dir)?;
+    validate_rebuild_paths(&cfg.metadata_db_path, &cfg.derived_dir, &cfg.search_index_dir)?;
     let _lock = StoreLock::acquire(&cfg.derived_dir)?;
     let reader = SqliteMetadataReader::open_readonly(&cfg.metadata_db_path)?;
 
@@ -1223,9 +1226,14 @@ impl TailSyncFault for AtomicBool {
     }
 }
 
-fn open_offline_handles(
-    cfg: &StorageConfigResolved,
-) -> Result<(StoreLock, SqliteMetadataReader, DerivedStore), StoreError> {
+struct OfflineHandles {
+    sqlite: SqliteMetadataReader,
+    derived: DerivedStore,
+    /// Drop `sqlite` and `derived` before releasing `<derived_dir>.lock`.
+    lock: StoreLock,
+}
+
+fn open_offline_handles(cfg: &StorageConfigResolved) -> Result<OfflineHandles, StoreError> {
     let reader = SqliteMetadataReader::open_readonly(&cfg.metadata_db_path)?;
     check_existing_lock_unlocked(&cfg.derived_dir)?;
 
@@ -1246,7 +1254,11 @@ fn open_offline_handles(
 
     let lock = StoreLock::acquire(&cfg.derived_dir)?;
     let derived = DerivedStore::open(&cfg.derived_dir, &cfg.fjall)?;
-    Ok((lock, reader, derived))
+    Ok(OfflineHandles {
+        sqlite: reader,
+        derived,
+        lock,
+    })
 }
 
 fn check_existing_lock_unlocked(derived_dir: &Path) -> Result<(), StoreError> {
@@ -1458,7 +1470,11 @@ fn canonicalize_spool_ancestor(abs_norm: &Path, orig: &Path) -> Result<PathBuf, 
     }
 }
 
-fn validate_rebuild_paths(metadata_db_path: &Path, derived_dir: &Path) -> Result<(), StoreError> {
+fn validate_rebuild_paths(
+    metadata_db_path: &Path,
+    derived_dir: &Path,
+    search_index_dir: &Path,
+) -> Result<(), StoreError> {
     if derived_dir.as_os_str().is_empty() {
         return Err(StoreError::UnsafeRebuildPath(
             "derived_dir must not be empty".to_owned(),
@@ -1470,6 +1486,11 @@ fn validate_rebuild_paths(metadata_db_path: &Path, derived_dir: &Path) -> Result
             metadata_db_path.display()
         )));
     }
+    if search_index_dir.as_os_str().is_empty() {
+        return Err(StoreError::UnsafeRebuildPath(
+            "search_index_dir must not be empty".to_owned(),
+        ));
+    }
 
     let abs_derived = anchor_and_normalize(derived_dir)?;
     if is_filesystem_root(&abs_derived) {
@@ -1478,12 +1499,24 @@ fn validate_rebuild_paths(metadata_db_path: &Path, derived_dir: &Path) -> Result
             derived_dir.display()
         )));
     }
+    let abs_search = anchor_and_normalize(search_index_dir)?;
+    if is_filesystem_root(&abs_search) {
+        return Err(StoreError::UnsafeRebuildPath(format!(
+            "search_index_dir '{}' resolves to filesystem root",
+            search_index_dir.display()
+        )));
+    }
 
     let abs_meta = anchor_and_normalize(metadata_db_path)?;
-    let protected_lex = build_protected_targets(&abs_meta);
-    check_disjoint_against(&abs_derived, &protected_lex, "lexical")?;
+    let protected_meta_lex = build_protected_targets(&abs_meta);
     let lex_lock = lock_path_for_derived_dir(&abs_derived)?;
-    check_disjoint_against(&lex_lock, &protected_lex, "lexical lock")?;
+    check_disjoint_against(&abs_derived, &protected_meta_lex, "lexical", "metadata")?;
+    check_disjoint_against(&lex_lock, &protected_meta_lex, "lexical lock", "metadata")?;
+
+    let lex_search_lock = lock_path_for_derived_dir(&abs_search)?;
+    let protected_search_lex = [abs_search.clone(), lex_search_lock.clone()];
+    check_disjoint_against(&abs_derived, &protected_search_lex, "lexical", "search index")?;
+    check_disjoint_against(&lex_lock, &protected_search_lex, "lexical lock", "search index")?;
 
     let mut is_symlink = false;
     match fs::symlink_metadata(derived_dir) {
@@ -1508,12 +1541,34 @@ fn validate_rebuild_paths(metadata_db_path: &Path, derived_dir: &Path) -> Result
             derived_dir.display()
         )));
     }
+    let canon_search = canonicalize_with_existing_ancestor(&abs_search)?;
+    if is_filesystem_root(&canon_search) {
+        return Err(StoreError::UnsafeRebuildPath(format!(
+            "search_index_dir '{}' canonicalizes to filesystem root",
+            search_index_dir.display()
+        )));
+    }
 
     let canon_meta = canonicalize_with_existing_ancestor(&abs_meta)?;
-    let protected_canon = build_protected_targets(&canon_meta);
-    check_disjoint_against(&canon_derived, &protected_canon, "canonical")?;
+    let protected_meta_canon = build_protected_targets(&canon_meta);
     let canon_lock = canonicalize_with_existing_ancestor(&lex_lock)?;
-    check_disjoint_against(&canon_lock, &protected_canon, "canonical lock")?;
+    check_disjoint_against(&canon_derived, &protected_meta_canon, "canonical", "metadata")?;
+    check_disjoint_against(&canon_lock, &protected_meta_canon, "canonical lock", "metadata")?;
+
+    let canon_search_lock = canonicalize_with_existing_ancestor(&lex_search_lock)?;
+    let protected_search_canon = [canon_search, canon_search_lock];
+    check_disjoint_against(
+        &canon_derived,
+        &protected_search_canon,
+        "canonical",
+        "search index",
+    )?;
+    check_disjoint_against(
+        &canon_lock,
+        &protected_search_canon,
+        "canonical lock",
+        "search index",
+    )?;
 
     if is_symlink
         && let Some(canon_meta_parent) = canon_meta.parent()
@@ -1545,11 +1600,12 @@ fn check_disjoint_against(
     derived: &Path,
     protected: &[PathBuf],
     phase: &str,
+    kind: &str,
 ) -> Result<(), StoreError> {
     for target in protected {
         if is_same_or_descendant(derived, target) || is_same_or_descendant(target, derived) {
             return Err(StoreError::UnsafeRebuildPath(format!(
-                "{phase} path '{}' overlaps protected metadata path '{}'",
+                "{phase} path '{}' overlaps protected {kind} path '{}'",
                 derived.display(),
                 target.display()
             )));
@@ -1604,15 +1660,6 @@ fn canonicalize_with_existing_ancestor(abs_norm: &Path) -> Result<PathBuf, Store
     if let Ok(canon) = fs::canonicalize(abs_norm) {
         return Ok(canon);
     }
-    // Check if the path itself is a dangling symlink (exists as symlink, canonicalize fails).
-    if let Ok(meta) = fs::symlink_metadata(abs_norm)
-        && meta.file_type().is_symlink()
-    {
-        return Err(StoreError::UnsafeRebuildPath(format!(
-            "dangling symlink at '{}'",
-            abs_norm.display()
-        )));
-    }
 
     let mut suffix: Vec<OsString> = Vec::new();
     let mut cursor = abs_norm.to_path_buf();
@@ -1623,6 +1670,14 @@ fn canonicalize_with_existing_ancestor(abs_norm: &Path) -> Result<PathBuf, Store
                 joined.push(part);
             }
             return Ok(joined);
+        }
+        if let Ok(meta) = fs::symlink_metadata(&cursor)
+            && meta.file_type().is_symlink()
+        {
+            return Err(StoreError::UnsafeRebuildPath(format!(
+                "dangling symlink at '{}'",
+                cursor.display()
+            )));
         }
         let Some(name) = cursor.file_name() else {
             return Ok(abs_norm.to_path_buf());
@@ -3633,5 +3688,244 @@ mod tests {
             ro_rebuilt.get_by_id(id_indexed, t0),
             Err(StoreError::NotFound(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rebuild_derived_rejects_direct_and_intermediate_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let meta_dir = tmp.path().join("meta");
+        fs::create_dir_all(&meta_dir).unwrap();
+        let mut cfg = test_storage_cfg(tmp.path());
+        cfg.metadata_db_path = meta_dir.join("metadata.db");
+        {
+            let _sqlite = SqliteMetadataStore::open(&cfg.metadata_db_path, &cfg.sqlite).unwrap();
+        }
+
+        let dangling = tmp.path().join("dangling");
+        symlink(tmp.path().join("does-not-exist"), &dangling).unwrap();
+
+        for bad_derived in [
+            dangling.clone(),
+            dangling.join("derived"),
+            dangling.join("nested").join("derived"),
+        ] {
+            let mut bad_cfg = cfg.clone();
+            bad_cfg.derived_dir = bad_derived;
+            assert!(
+                matches!(
+                    rebuild_derived(&bad_cfg),
+                    Err(StoreError::UnsafeRebuildPath(ref msg)) if msg.contains("dangling symlink")
+                ),
+                "expected dangling symlink UnsafeRebuildPath for {:?}",
+                bad_cfg.derived_dir
+            );
+        }
+
+        let mut bad_search_cfg = cfg.clone();
+        bad_search_cfg.search_index_dir = dangling.join("search_index");
+        assert!(matches!(
+            rebuild_derived(&bad_search_cfg),
+            Err(StoreError::UnsafeRebuildPath(ref msg)) if msg.contains("dangling symlink")
+        ));
+        assert!(!tmp.path().join("derived.lock").exists());
+    }
+
+    #[test]
+    fn rebuild_derived_rejects_overlapping_search_index_dir_and_preserves_files() {
+        let tmp = TempDir::new().expect("tempdir");
+        let meta_dir = tmp.path().join("meta");
+        fs::create_dir_all(&meta_dir).unwrap();
+
+        let search_base = tmp.path().join("search_base");
+        let search_dir = search_base.join("search_index");
+        let search_sub = search_dir.join("sub");
+        fs::create_dir_all(&search_sub).unwrap();
+        let sentinel_meta = search_dir.join("meta.json");
+        let sentinel_seg = search_sub.join("segment.dat");
+        let search_lock = search_base.join("search_index.lock");
+        fs::write(&sentinel_meta, b"tantivy-meta").unwrap();
+        fs::write(&sentinel_seg, b"tantivy-segment").unwrap();
+        fs::write(&search_lock, b"search-lock-sentinel").unwrap();
+
+        let mut cfg = test_storage_cfg(tmp.path());
+        cfg.metadata_db_path = meta_dir.join("metadata.db");
+        cfg.search_index_dir = search_dir.clone();
+        {
+            let _sqlite = SqliteMetadataStore::open(&cfg.metadata_db_path, &cfg.sqlite).unwrap();
+        }
+
+        for bad_derived in [
+            search_dir.clone(),
+            search_dir.join("nested"),
+            search_sub.clone(),
+            search_base.clone(),
+            search_lock.clone(),
+        ] {
+            let mut bad_cfg = cfg.clone();
+            bad_cfg.derived_dir = bad_derived;
+            assert!(
+                matches!(
+                    rebuild_derived(&bad_cfg),
+                    Err(StoreError::UnsafeRebuildPath(ref msg))
+                        if msg.contains("overlaps protected search index")
+                ),
+                "expected search index overlap UnsafeRebuildPath for {:?}",
+                bad_cfg.derived_dir
+            );
+        }
+
+        for (bad_search, expected_substr) in [
+            (PathBuf::new(), "search_index_dir must not be empty"),
+            (PathBuf::from("/"), "resolves to filesystem root"),
+            (
+                tmp.path().join("derived.lock"),
+                "overlaps protected search index",
+            ),
+        ] {
+            let mut bad_cfg = cfg.clone();
+            bad_cfg.search_index_dir = bad_search;
+            assert!(
+                matches!(
+                    rebuild_derived(&bad_cfg),
+                    Err(StoreError::UnsafeRebuildPath(ref msg)) if msg.contains(expected_substr)
+                ),
+                "expected UnsafeRebuildPath containing {expected_substr:?} for {:?}",
+                bad_cfg.search_index_dir
+            );
+        }
+
+        assert_eq!(fs::read(&sentinel_meta).unwrap(), b"tantivy-meta");
+        assert_eq!(fs::read(&sentinel_seg).unwrap(), b"tantivy-segment");
+        assert_eq!(fs::read(&search_lock).unwrap(), b"search-lock-sentinel");
+
+        // Disjoint derived_dir still rebuilds cleanly without touching search_index_dir or its lock.
+        let rebuilt = rebuild_derived(&cfg).expect("disjoint rebuild succeeds");
+        assert_eq!(rebuilt.scanned_rows, 0);
+        assert_eq!(fs::read(&sentinel_meta).unwrap(), b"tantivy-meta");
+        assert_eq!(fs::read(&sentinel_seg).unwrap(), b"tantivy-segment");
+        assert_eq!(fs::read(&search_lock).unwrap(), b"search-lock-sentinel");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rebuild_derived_rejects_symlinked_search_index_overlap_and_preserves_files() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let meta_dir = tmp.path().join("meta");
+        fs::create_dir_all(&meta_dir).unwrap();
+
+        let search_base = tmp.path().join("search_base");
+        let search_dir = search_base.join("search_index");
+        let search_sub = search_dir.join("sub");
+        fs::create_dir_all(&search_sub).unwrap();
+        let sentinel_meta = search_dir.join("meta.json");
+        let sentinel_seg = search_sub.join("segment.dat");
+        let search_lock = search_base.join("search_index.lock");
+        fs::write(&sentinel_meta, b"tantivy-meta").unwrap();
+        fs::write(&sentinel_seg, b"tantivy-segment").unwrap();
+        fs::write(&search_lock, b"search-lock-sentinel").unwrap();
+
+        let mut cfg = test_storage_cfg(tmp.path());
+        cfg.metadata_db_path = meta_dir.join("metadata.db");
+        cfg.search_index_dir = search_dir.clone();
+        {
+            let _sqlite = SqliteMetadataStore::open(&cfg.metadata_db_path, &cfg.sqlite).unwrap();
+        }
+
+        let link_to_search = tmp.path().join("link_to_search");
+        symlink(&search_dir, &link_to_search).unwrap();
+
+        let link_to_sub = tmp.path().join("link_to_sub");
+        symlink(&search_sub, &link_to_sub).unwrap();
+
+        let link_to_base = tmp.path().join("link_to_base");
+        symlink(&search_base, &link_to_base).unwrap();
+
+        let link_to_search_lock = tmp.path().join("link_to_search_lock");
+        symlink(&search_lock, &link_to_search_lock).unwrap();
+
+        for bad_derived in [
+            link_to_search.clone(),
+            link_to_search.join("nested"),
+            link_to_sub,
+            link_to_base,
+            link_to_search_lock,
+        ] {
+            let mut bad_cfg = cfg.clone();
+            bad_cfg.derived_dir = bad_derived;
+            assert!(
+                matches!(
+                    rebuild_derived(&bad_cfg),
+                    Err(StoreError::UnsafeRebuildPath(ref msg))
+                        if msg.contains("overlaps protected search index")
+                ),
+                "expected search index overlap UnsafeRebuildPath for {:?}",
+                bad_cfg.derived_dir
+            );
+        }
+
+        fs::create_dir_all(&cfg.derived_dir).unwrap();
+        let link_search_to_derived = tmp.path().join("search_alias");
+        symlink(&cfg.derived_dir, &link_search_to_derived).unwrap();
+        for bad_search in [
+            link_search_to_derived.clone(),
+            link_search_to_derived.join("sub"),
+        ] {
+            let mut bad_cfg = cfg.clone();
+            bad_cfg.search_index_dir = bad_search;
+            assert!(
+                matches!(
+                    rebuild_derived(&bad_cfg),
+                    Err(StoreError::UnsafeRebuildPath(ref msg))
+                        if msg.contains("overlaps protected search index")
+                ),
+                "expected search index overlap UnsafeRebuildPath for {:?}",
+                bad_cfg.search_index_dir
+            );
+        }
+
+        assert_eq!(fs::read(&sentinel_meta).unwrap(), b"tantivy-meta");
+        assert_eq!(fs::read(&sentinel_seg).unwrap(), b"tantivy-segment");
+        assert_eq!(fs::read(&search_lock).unwrap(), b"search-lock-sentinel");
+    }
+
+    #[test]
+    fn torrent_store_and_read_only_lookup_store_drop_releases_lock_immediately() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = test_storage_cfg(tmp.path());
+
+        let (store, _) = TorrentStore::open(&cfg).expect("open TorrentStore");
+        store
+            .persist_batch(&[make_record(InfoHash::V1(v1_hash(77)), "lock-drop", 1_000)])
+            .expect("persist");
+        store.sync().expect("sync");
+        assert!(matches!(
+            StoreLock::acquire(&cfg.derived_dir),
+            Err(StoreError::StoreLocked(_))
+        ));
+
+        drop(store);
+        let probe_lock =
+            StoreLock::acquire(&cfg.derived_dir).expect("TorrentStore drop releases lock");
+        drop(probe_lock);
+
+        let ro = ReadOnlyLookupStore::open_existing(&cfg).expect("open ReadOnlyLookupStore");
+        assert!(matches!(
+            StoreLock::acquire(&cfg.derived_dir),
+            Err(StoreError::StoreLocked(_))
+        ));
+
+        drop(ro);
+        let probe_lock =
+            StoreLock::acquire(&cfg.derived_dir).expect("ReadOnlyLookupStore drop releases lock");
+        drop(probe_lock);
+
+        let (reopened, _) =
+            TorrentStore::open(&cfg).expect("TorrentStore::open succeeds after ro drop");
+        drop(reopened);
     }
 }
