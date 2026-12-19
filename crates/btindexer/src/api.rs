@@ -458,8 +458,15 @@ async fn lookup_torrent_by_id_handler(
 
 async fn lookup_torrent_handler(
     State(state): State<ApiState>,
-    Path(raw_hash): Path<String>,
+    raw_hash: Result<Path<String>, PathRejection>,
 ) -> Response {
+    let Ok(Path(raw_hash)) = raw_hash else {
+        return api_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid infohash path encoding",
+            "invalid_infohash",
+        );
+    };
     let hash = match parse_lookup_hash(&raw_hash) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -617,6 +624,7 @@ mod tests {
     }
 
     struct FakeLookup {
+        recorded_hashes: Mutex<Vec<LookupHash>>,
         recorded_ids: Mutex<Vec<TorrentId>>,
         result: Mutex<Option<Result<Option<TorrentWithStats>, LookupError>>>,
     }
@@ -624,9 +632,14 @@ mod tests {
     impl FakeLookup {
         fn new(res: Result<Option<TorrentWithStats>, LookupError>) -> Self {
             Self {
+                recorded_hashes: Mutex::new(Vec::new()),
                 recorded_ids: Mutex::new(Vec::new()),
                 result: Mutex::new(Some(res)),
             }
+        }
+
+        fn recorded_hashes(&self) -> Vec<LookupHash> {
+            self.recorded_hashes.lock().expect("lock").clone()
         }
 
         fn recorded_ids(&self) -> Vec<TorrentId> {
@@ -637,8 +650,9 @@ mod tests {
     impl LookupService for FakeLookup {
         fn lookup(
             &self,
-            _hash: LookupHash,
+            hash: LookupHash,
         ) -> ServiceFuture<'_, Result<Option<TorrentWithStats>, LookupError>> {
+            self.recorded_hashes.lock().expect("lock").push(hash);
             let res = self
                 .result
                 .lock()
@@ -2083,5 +2097,38 @@ mod tests {
         let lin_dto: ApiErrorDto =
             serde_json::from_str(&response_text(lin_resp).await).expect("linear err dto");
         assert_eq!(lin_dto.code, "unsupported_in_linear_mode");
+    }
+
+    #[tokio::test]
+    async fn lookup_torrent_rejects_non_utf8_path_with_json_invalid_infohash() {
+        for raw_bad in ["%FF", "abc%FEdef"] {
+            let lookup = Arc::new(FakeLookup::new(Ok(None)));
+            let (state, _tx) = test_state(
+                Arc::new(FakeSearch::with_hits(Vec::new())),
+                Arc::clone(&lookup) as Arc<dyn LookupService>,
+                Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
+                Arc::new(FakeHealth { healthy: true }),
+            );
+
+            let resp = send_get(build_router(state), &format!("/v1/torrents/{raw_bad}")).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "bad={raw_bad}");
+            assert_eq!(
+                resp.headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/json"),
+                "bad={raw_bad}"
+            );
+            assert_security_headers(&resp);
+            assert!(
+                lookup.recorded_hashes().is_empty(),
+                "LookupService must not be invoked for invalid path {raw_bad}"
+            );
+
+            let dto: ApiErrorDto =
+                serde_json::from_str(&response_text(resp).await).expect("json error dto");
+            assert_eq!(dto.code, "invalid_infohash", "bad={raw_bad}");
+            assert!(!dto.error.trim().is_empty(), "bad={raw_bad}");
+        }
     }
 }
