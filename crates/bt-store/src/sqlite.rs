@@ -532,41 +532,7 @@ impl SqliteMetadataStore {
         &self,
         min_v1_exclusive: Option<InfoHashV1>,
     ) -> Result<HashSet<DhtHash>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT id, v1_hash, v2_hash FROM torrents")?;
-        let mut rows = stmt.query([])?;
-        let mut hashes = HashSet::new();
-
-        while let Some(row) = rows.next()? {
-            let id = TorrentId::try_from_i64(row.get(0)?)?;
-            let v1_raw = value_ref_optional_blob(id, "v1_hash", row.get_ref(1)?)?;
-            let v2_raw = value_ref_optional_blob(id, "v2_hash", row.get_ref(2)?)?;
-            match parse_optional_v1_v2(id, v1_raw, v2_raw)? {
-                (Some(v1), None) => {
-                    if let Some(bound) = min_v1_exclusive
-                        && v1.as_bytes() <= bound.as_bytes()
-                    {
-                        continue;
-                    }
-                    hashes.insert(v1.to_dht_hash());
-                }
-                (None, Some(v2)) => {
-                    hashes.insert(v2.truncated_dht_hash());
-                }
-                (Some(v1), Some(v2)) => {
-                    hashes.insert(v1.to_dht_hash());
-                    hashes.insert(v2.truncated_dht_hash());
-                }
-                (None, None) => {
-                    return Err(StoreError::CorruptRow(format!(
-                        "row {id} has neither v1_hash nor v2_hash"
-                    )));
-                }
-            }
-        }
-
-        Ok(hashes)
+        scan_dht_hashes_after_on(&self.conn, min_v1_exclusive)
     }
 }
 
@@ -931,42 +897,47 @@ impl SqliteMetadataReader {
         &self,
         min_v1_exclusive: Option<InfoHashV1>,
     ) -> Result<HashSet<DhtHash>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT id, v1_hash, v2_hash FROM torrents")?;
-        let mut rows = stmt.query([])?;
-        let mut hashes = HashSet::new();
+        scan_dht_hashes_after_on(&self.conn, min_v1_exclusive)
+    }
+}
 
-        while let Some(row) = rows.next()? {
-            let id = TorrentId::try_from_i64(row.get(0)?)?;
-            let v1_raw = value_ref_optional_blob(id, "v1_hash", row.get_ref(1)?)?;
-            let v2_raw = value_ref_optional_blob(id, "v2_hash", row.get_ref(2)?)?;
-            match parse_optional_v1_v2(id, v1_raw, v2_raw)? {
-                (Some(v1), None) => {
-                    if let Some(bound) = min_v1_exclusive
-                        && v1.as_bytes() <= bound.as_bytes()
-                    {
-                        continue;
-                    }
-                    hashes.insert(v1.to_dht_hash());
+fn scan_dht_hashes_after_on(
+    conn: &Connection,
+    min_v1_exclusive: Option<InfoHashV1>,
+) -> Result<HashSet<DhtHash>, StoreError> {
+    let mut stmt = conn.prepare_cached("SELECT id, v1_hash, v2_hash FROM torrents")?;
+    let mut rows = stmt.query([])?;
+    let mut hashes = HashSet::new();
+
+    while let Some(row) = rows.next()? {
+        let id = TorrentId::try_from_i64(row.get(0)?)?;
+        let v1_raw = value_ref_optional_blob(id, "v1_hash", row.get_ref(1)?)?;
+        let v2_raw = value_ref_optional_blob(id, "v2_hash", row.get_ref(2)?)?;
+        match parse_optional_v1_v2(id, v1_raw, v2_raw)? {
+            (Some(v1), None) => {
+                if let Some(bound) = min_v1_exclusive
+                    && v1.as_bytes() <= bound.as_bytes()
+                {
+                    continue;
                 }
-                (None, Some(v2)) => {
-                    hashes.insert(v2.truncated_dht_hash());
-                }
-                (Some(v1), Some(v2)) => {
-                    hashes.insert(v1.to_dht_hash());
-                    hashes.insert(v2.truncated_dht_hash());
-                }
-                (None, None) => {
-                    return Err(StoreError::CorruptRow(format!(
-                        "row {id} has neither v1_hash nor v2_hash"
-                    )));
-                }
+                hashes.insert(v1.to_dht_hash());
+            }
+            (None, Some(v2)) => {
+                hashes.insert(v2.truncated_dht_hash());
+            }
+            (Some(v1), Some(v2)) => {
+                hashes.insert(v1.to_dht_hash());
+                hashes.insert(v2.truncated_dht_hash());
+            }
+            (None, None) => {
+                return Err(StoreError::CorruptRow(format!(
+                    "row {id} has neither v1_hash nor v2_hash"
+                )));
             }
         }
-
-        Ok(hashes)
     }
+
+    Ok(hashes)
 }
 
 struct RawRowColumns {
@@ -1958,6 +1929,90 @@ mod tests {
             .expect("scan past v1");
         assert!(zero_ram.is_empty());
         assert_eq!(zero_ram.capacity(), 0);
+    }
+
+    #[test]
+    fn scan_dht_hashes_after_store_and_reader_parity() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("meta.db");
+        let cfg = test_sqlite_cfg(SqlitePageSize::B4096);
+        let mut store = SqliteMetadataStore::open(&db_path, &cfg).expect("open db");
+
+        let v1_low = InfoHashV1::new([0x10; 20]);
+        let v1_high = InfoHashV1::new([0x30; 20]);
+        let v2_only = InfoHashV2::new([0xaa; 32]);
+        let hyb_v1_low = InfoHashV1::new([0x05; 20]);
+        let hyb_v2 = InfoHashV2::new([0xbb; 32]);
+        let v1_bound = InfoHashV1::new([0x20; 20]);
+
+        let recs = [
+            NewTorrentRecord::new(
+                InfoHash::V1(v1_low),
+                "v1_low".to_owned(),
+                100,
+                StoredFilesLayout::SingleFile,
+                false,
+                None,
+                1_700_000_000,
+                1,
+            )
+            .unwrap(),
+            NewTorrentRecord::new(
+                InfoHash::V1(v1_high),
+                "v1_high".to_owned(),
+                100,
+                StoredFilesLayout::SingleFile,
+                false,
+                None,
+                1_700_000_000,
+                1,
+            )
+            .unwrap(),
+            NewTorrentRecord::new(
+                InfoHash::V2(v2_only),
+                "v2_only".to_owned(),
+                100,
+                StoredFilesLayout::SingleFile,
+                false,
+                None,
+                1_700_000_000,
+                1,
+            )
+            .unwrap(),
+            NewTorrentRecord::new(
+                InfoHash::Hybrid {
+                    v1: hyb_v1_low,
+                    v2: hyb_v2,
+                },
+                "hybrid".to_owned(),
+                100,
+                StoredFilesLayout::SingleFile,
+                false,
+                None,
+                1_700_000_000,
+                1,
+            )
+            .unwrap(),
+        ];
+        let prepared: Vec<PreparedAppend<'_>> = recs
+            .iter()
+            .map(|r| PreparedAppend::new(r, None).unwrap())
+            .collect();
+        store.append_batch(&prepared).expect("append batch");
+
+        let reader = store.open_reader().expect("open reader");
+        assert_eq!(
+            reader.scan_dht_hashes_after(None).expect("reader all"),
+            store.scan_dht_hashes_after(None).expect("store all")
+        );
+        assert_eq!(
+            reader
+                .scan_dht_hashes_after(Some(v1_bound))
+                .expect("reader bounded"),
+            store
+                .scan_dht_hashes_after(Some(v1_bound))
+                .expect("store bounded")
+        );
     }
 
     #[test]
