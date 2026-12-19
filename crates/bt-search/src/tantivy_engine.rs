@@ -1650,6 +1650,16 @@ mod tests {
                 QueryExpr::Or(children) => children
                     .iter()
                     .any(|c| self.eval_expr_scoped(c, cfg, active_field)),
+                QueryExpr::Any {
+                    min_match,
+                    children,
+                } => {
+                    let matched = children
+                        .iter()
+                        .filter(|c| self.eval_expr_scoped(c, cfg, active_field))
+                        .count();
+                    matched >= *min_match
+                }
             }
         }
     }
@@ -1726,11 +1736,12 @@ mod tests {
             "\"2026 論壇\"",
         ];
         let mut out: Vec<String> = query_terms.iter().map(|s| (*s).to_owned()).collect();
-        for _ in 0..80 {
+        for _ in 0..96 {
             let t1 = query_terms[rng.gen_range(query_terms.len())];
             let t2 = query_terms[rng.gen_range(query_terms.len())];
             let t3 = query_terms[rng.gen_range(query_terms.len())];
-            let q = match rng.gen_range(10) {
+            let t4 = query_terms[rng.gen_range(query_terms.len())];
+            let q = match rng.gen_range(13) {
                 0 => format!("{t1} AND {t2}"),
                 1 => format!("{t1} OR {t2}"),
                 2 => format!("NOT {t1}"),
@@ -1740,7 +1751,10 @@ mod tests {
                 6 => format!("name:{t1}"),
                 7 => format!("files:{t1}"),
                 8 => format!("name:({t1} OR {t2}) AND files:{t3}"),
-                _ => format!("name:{t1} AND NOT {t2}"),
+                9 => format!("name:{t1} AND NOT {t2}"),
+                10 => format!("ANY@2({t1} {t2} {t3})"),
+                11 => format!("name:ANY@2({t1} {t2} {t3})"),
+                _ => format!("ANY@2(name:{t1} files:{t2} ({t3} OR {t4}))"),
             };
             out.push(q);
         }

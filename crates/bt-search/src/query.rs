@@ -10,7 +10,7 @@ use crate::error::QueryError;
 /// Maximum permitted raw query byte length (`4 KiB`).
 pub const MAX_QUERY_BYTES: usize = 4_096;
 
-/// Maximum permitted nesting depth across `(`, `NOT`, and field-scope operators.
+/// Maximum permitted nesting depth across `(`, `NOT`, field-scope, and `ANY@N(...)` operators.
 pub const MAX_QUERY_DEPTH: usize = 32;
 
 /// Maximum permitted number of leaf search terms in a single parsed query.
@@ -112,6 +112,13 @@ pub enum QueryAstNode {
         /// Disjunct child expressions.
         children: Vec<Self>,
     },
+    /// K-of-N threshold disjunction (`ANY@N(c1 c2 ...)`).
+    Any {
+        /// Minimum number of clauses that must match (`1 <= min_match <= children.len()`).
+        min_match: usize,
+        /// Candidate clauses.
+        children: Vec<Self>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +131,10 @@ pub(crate) enum QueryExpr {
     Not(Box<QueryExpr>),
     And(Vec<QueryExpr>),
     Or(Vec<QueryExpr>),
+    Any {
+        min_match: usize,
+        children: Vec<QueryExpr>,
+    },
 }
 
 impl QueryExpr {
@@ -144,6 +155,13 @@ impl QueryExpr {
                 children: children.iter().map(Self::to_ast).collect(),
             },
             Self::Or(children) => QueryAstNode::Or {
+                children: children.iter().map(Self::to_ast).collect(),
+            },
+            Self::Any {
+                min_match,
+                children,
+            } => QueryAstNode::Any {
+                min_match: *min_match,
                 children: children.iter().map(Self::to_ast).collect(),
             },
         }
@@ -228,6 +246,7 @@ enum Token {
         field: QueryField,
         adjacent_operand: bool,
     },
+    AnyStart { min_match: usize },
     And,
     Or,
     Not,
@@ -247,6 +266,7 @@ impl Token {
                 field: QueryField::Files,
                 ..
             } => "files:",
+            Self::AnyStart { .. } => "ANY@N(",
             Self::And => "AND",
             Self::Or => "OR",
             Self::Not => "NOT",
@@ -309,8 +329,9 @@ fn lex(input: &str) -> Result<Vec<SpannedToken>, QueryError> {
                 can_start_quote = false;
             }
             _ => {
-                let token = lex_unquoted(&mut chars)?;
-                can_start_quote = matches!(token, Token::FieldPrefix { .. });
+                let token = lex_unquoted(&mut chars, offset)?;
+                can_start_quote =
+                    matches!(token, Token::FieldPrefix { .. } | Token::AnyStart { .. });
                 tokens.push(SpannedToken {
                     kind: token,
                     offset,
@@ -390,7 +411,10 @@ fn lex_quoted(
     }
 }
 
-fn lex_unquoted(chars: &mut Peekable<std::str::CharIndices<'_>>) -> Result<Token, QueryError> {
+fn lex_unquoted(
+    chars: &mut Peekable<std::str::CharIndices<'_>>,
+    start_offset: usize,
+) -> Result<Token, QueryError> {
     let mut word = String::new();
 
     while let Some(&(offset, ch)) = chars.peek() {
@@ -430,6 +454,9 @@ fn lex_unquoted(chars: &mut Peekable<std::str::CharIndices<'_>>) -> Result<Token
             }
         }
         word.push(ch);
+        if ch == '@' && word == "ANY@" {
+            return lex_any(chars, start_offset);
+        }
     }
 
     Ok(match word.as_str() {
@@ -440,6 +467,52 @@ fn lex_unquoted(chars: &mut Peekable<std::str::CharIndices<'_>>) -> Result<Token
             text: word,
             quoted: false,
         },
+    })
+}
+
+fn lex_any(
+    chars: &mut Peekable<std::str::CharIndices<'_>>,
+    start_offset: usize,
+) -> Result<Token, QueryError> {
+    let mut digits = String::new();
+
+    while let Some(&(offset, ch)) = chars.peek() {
+        if !ch.is_whitespace() && ch.is_ascii_control() {
+            return Err(QueryError::InvalidCharacter { ch, offset });
+        }
+        if ch == '(' {
+            chars.next();
+            if digits.is_empty()
+                || digits.starts_with('0')
+                || !digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(QueryError::InvalidAny {
+                    offset: start_offset,
+                });
+            }
+            let Ok(min_match) = digits.parse::<usize>() else {
+                return Err(QueryError::InvalidAny {
+                    offset: start_offset,
+                });
+            };
+            if min_match == 0 || min_match > MAX_QUERY_TERMS {
+                return Err(QueryError::InvalidAny {
+                    offset: start_offset,
+                });
+            }
+            return Ok(Token::AnyStart { min_match });
+        }
+        if ch.is_whitespace() || ch == ')' || ch == '"' {
+            return Err(QueryError::InvalidAny {
+                offset: start_offset,
+            });
+        }
+        chars.next();
+        digits.push(ch);
+    }
+
+    Err(QueryError::InvalidAny {
+        offset: start_offset,
     })
 }
 
@@ -535,6 +608,7 @@ impl Parser {
                     Token::Not
                     | Token::Term { .. }
                     | Token::FieldPrefix { .. }
+                    | Token::AnyStart { .. }
                     | Token::LParen,
                 ) => {
                     items.push(self.parse_not_expr(ctx)?);
@@ -553,6 +627,7 @@ impl Parser {
                     | Token::Not
                     | Token::Term { .. }
                     | Token::FieldPrefix { .. }
+                    | Token::AnyStart { .. }
                     | Token::LParen
             )
         )
@@ -620,6 +695,7 @@ impl Parser {
                     child: Box::new(child),
                 })
             }
+            Token::AnyStart { min_match } => self.parse_any_expr(min_match, token.offset, ctx),
             Token::LParen => {
                 self.enter_depth()?;
                 if matches!(self.peek().map(|t| &t.kind), Some(Token::RParen)) {
@@ -649,6 +725,68 @@ impl Parser {
             }),
             Token::Not => unreachable!("NOT is handled in parse_not_expr"),
         }
+    }
+
+    fn parse_any_expr(
+        &mut self,
+        min_match: usize,
+        offset: usize,
+        ctx: ParserContext,
+    ) -> Result<QueryExpr, QueryError> {
+        if ctx.in_not {
+            return Err(QueryError::NegatedAdvancedSyntax { offset });
+        }
+        self.enter_depth()?;
+        let child_ctx = ParserContext {
+            in_not: ctx.in_not,
+            forbid_not: true,
+            active_field: ctx.active_field,
+        };
+
+        let mut children = Vec::new();
+        loop {
+            let Some(next) = self.peek() else {
+                return Err(QueryError::UnexpectedEof);
+            };
+            match next.kind {
+                Token::RParen => {
+                    let _ = self.tokens.next();
+                    break;
+                }
+                Token::And | Token::Or => {
+                    let bad = self.tokens.next().expect("peeked AND/OR");
+                    return Err(QueryError::UnexpectedToken {
+                        found: bad.kind.describe().to_owned(),
+                        offset: bad.offset,
+                    });
+                }
+                Token::Not => {
+                    let bad = self.tokens.next().expect("peeked NOT");
+                    return Err(QueryError::NegatedAdvancedSyntax { offset: bad.offset });
+                }
+                _ => {
+                    children.push(self.parse_primary(child_ctx)?);
+                }
+            }
+        }
+
+        self.exit_depth();
+
+        if children.len() < 2 {
+            return Err(QueryError::InvalidAny { offset });
+        }
+        if min_match > children.len() {
+            return Err(QueryError::AnyMinExceedsClauses {
+                min_match,
+                clause_count: children.len(),
+                offset,
+            });
+        }
+
+        Ok(QueryExpr::Any {
+            min_match,
+            children,
+        })
     }
 }
 
@@ -1540,6 +1678,196 @@ mod tests {
         assert_eq!(
             ParsedQuery::parse(r#"name:foo"bar""#),
             Err(QueryError::UnexpectedQuote { offset: 8 })
+        );
+    }
+
+    #[test]
+    fn any_ast_deserialization_malformed_and_forward_compat() {
+        for raw in [
+            r#"{"type":"any"}"#,
+            r#"{"type":"any","min_match":2}"#,
+            r#"{"type":"any","children":[]}"#,
+            r#"{"type":"any","min_match":null,"children":[]}"#,
+            r#"{"type":"any","min_match":2,"children":null}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<QueryAstNode>(raw).is_err(),
+                "expected deserialization error for {raw}"
+            );
+        }
+
+        let forward: QueryAstNode = serde_json::from_str(
+            r#"{"type":"any","min_match":1,"children":[{"type":"term","value":"a","quoted":false},{"type":"term","value":"b","quoted":false}],"future":"ok"}"#,
+        )
+        .expect("unknown fields on any variant should be ignored");
+        assert_eq!(
+            forward,
+            QueryAstNode::Any {
+                min_match: 1,
+                children: vec![ast_term("a", false), ast_term("b", false)],
+            }
+        );
+    }
+
+    #[test]
+    fn any_valid_parsing_and_ast_round_trip() {
+        assert_ast_round_trip(
+            "ANY@1(ubuntu debian)",
+            &QueryAstNode::Any {
+                min_match: 1,
+                children: vec![ast_term("ubuntu", false), ast_term("debian", false)],
+            },
+            r#"{"type":"any","min_match":1,"children":[{"type":"term","value":"ubuntu","quoted":false},{"type":"term","value":"debian","quoted":false}]}"#,
+        );
+
+        assert_ast_round_trip(
+            r#"ANY@2("foo bar" (b OR c) name:lts)"#,
+            &QueryAstNode::Any {
+                min_match: 2,
+                children: vec![
+                    ast_term("foo bar", true),
+                    QueryAstNode::Or {
+                        children: vec![ast_term("b", false), ast_term("c", false)],
+                    },
+                    QueryAstNode::Field {
+                        field: QueryField::Name,
+                        child: Box::new(ast_term("lts", false)),
+                    },
+                ],
+            },
+            r#"{"type":"any","min_match":2,"children":[{"type":"term","value":"foo bar","quoted":true},{"type":"or","children":[{"type":"term","value":"b","quoted":false},{"type":"term","value":"c","quoted":false}]},{"type":"field","field":"name","child":{"type":"term","value":"lts","quoted":false}}]}"#,
+        );
+
+        assert_ast_round_trip(
+            "name:ANY@2(a b)",
+            &QueryAstNode::Field {
+                field: QueryField::Name,
+                child: Box::new(QueryAstNode::Any {
+                    min_match: 2,
+                    children: vec![ast_term("a", false), ast_term("b", false)],
+                }),
+            },
+            r#"{"type":"field","field":"name","child":{"type":"any","min_match":2,"children":[{"type":"term","value":"a","quoted":false},{"type":"term","value":"b","quoted":false}]}}"#,
+        );
+    }
+
+    #[test]
+    fn any_combinations_literals_depth_and_unwinding() {
+        // Nested ANY, implicit AND with ANY, and mixed field clauses inside ANY.
+        for raw in [
+            "ANY@2(a ANY@2(b c))",
+            "ANY@2(name:a files:b c)",
+            "ubuntu ANY@2(a b)",
+            "ANY@2(a b) lts",
+            "ANY@2(a b) ANY@2(c d)",
+            "files:ANY@2(mkv mp4)",
+            "ANY@2(a b) NOT c",
+            "NOT a ANY@2(b c)",
+        ] {
+            assert!(
+                ParsedQuery::parse(raw).is_ok(),
+                "expected valid query for {raw}"
+            );
+        }
+
+        // Case-sensitive / quoted literals remain plain Term nodes.
+        for (raw, value, quoted) in [
+            ("any@2", "any@2", false),
+            ("Any@2", "Any@2", false),
+            (r#""ANY@2""#, "ANY@2", true),
+            ("fooANY@2", "fooANY@2", false),
+        ] {
+            assert_eq!(
+                ParsedQuery::parse(raw).expect("valid literal").to_ast(),
+                ast_term(value, quoted)
+            );
+        }
+
+        // Depth boundary: 32 nested ANY@1(...) ok, 33 fails with NestingTooDeep.
+        let depth_32 = format!("{}b c{}", "ANY@1(a ".repeat(31), ")".repeat(31));
+        let depth_32 = format!("ANY@1(a {depth_32})");
+        assert!(ParsedQuery::parse(&depth_32).is_ok());
+
+        let depth_33 = format!("{}b c{}", "ANY@1(a ".repeat(32), ")".repeat(32));
+        let depth_33 = format!("ANY@1(a {depth_33})");
+        assert_eq!(
+            ParsedQuery::parse(&depth_33),
+            Err(QueryError::NestingTooDeep {
+                max: MAX_QUERY_DEPTH,
+            })
+        );
+    }
+
+    #[test]
+    fn any_fail_fast_errors() {
+        for (bad, offset) in [
+            ("ANY@", 0),
+            ("ANY@0(a b)", 0),
+            ("ANY@02(a b)", 0),
+            ("ANY@abc(a b)", 0),
+            ("ANY@65(a b)", 0),
+            ("ANY@2 (a b)", 0),
+            ("ANY@2\t(a b)", 0),
+            ("ANY@2", 0),
+            ("ANY@2)", 0),
+            (r#"ANY@2"x""#, 0),
+            ("ANY@1()", 0),
+            ("ANY@1(a)", 0),
+            // "東京" = 6 UTF-8 bytes + 1 space = byte offset 7.
+            ("東京 ANY@1(a)", 7),
+        ] {
+            assert_eq!(
+                ParsedQuery::parse(bad),
+                Err(QueryError::InvalidAny { offset }),
+                "expected InvalidAny at {offset} for {bad:?}"
+            );
+        }
+
+        assert_eq!(
+            ParsedQuery::parse("ANY@3(a b)"),
+            Err(QueryError::AnyMinExceedsClauses {
+                min_match: 3,
+                clause_count: 2,
+                offset: 0,
+            })
+        );
+        assert_eq!(ParsedQuery::parse("ANY@2(a b"), Err(QueryError::UnexpectedEof));
+        assert_eq!(
+            ParsedQuery::parse("ANY@2(\0)"),
+            Err(QueryError::InvalidCharacter { ch: '\0', offset: 6 })
+        );
+        assert_eq!(
+            ParsedQuery::parse("ANY@2\0"),
+            Err(QueryError::InvalidCharacter { ch: '\0', offset: 5 })
+        );
+
+        for (bad_tok, found, offset) in [("ANY@2(a OR b)", "OR", 8), ("ANY@2(a AND b)", "AND", 8)] {
+            assert_eq!(
+                ParsedQuery::parse(bad_tok),
+                Err(QueryError::UnexpectedToken {
+                    found: found.to_owned(),
+                    offset,
+                })
+            );
+        }
+
+        for (negated, offset) in [
+            ("ANY@2(a NOT b)", 8),
+            ("ANY@2(a (b NOT c))", 11),
+            ("NOT ANY@2(a)", 4),
+            ("NOT ANY@2(a b)", 4),
+            ("NOT (a ANY@2(b c))", 7),
+        ] {
+            assert_eq!(
+                ParsedQuery::parse(negated),
+                Err(QueryError::NegatedAdvancedSyntax { offset }),
+                "expected NegatedAdvancedSyntax at {offset} for {negated:?}"
+            );
+        }
+
+        assert_eq!(
+            ParsedQuery::parse("name:ANY@2(files:a b)"),
+            Err(QueryError::NestedFieldScope { offset: 11 })
         );
     }
 }

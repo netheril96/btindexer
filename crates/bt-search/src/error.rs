@@ -59,7 +59,7 @@ pub enum QueryError {
         offset: usize,
     },
 
-    /// Parenthesis, `NOT`, or field-scope nesting exceeded [`crate::MAX_QUERY_DEPTH`].
+    /// Parenthesis, `NOT`, field-scope, or `ANY@N(...)` nesting exceeded [`crate::MAX_QUERY_DEPTH`].
     #[error("query nesting exceeds maximum depth of {max}")]
     NestingTooDeep {
         /// Configured maximum nesting depth.
@@ -111,6 +111,28 @@ pub enum QueryError {
     #[error("nested field scopes are not allowed at byte offset {offset}")]
     NestedFieldScope {
         /// Byte offset of the nested field prefix token.
+        offset: usize,
+    },
+
+    /// `ANY@N(...)` operator syntax was invalid or had fewer than 2 clauses.
+    #[error(
+        "invalid `ANY@N(...)` syntax at byte offset {offset}: requires a canonical positive integer (1..=64) immediately followed by `(` and at least 2 clauses"
+    )]
+    InvalidAny {
+        /// Byte offset of the `ANY@` operator.
+        offset: usize,
+    },
+
+    /// `ANY@N(...)` required more matching clauses than the number of clauses provided.
+    #[error(
+        "`ANY@{min_match}` at byte offset {offset} requires at least {min_match} matches, but only {clause_count} clauses were provided"
+    )]
+    AnyMinExceedsClauses {
+        /// Minimum match threshold `N` specified in `ANY@N(...)`.
+        min_match: usize,
+        /// Actual number of clauses inside `ANY@N(...)`.
+        clause_count: usize,
+        /// Byte offset of the `ANY@` operator.
         offset: usize,
     },
 }

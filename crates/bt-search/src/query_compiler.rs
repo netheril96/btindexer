@@ -148,6 +148,26 @@ fn compile_expr(
             }
             Ok(Box::new(BooleanQuery::new(subqueries)))
         }
+        QueryExpr::Any {
+            min_match,
+            children,
+        } => {
+            let mut subqueries = Vec::with_capacity(children.len());
+            for child in children {
+                let sub = compile_expr(
+                    child,
+                    fields,
+                    tokenizer_cfg,
+                    name_boost,
+                    compiled_clauses,
+                    active_field,
+                )?;
+                subqueries.push((Occur::Should, sub));
+            }
+            let mut bq = BooleanQuery::new(subqueries);
+            bq.set_minimum_number_should_match(*min_match);
+            Ok(Box::new(bq))
+        }
     }
 }
 
@@ -595,6 +615,60 @@ mod tests {
             compile_query(&over_single_field, &corpus.fields, &corpus.cfg, None),
             Err(SearchError::QueryTooComplex {
                 clauses: 1_025,
+                max: MAX_COMPILED_CLAUSES
+            })
+        ));
+    }
+
+    #[test]
+    fn any_k_of_n_queries_and_clause_budget() {
+        let corpus = TestCorpus::build(&[
+            (1, "ubuntu debian", &["arch.iso"]),
+            (2, "ubuntu", &["fedora.iso"]),
+            (3, "ubuntu debian arch", &["fedora.iso"]),
+            (4, "random", &["ubuntu.iso", "debian.iso", "arch.iso"]),
+            (5, "ubuntu", &["debian.iso"]),
+        ]);
+
+        // Thresholds 1, 2, 3 across 3 clauses.
+        assert_eq!(
+            corpus.search_ids("ANY@1(ubuntu debian arch)"),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            corpus.search_ids("ANY@2(ubuntu debian arch)"),
+            vec![1, 3, 4, 5]
+        );
+        assert_eq!(corpus.search_ids("ANY@3(ubuntu debian arch)"), vec![1, 3, 4]);
+
+        // Field-scoped ANY@2.
+        assert_eq!(
+            corpus.search_ids("name:ANY@2(ubuntu debian arch)"),
+            vec![1, 3]
+        );
+        assert_eq!(corpus.search_ids("files:ANY@2(ubuntu debian arch)"), vec![4]);
+        assert_eq!(
+            corpus.search_ids("ANY@2(name:ubuntu files:debian files:fedora)"),
+            vec![2, 3, 5]
+        );
+
+        // Clause budget enforcement inside ANY@N(...).
+        let words_32 = (0..32)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let clauses_16 = (0..16)
+            .map(|_| format!("\"{words_32}\""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let ok_any = ParsedQuery::parse(&format!("ANY@2({clauses_16})")).unwrap();
+        assert!(compile_query(&ok_any, &corpus.fields, &corpus.cfg, None).is_ok());
+
+        let over_any = ParsedQuery::parse(&format!("ANY@2({clauses_16} extra)")).unwrap();
+        assert!(matches!(
+            compile_query(&over_any, &corpus.fields, &corpus.cfg, None),
+            Err(SearchError::QueryTooComplex {
+                clauses: 1_026,
                 max: MAX_COMPILED_CLAUSES
             })
         ));

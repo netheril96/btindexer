@@ -115,6 +115,32 @@ fn eval_expr_name_only(
                 Tribool::Unknown
             }
         }
+        QueryExpr::Any {
+            min_match,
+            children,
+        } => {
+            let mut true_count = 0usize;
+            let mut false_count = 0usize;
+            let total = children.len();
+            for child in children {
+                match eval_expr_name_only(child, name_haystack, files_presence, active_field) {
+                    Tribool::True => {
+                        true_count += 1;
+                        if true_count >= *min_match {
+                            return Tribool::True;
+                        }
+                    }
+                    Tribool::False => {
+                        false_count += 1;
+                        if total.saturating_sub(false_count) < *min_match {
+                            return Tribool::False;
+                        }
+                    }
+                    Tribool::Unknown => {}
+                }
+            }
+            Tribool::Unknown
+        }
     }
 }
 
@@ -160,6 +186,27 @@ fn eval_expr_with_files<'a>(
         QueryExpr::Or(children) => children.iter().any(|child| {
             eval_expr_with_files(child, name_haystack, files, file_haystacks, active_field)
         }),
+        QueryExpr::Any {
+            min_match,
+            children,
+        } => {
+            let mut true_count = 0usize;
+            let total = children.len();
+            for (idx, child) in children.iter().enumerate() {
+                if eval_expr_with_files(child, name_haystack, files, file_haystacks, active_field) {
+                    true_count += 1;
+                    if true_count >= *min_match {
+                        return true;
+                    }
+                } else {
+                    let remaining = total - idx - 1;
+                    if true_count + remaining < *min_match {
+                        return false;
+                    }
+                }
+            }
+            false
+        }
     }
 }
 
@@ -287,6 +334,78 @@ mod tests {
         assert!(!grouped.eval_with_files("Debian 1080p", &[tf("clip.mkv")]));
     }
 
+    #[test]
+    fn any_k_of_n_kleene_short_circuit_and_with_files_semantics() {
+        // Unscoped ANY@2(a b c):
+        let q = ParsedQuery::parse("ANY@2(ubuntu debian arch)").unwrap();
+        // 2 match in name -> True immediately.
+        assert_eq!(
+            q.eval_name_only("Ubuntu Debian", FileListPresence::Present),
+            Tribool::True
+        );
+        // 1 matches in name, files present -> Unknown (could match 1 more in files).
+        assert_eq!(
+            q.eval_name_only("Ubuntu", FileListPresence::Present),
+            Tribool::Unknown
+        );
+        // 1 matches in name, files absent -> False (only 1 of 2 possible).
+        assert_eq!(
+            q.eval_name_only("Ubuntu", FileListPresence::Absent),
+            Tribool::False
+        );
+        // Eval with files.
+        assert!(q.eval_with_files("Ubuntu", &[tf("arch.iso")]));
+        assert!(!q.eval_with_files("Ubuntu", &[tf("fedora.iso")]));
+
+        // `name:ANY@2(...)` never returns Unknown, even when files are present.
+        let name_any = ParsedQuery::parse("name:ANY@2(ubuntu debian arch)").unwrap();
+        assert_eq!(
+            name_any.eval_name_only("Ubuntu", FileListPresence::Present),
+            Tribool::False
+        );
+        assert_eq!(
+            name_any.eval_name_only("Ubuntu Arch", FileListPresence::Present),
+            Tribool::True
+        );
+        assert!(!name_any.eval_with_files("Ubuntu", &[tf("debian.iso"), tf("arch.iso")]));
+
+        // `files:ANY@2(...)` returns Unknown when Present, False when Absent.
+        let files_any = ParsedQuery::parse("files:ANY@2(ubuntu debian arch)").unwrap();
+        assert_eq!(
+            files_any.eval_name_only("Ubuntu Debian Arch", FileListPresence::Present),
+            Tribool::Unknown
+        );
+        assert_eq!(
+            files_any.eval_name_only("Ubuntu Debian Arch", FileListPresence::Absent),
+            Tribool::False
+        );
+        assert!(!files_any.eval_with_files("Ubuntu Debian", &[tf("arch.iso")]));
+        assert!(files_any.eval_with_files("Pack", &[tf("ubuntu.iso"), tf("arch.iso")]));
+
+        // Mixed `ANY@2(name:a files:b files:c)`: if `name:a` misses and files are absent -> False;
+        // if `name:a` misses and files are present -> Unknown (both files:b and files:c could match).
+        let mixed = ParsedQuery::parse("ANY@2(name:ubuntu files:iso files:mkv)").unwrap();
+        assert_eq!(
+            mixed.eval_name_only("Fedora", FileListPresence::Absent),
+            Tribool::False
+        );
+        assert_eq!(
+            mixed.eval_name_only("Fedora", FileListPresence::Present),
+            Tribool::Unknown
+        );
+        // If `name:ubuntu` matches and `files:iso` is Present -> Unknown; if Absent -> False (only 1 of 2).
+        assert_eq!(
+            mixed.eval_name_only("Ubuntu", FileListPresence::Absent),
+            Tribool::False
+        );
+        assert_eq!(
+            mixed.eval_name_only("Ubuntu", FileListPresence::Present),
+            Tribool::Unknown
+        );
+        assert!(mixed.eval_with_files("Fedora", &[tf("a.iso"), tf("b.mkv")]));
+        assert!(!mixed.eval_with_files("Fedora", &[tf("a.iso")]));
+    }
+
     struct SplitMix64(u64);
 
     impl SplitMix64 {
@@ -307,6 +426,7 @@ mod tests {
     enum RefExpr {
         Term(String),
         Field(QueryField, Box<RefExpr>),
+        Any(usize, Vec<RefExpr>),
         Not(Box<RefExpr>),
         And(Vec<RefExpr>),
         Or(Vec<RefExpr>),
@@ -322,6 +442,16 @@ mod tests {
                         QueryField::Files => "files",
                     };
                     format!("{prefix}:({})", inner.to_query_string())
+                }
+                Self::Any(min_match, children) => {
+                    let parts: Vec<String> = children
+                        .iter()
+                        .map(|c| match c {
+                            Self::And(_) | Self::Or(_) => format!("({})", c.to_query_string()),
+                            _ => c.to_query_string(),
+                        })
+                        .collect();
+                    format!("ANY@{min_match}({})", parts.join(" "))
                 }
                 Self::Not(inner) => format!("NOT ({})", inner.to_query_string()),
                 Self::And(children) => {
@@ -364,6 +494,13 @@ mod tests {
                     }
                 }
                 Self::Field(field, inner) => inner.brute_force_eval(name, files, Some(*field)),
+                Self::Any(min_match, children) => {
+                    children
+                        .iter()
+                        .filter(|c| c.brute_force_eval(name, files, active_field))
+                        .count()
+                        >= *min_match
+                }
                 Self::Not(inner) => !inner.brute_force_eval(name, files, active_field),
                 Self::And(children) => children
                     .iter()
@@ -379,9 +516,18 @@ mod tests {
                 Self::Term(_) => false,
                 Self::Field(field, inner) => *field == target || inner.has_field(target),
                 Self::Not(inner) => inner.has_field(target),
-                Self::And(children) | Self::Or(children) => {
+                Self::Any(_, children) | Self::And(children) | Self::Or(children) => {
                     children.iter().any(|c| c.has_field(target))
                 }
+            }
+        }
+
+        fn has_any(&self) -> bool {
+            match self {
+                Self::Term(_) => false,
+                Self::Any(_, _) => true,
+                Self::Field(_, inner) | Self::Not(inner) => inner.has_any(),
+                Self::And(children) | Self::Or(children) => children.iter().any(Self::has_any),
             }
         }
     }
@@ -391,6 +537,7 @@ mod tests {
         depth: usize,
         terms_left: &mut usize,
         in_not: bool,
+        forbid_not: bool,
         active_field: Option<QueryField>,
     ) -> RefExpr {
         const VOCAB: &[&str] = &[
@@ -412,8 +559,9 @@ mod tests {
         }
 
         let allow_field = !in_not && active_field.is_none();
-        let allow_not = active_field.is_none();
-        let choice = rng.gen_range(5);
+        let allow_any = !in_not;
+        let allow_not = !forbid_not && active_field.is_none();
+        let choice = rng.gen_range(6);
 
         if choice == 0 && allow_not {
             return RefExpr::Not(Box::new(gen_expr(
@@ -421,6 +569,7 @@ mod tests {
                 depth + 1,
                 terms_left,
                 true,
+                forbid_not,
                 active_field,
             )));
         }
@@ -432,14 +581,44 @@ mod tests {
             };
             return RefExpr::Field(
                 field,
-                Box::new(gen_expr(rng, depth + 1, terms_left, in_not, Some(field))),
+                Box::new(gen_expr(
+                    rng,
+                    depth + 1,
+                    terms_left,
+                    in_not,
+                    true,
+                    Some(field),
+                )),
             );
+        }
+        if choice == 2 && allow_any {
+            let count = 2 + rng.gen_range(3);
+            let min_match = 1 + rng.gen_range(count);
+            let mut children = Vec::with_capacity(count);
+            for _ in 0..count {
+                children.push(gen_expr(
+                    rng,
+                    depth + 1,
+                    terms_left,
+                    in_not,
+                    true,
+                    active_field,
+                ));
+            }
+            return RefExpr::Any(min_match, children);
         }
 
         let count = 2 + rng.gen_range(2);
         let mut children = Vec::with_capacity(count);
         for _ in 0..count {
-            children.push(gen_expr(rng, depth + 1, terms_left, in_not, active_field));
+            children.push(gen_expr(
+                rng,
+                depth + 1,
+                terms_left,
+                in_not,
+                forbid_not,
+                active_field,
+            ));
         }
         if choice.is_multiple_of(2) {
             RefExpr::And(children)
@@ -461,27 +640,30 @@ mod tests {
         parts.join(".")
     }
 
+    #[derive(Default)]
+    struct DiffStats {
+        true_count: usize,
+        false_count: usize,
+        unknown_count: usize,
+        multi_true: usize,
+        multi_false: usize,
+        multi_unknown: usize,
+        name_field: usize,
+        files_field: usize,
+        any_expr: usize,
+    }
+
     #[test]
     fn kleene_1000_case_seeded_differential_proof() {
         let mut rng = SplitMix64(0xD1FF_E2E4_71A1_0001);
-        let mut seen_true = 0usize;
-        let mut seen_false = 0usize;
-        let mut seen_unknown = 0usize;
-        let mut seen_multi_true = 0usize;
-        let mut seen_multi_false = 0usize;
-        let mut seen_multi_unknown = 0usize;
-        let mut seen_name_field = 0usize;
-        let mut seen_files_field = 0usize;
+        let mut stats = DiffStats::default();
 
         for case_idx in 0..1_000 {
             let mut terms_left = 12usize;
-            let ref_expr = gen_expr(&mut rng, 0, &mut terms_left, false, None);
-            if ref_expr.has_field(QueryField::Name) {
-                seen_name_field += 1;
-            }
-            if ref_expr.has_field(QueryField::Files) {
-                seen_files_field += 1;
-            }
+            let ref_expr = gen_expr(&mut rng, 0, &mut terms_left, false, false, None);
+            stats.name_field += usize::from(ref_expr.has_field(QueryField::Name));
+            stats.files_field += usize::from(ref_expr.has_field(QueryField::Files));
+            stats.any_expr += usize::from(ref_expr.has_any());
             let query_str = ref_expr.to_query_string();
             let parsed = ParsedQuery::parse(&query_str).expect("generated query must parse");
 
@@ -506,57 +688,30 @@ mod tests {
 
             assert_eq!(
                 full, reference,
-                "eval_with_files diverged from brute-force reference at case {case_idx} ({query_str})"
+                "eval_with_files diverged at case {case_idx} ({query_str})"
             );
 
             match tri {
                 Tribool::True => {
-                    seen_true += 1;
-                    if is_multi {
-                        seen_multi_true += 1;
-                    }
-                    assert!(
-                        full,
-                        "Kleene returned True but full eval returned false at case {case_idx} ({query_str})"
-                    );
+                    stats.true_count += 1;
+                    stats.multi_true += usize::from(is_multi);
+                    assert!(full, "True vs false at case {case_idx} ({query_str})");
                 }
                 Tribool::False => {
-                    seen_false += 1;
-                    if is_multi {
-                        seen_multi_false += 1;
-                    }
-                    assert!(
-                        !full,
-                        "Kleene returned False but full eval returned true at case {case_idx} ({query_str})"
-                    );
+                    stats.false_count += 1;
+                    stats.multi_false += usize::from(is_multi);
+                    assert!(!full, "False vs true at case {case_idx} ({query_str})");
                 }
                 Tribool::Unknown => {
-                    seen_unknown += 1;
-                    assert!(
-                        is_multi,
-                        "Kleene returned Unknown for FileListPresence::Absent at case {case_idx}"
-                    );
-                    seen_multi_unknown += 1;
+                    stats.unknown_count += 1;
+                    assert!(is_multi, "Unknown when Absent at case {case_idx}");
+                    stats.multi_unknown += 1;
                 }
             }
         }
 
-        assert!(seen_true > 0, "expected Tribool::True cases");
-        assert!(seen_false > 0, "expected Tribool::False cases");
-        assert!(seen_unknown > 0, "expected Tribool::Unknown cases");
-        assert!(
-            seen_multi_true > 0,
-            "expected multi-file Tribool::True cases"
-        );
-        assert!(
-            seen_multi_false > 0,
-            "expected multi-file Tribool::False cases"
-        );
-        assert!(
-            seen_multi_unknown > 0,
-            "expected multi-file Tribool::Unknown cases"
-        );
-        assert!(seen_name_field > 0, "expected name: field cases");
-        assert!(seen_files_field > 0, "expected files: field cases");
+        assert!(stats.true_count > 0 && stats.false_count > 0 && stats.unknown_count > 0);
+        assert!(stats.multi_true > 0 && stats.multi_false > 0 && stats.multi_unknown > 0);
+        assert!(stats.name_field > 0 && stats.files_field > 0 && stats.any_expr > 0);
     }
 }
