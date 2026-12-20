@@ -332,6 +332,17 @@ impl DerivedStore {
         &self.dir
     }
 
+    /// Returns the priority-ordered keyspace directories for startup sequential page-cache
+    /// pre-warming (`dht_hash_to_id`, `triage_state`, `swarm_stats`).
+    #[must_use]
+    pub(crate) fn prewarm_keyspace_dirs(&self) -> [(&'static str, &Path); 3] {
+        [
+            (KEYSPACE_DHT_HASH_TO_ID, self.dht_hash_to_id.path()),
+            (KEYSPACE_TRIAGE_STATE, self.triage_state.path()),
+            (KEYSPACE_SWARM_STATS, self.swarm_stats.path()),
+        ]
+    }
+
     #[cfg(test)]
     pub(crate) fn corrupt_triage_raw_for_test(
         &self,
@@ -339,6 +350,14 @@ impl DerivedStore {
         bytes: &[u8],
     ) -> Result<(), StoreError> {
         self.triage_state.insert(hash.as_bytes(), bytes)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_memtables_for_test(&self) -> Result<(), StoreError> {
+        self.dht_hash_to_id.rotate_memtable_and_wait()?;
+        self.triage_state.rotate_memtable_and_wait()?;
+        self.swarm_stats.rotate_memtable_and_wait()?;
         Ok(())
     }
 }
@@ -763,5 +782,65 @@ mod tests {
             store.last_indexed_id(),
             Err(StoreError::DerivedCorrupt(_))
         ));
+    }
+
+    #[test]
+    fn prewarm_keyspace_dirs_returns_priority_order_and_real_ssts_after_flush() {
+        let dir = TempDir::new().expect("tempdir");
+        let fjall_dir = dir.path().join("derived");
+        let store = DerivedStore::open(&fjall_dir, &test_fjall_cfg()).expect("open derived");
+
+        let dirs = store.prewarm_keyspace_dirs();
+        assert_eq!(dirs[0].0, KEYSPACE_DHT_HASH_TO_ID);
+        assert_eq!(dirs[1].0, KEYSPACE_TRIAGE_STATE);
+        assert_eq!(dirs[2].0, KEYSPACE_SWARM_STATS);
+        assert_ne!(dirs[0].1, dirs[1].1);
+        assert_ne!(dirs[1].1, dirs[2].1);
+        assert_ne!(dirs[0].1, dirs[2].1);
+
+        let v1 = InfoHash::V1(InfoHashV1::new([0x2a; 20]));
+        let dht_triage = DhtHash::new([0x2b; 20]);
+        store
+            .index_committed_torrents(
+                &[CommittedTorrentIndex {
+                    id: tid(1),
+                    info_hash: v1,
+                    initial_stats: Some(SwarmStats {
+                        last_seen_at: 1_000,
+                        discovery_peers: 5,
+                        passive_hits_total: 10,
+                        recent_activity_milli: 1_000,
+                    }),
+                }],
+                tid(1),
+            )
+            .expect("index committed torrents");
+        store
+            .put_triage_batch(&[(dht_triage, TriageRecord::Banned { banned_at: 1_000 })])
+            .expect("put triage");
+        store.flush_memtables_for_test().expect("flush memtables");
+        store.sync().expect("sync derived");
+
+        for (name, ks_dir) in dirs {
+            assert!(ks_dir.is_dir(), "keyspace {name} dir must exist");
+            let mut has_non_empty_file = false;
+            let mut stack = vec![ks_dir.to_path_buf()];
+            while let Some(cur) = stack.pop() {
+                for entry in fs::read_dir(&cur).expect("read keyspace dir") {
+                    let entry = entry.expect("entry");
+                    let ft = entry.file_type().expect("file_type");
+                    if ft.is_dir() {
+                        stack.push(entry.path());
+                    } else if ft.is_file() && entry.metadata().expect("meta").len() > 0 {
+                        has_non_empty_file = true;
+                    }
+                }
+            }
+            assert!(
+                has_non_empty_file,
+                "keyspace {name} should have flushed non-empty SST/table files under {}",
+                ks_dir.display()
+            );
+        }
     }
 }

@@ -12,6 +12,7 @@ use std::os::unix::fs::MetadataExt;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 use bt_config::path_safety::{
     self, DanglingSymlinkPolicy, DirAdvisoryLock, DirLockError, PathSafetyError,
@@ -23,6 +24,9 @@ use bt_protocol::infohash::{InfoHash, InfoHashV1, InfoHashV2};
 
 use crate::derived::{CommittedTorrentIndex, DerivedStore};
 use crate::error::StoreError;
+use crate::prewarm::{
+    DerivedPrewarmConfig, PrewarmCancellation, PrewarmReport, prewarm_dirs_sequential_with_clock,
+};
 use crate::sqlite::{
     BackfillCancellation, BackfillOutcome, BackfillSnapshot, MetadataDbStats, PreparedAppend,
     SqliteMetadataReader, SqliteMetadataStore, WalCheckpointStats,
@@ -872,6 +876,23 @@ impl TorrentStore {
         self.derived.sync()
     }
 
+    /// Sequentially pre-warms the OS page cache for Fjall's priority-ordered derived keyspace
+    /// SST directories (`dht_hash_to_id`, `triage_state`, `swarm_stats`) within `cfg` budgets.
+    #[must_use]
+    pub fn prewarm_derived_page_cache(
+        &self,
+        cfg: &DerivedPrewarmConfig,
+        cancel: &PrewarmCancellation,
+    ) -> PrewarmReport {
+        let keyspace_dirs = self.derived.prewarm_keyspace_dirs();
+        let dirs = [
+            keyspace_dirs[0].1,
+            keyspace_dirs[1].1,
+            keyspace_dirs[2].1,
+        ];
+        prewarm_dirs_sequential_with_clock(&dirs, cfg, cancel, Instant::now)
+    }
+
     fn sync_tail_if_needed(&self, persist_state: &mut PersistState) -> Result<(), StoreError> {
         if persist_state.needs_tail_sync {
             let sqlite_guard = self.sqlite.lock().unwrap_or_else(PoisonError::into_inner);
@@ -895,6 +916,11 @@ impl TorrentStore {
     #[cfg(test)]
     pub(crate) fn inject_next_derived_commit_failure(&self) {
         self.fail_next_derived_commit.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_derived_memtables_for_test(&self) -> Result<(), StoreError> {
+        self.derived.flush_memtables_for_test()
     }
 }
 
@@ -4129,5 +4155,76 @@ mod tests {
         let (reopened, _) =
             TorrentStore::open(&cfg).expect("TorrentStore::open succeeds after ro pool drop");
         assert_eq!(reopened.stats().expect("reopened stats").metadata.max_id, 2);
+    }
+
+    #[test]
+    fn prewarm_derived_page_cache_reads_flushed_ssts_and_honors_cancel_and_skip() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg = test_storage_cfg(tmp.path());
+        let (store, _) = TorrentStore::open(&cfg).expect("open store");
+
+        let v1_a = v1_hash(210);
+        let v1_b = v1_hash(211);
+        let dht_a = DhtHash::new(*v1_a.as_bytes());
+        store
+            .persist_batch(&[
+                make_record(InfoHash::V1(v1_a), "prewarm-1", 1_000),
+                make_record(InfoHash::V1(v1_b), "prewarm-2", 1_000),
+            ])
+            .expect("persist batch");
+        assert_eq!(
+            store
+                .triage_batch(&[dht_a], 1_000)
+                .expect("triage")
+                .as_slice(),
+            [(
+                dht_a,
+                TriageDecision::SkipKnown(TorrentId::try_from_u64(1).expect("id 1"))
+            )]
+        );
+        let dht_unknown = DhtHash::new([0xee; 20]);
+        store
+            .record_fetch_failed_batch(&[dht_unknown], &test_backoff(), 1_100)
+            .expect("record fetch failed");
+        store.flush_stats().expect("flush stats");
+        store
+            .flush_derived_memtables_for_test()
+            .expect("flush derived memtables");
+        store.sync().expect("sync store");
+
+        let cancel = PrewarmCancellation::new();
+        let report = store.prewarm_derived_page_cache(
+            &DerivedPrewarmConfig {
+                max_bytes: 64 * 1024 * 1024,
+                max_duration: Duration::from_secs(10),
+            },
+            &cancel,
+        );
+        assert_eq!(report.outcome, crate::PrewarmOutcome::Completed);
+        assert!(report.files_read > 0, "expected SST/table files to be read");
+        assert!(report.bytes_read > 0, "expected non-zero bytes read");
+
+        let skipped = store.prewarm_derived_page_cache(
+            &DerivedPrewarmConfig {
+                max_bytes: 0,
+                max_duration: Duration::from_secs(10),
+            },
+            &cancel,
+        );
+        assert_eq!(skipped.outcome, crate::PrewarmOutcome::Skipped);
+        assert_eq!(skipped.files_read, 0);
+        assert_eq!(skipped.bytes_read, 0);
+
+        cancel.cancel();
+        let cancelled = store.prewarm_derived_page_cache(
+            &DerivedPrewarmConfig {
+                max_bytes: 64 * 1024 * 1024,
+                max_duration: Duration::from_secs(10),
+            },
+            &cancel,
+        );
+        assert_eq!(cancelled.outcome, crate::PrewarmOutcome::Cancelled);
+        assert_eq!(cancelled.files_read, 0);
+        assert_eq!(cancelled.bytes_read, 0);
     }
 }

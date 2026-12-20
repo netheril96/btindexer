@@ -383,6 +383,7 @@ dependencies = [
  "bt-config",
  "bt-protocol",
  "fjall",
+ "libc",
  "quick_cache",
  "rusqlite",
  "tempfile",
