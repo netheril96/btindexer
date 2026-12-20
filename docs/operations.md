@@ -63,16 +63,17 @@ Choose between a reproducible in-container source build (`runtime`, default) and
 
 ```sh
 # 1. Multi-stage source build (Debian Trixie + Rust 1.100, default target;
-#    cap build memory on HDD hosts so rustc/LLVM does not evict derived/ page cache)
-podman build --memory=4g -t localhost/btindexer:latest .
+#    cap build RAM and CPU on HDD hosts so rustc/LLVM does not starve the live daemon
+#    or evict its derived/ page cache)
+podman build --memory=4g --cpu-period=100000 --cpu-quota=300000 -t localhost/btindexer:latest .
 
 # 2. Fast host-compiled binary packaging (skips the Rust builder stage)
 cargo build --release -p btindexer --bin btindexer
 podman build --target host-runtime -t localhost/btindexer:latest .
 ```
 
-- **Memory-capped container builds (`--memory=4g`):** On HDD hosts running a live daemon alongside image rebuilds, passing `--memory=4g` to `podman build` keeps in-container `rustc`/LLVM release compilation from blowing out host RAM and evicting the live daemon's `derived/` OS page cache.
-
+- **Memory- and CPU-capped container builds (`--memory=4g --cpu-period=100000 --cpu-quota=300000`):** On HDD hosts running a live daemon alongside image rebuilds, capping memory (`--memory=4g`) keeps in-container `rustc`/LLVM release compilation from blowing out host RAM and evicting the live daemon's `derived/` OS page cache, and capping CPU (`300%` via `--cpu-period=100000 --cpu-quota=300000`; `podman build` does not accept `--cpus`) keeps background builds from starving live traffic.
+- **Persistent Cargo build caches (`RUN --mount=type=cache`):** The `builder` stage in [Containerfile](../Containerfile) mounts persistent Podman cache directories at `/usr/local/cargo/registry`, `/usr/local/cargo/git`, and `/src/target` (`sharing=locked`). Rebuilds reuse downloaded crates and compiled dependencies (and remain resumable if interrupted) without baking `target/` into the final image; reclaim cache storage anytime with `podman builder prune`.
 - **`host-runtime` ABI requirement:** The `runtime-base` stage uses `docker.io/library/debian:trixie-slim` (glibc `2.41`). Building with `--target host-runtime` requires a host binary dynamically linked against a compatible glibc (`<= 2.41`) and matching target architecture; `RUN /usr/local/bin/btindexer --version` verifies compatibility at image build time.
 - **Bundled Search WebUI assets:** Both `runtime` and `host-runtime` inherit the `webui-builder` stage output at `/usr/share/btindexer/webui` (readable by UID/GID `10001`, verified at build time via `test -r /usr/share/btindexer/webui/index.html`).
 

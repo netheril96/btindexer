@@ -28,8 +28,12 @@ COPY Cargo.toml Cargo.lock ./
 COPY proto ./proto
 COPY crates ./crates
 
-RUN cargo build --release --locked -p btindexer --bin btindexer \
-    && strip /src/target/release/btindexer
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=btindexer-cargo-registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,id=btindexer-cargo-git,sharing=locked \
+    --mount=type=cache,target=/src/target,id=btindexer-cargo-target,sharing=locked \
+    cargo build --release --locked -p btindexer --bin btindexer \
+    && install -m 0755 /src/target/release/btindexer /usr/local/bin/btindexer \
+    && strip /usr/local/bin/btindexer
 
 # ------------------------------------------------------------------------------
 # Shared Runtime Base: Minimal Debian Trixie Slim (non-root UID/GID 10001)
@@ -74,5 +78,5 @@ RUN /usr/local/bin/btindexer --version
 # ------------------------------------------------------------------------------
 FROM runtime-base AS runtime
 
-COPY --from=builder --chmod=0755 /src/target/release/btindexer /usr/local/bin/btindexer
+COPY --from=builder --chmod=0755 /usr/local/bin/btindexer /usr/local/bin/btindexer
 RUN /usr/local/bin/btindexer --version
