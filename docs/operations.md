@@ -42,6 +42,17 @@ When `btindexer serve` is running, `btindexer stats`, `btindexer search`, and `b
 - **SSD:** `storage.sqlite.page_size: 16384`, `persist_batch_size: 500` (`15s`), `storage.fjall.compaction_workers: 2..=4`, `write_buffer_mb` up to `128`, and `search.merge_threads: (cpu_count / 2).clamp(1, 4)` sustain higher concurrent throughput.
 - **Split storage:** Place `storage.metadata_db_path` on a high-capacity HDD and `storage.derived_dir` + `storage.search_index_dir` on an SSD; `btindexer` probes each path independently.
 
+#### Automatic HDD Sequential Pre-Warm on Startup
+
+When `btindexer serve` starts with `derived_dir` probed as HDD (`StorageKind::Hdd`, including anonymous/virtual devices such as btrfs, ZFS, or overlayfs where Linux cannot prove a non-rotational SSD), the daemon automatically runs a bounded sequential pre-warm before launching the DHT crawler:
+
+- **Scope & priority order:** Only Fjall `derived/` SST files are pre-read into the OS page cache (never `metadata.db` or `search_index/`), in triage priority order (`dht_hash_to_id` -> `triage_state` -> `swarm_stats`).
+- **Why it helps:** Eliminates ~20+ minutes of cold-HDD random-seek thrashing after host reboots or container rebuilds (~15–20s for ~2.8 GB cold; `<0.5s` when already warm in page cache).
+- **Where it is skipped:** Skipped completely when `derived_dir` is detected as SSD (`StorageKind::Ssd`), in `btindexer serve --search-only`, and across all CLI/offline subcommands (`lookup`, `search`, `rebuild-*`, `btindexer-import-bitmagnet`).
+- **Budgets:** Capped at a conservative RAM budget of `min(total_ram / 2, total_ram - (triage_cache + fjall.cache + 1 GiB))` and a `60s` wall-clock deadline (`BudgetReached` or `TimeLimitReached` continues startup cleanly with whatever prefix was warmed).
+- **Early API availability & cancellation:** The HTTP/UDS API (`/healthz`, `/v1/stats`, `/metrics`, `/v1/search`, `/v1/torrents/*`, and WebUI) starts **before** pre-warm so healthchecks and the UI remain immediately responsive (reporting zeroed crawler counters until the crawler starts). Sending `SIGTERM` or `SIGINT` during pre-warm cancels it within a single `1 MiB` read chunk, tears down listeners/locks cleanly, and exits without starting the crawler or overwriting `dht_nodes.pb`.
+- **Startup logs:** Watch `INFO` logs for `starting sequential HDD pre-warm of derived store page cache` and `finished derived store page cache pre-warm` (`outcome`, `files_read`, `bytes_read`, `elapsed_ms`).
+
 ## Running with Podman & Quadlet
 
 The repository ships a dual-target [Containerfile](../Containerfile), minimal build context [.containerignore](../.containerignore), rootless Quadlet unit [deploy/btindexer.container](../deploy/btindexer.container), and hardened starter config [deploy/btindexer.textproto](../deploy/btindexer.textproto).
@@ -51,13 +62,16 @@ The repository ships a dual-target [Containerfile](../Containerfile), minimal bu
 Choose between a reproducible in-container source build (`runtime`, default) and fast host-binary packaging (`host-runtime`):
 
 ```sh
-# 1. Multi-stage source build (Debian Trixie + Rust 1.100, default target)
-podman build -t localhost/btindexer:latest .
+# 1. Multi-stage source build (Debian Trixie + Rust 1.100, default target;
+#    cap build memory on HDD hosts so rustc/LLVM does not evict derived/ page cache)
+podman build --memory=4g -t localhost/btindexer:latest .
 
 # 2. Fast host-compiled binary packaging (skips the Rust builder stage)
 cargo build --release -p btindexer --bin btindexer
 podman build --target host-runtime -t localhost/btindexer:latest .
 ```
+
+- **Memory-capped container builds (`--memory=4g`):** On HDD hosts running a live daemon alongside image rebuilds, passing `--memory=4g` to `podman build` keeps in-container `rustc`/LLVM release compilation from blowing out host RAM and evicting the live daemon's `derived/` OS page cache.
 
 - **`host-runtime` ABI requirement:** The `runtime-base` stage uses `docker.io/library/debian:trixie-slim` (glibc `2.41`). Building with `--target host-runtime` requires a host binary dynamically linked against a compatible glibc (`<= 2.41`) and matching target architecture; `RUN /usr/local/bin/btindexer --version` verifies compatibility at image build time.
 - **Bundled Search WebUI assets:** Both `runtime` and `host-runtime` inherit the `webui-builder` stage output at `/usr/share/btindexer/webui` (readable by UID/GID `10001`, verified at build time via `test -r /usr/share/btindexer/webui/index.html`).
