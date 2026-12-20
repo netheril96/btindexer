@@ -1,8 +1,8 @@
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bt_config::{SearchConfigResolved, StorageConfigResolved, current_unix_secs};
-use bt_crawler::CrawlerMetrics;
+use bt_crawler::{CrawlerMetrics, CrawlerMetricsSnapshot};
 use bt_dht::DhtMetrics;
 use bt_metainfo::MetainfoMetrics;
 use bt_search::{SearchIndexMetrics, SearchIndexReader, StatsLookup};
@@ -277,7 +277,7 @@ pub(super) struct LiveStatsService {
     pub(super) search_index: Option<(SearchIndexReader, Arc<SearchIndexMetrics>)>,
     pub(super) dht_metrics: Arc<DhtMetrics>,
     pub(super) metainfo_metrics: Arc<MetainfoMetrics>,
-    pub(super) crawler_metrics: Arc<CrawlerMetrics>,
+    pub(super) crawler_metrics: Arc<OnceLock<Arc<CrawlerMetrics>>>,
 }
 
 impl StatsService for LiveStatsService {
@@ -309,13 +309,17 @@ impl StatsService for LiveStatsService {
             .await
             .map_err(|err| ApiError::Internal(format!("stats task failed: {err}")))??;
 
+            let crawler_snap = crawler_metrics
+                .get()
+                .map_or_else(CrawlerMetricsSnapshot::default, |metrics| metrics.snapshot());
+
             Ok(StatsDto {
                 mode: ServerMode::Daemon,
                 store: StoreStatsDto::from(store_stats),
                 search_index: search_dto,
                 dht: Some(DhtStatsDto::from(dht_metrics.snapshot())),
                 metainfo: Some(MetainfoStatsDto::from(metainfo_metrics.snapshot())),
-                crawler: Some(CrawlerStatsDto::from(crawler_metrics.snapshot())),
+                crawler: Some(CrawlerStatsDto::from(crawler_snap)),
             })
         })
     }

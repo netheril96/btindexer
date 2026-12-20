@@ -1,17 +1,18 @@
 use std::future::Future;
 use std::io;
+use std::num::NonZeroU64;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bt_config::{
     ApiConfigResolved, ConfigSource, DhtConfigResolved, HostResources, NodePersistenceConfig,
     ResolvedConfig, SearchConfigResolved, SearchIndexConfigResolved, StorageConfigResolved,
-    current_unix_secs,
+    StorageKind, current_unix_secs,
 };
 use bt_crawler::{
-    Crawler, CrawlerMetrics, CrawlerShutdownReport, LiveCrawlerDht, LiveCrawlerFetcher,
-    LiveCrawlerStore, PassiveInputs, SystemClock,
+    Crawler, CrawlerHandle, CrawlerMetrics, CrawlerShutdownReport, LiveCrawlerDht,
+    LiveCrawlerFetcher, LiveCrawlerStore, PassiveInputs, SystemClock,
 };
 use bt_dht::{
     CanonicalAddr, DhtMetrics, DhtService, LoadedNodesOutcome, load_persisted_nodes,
@@ -22,7 +23,10 @@ use bt_search::{
     CompositeSearchEngine, LiveStatsLookup, SearchError, SearchIndexMetrics, SearchIndexReader,
     SearchIndexWriter, SearchIndexerHandle, SearchIndexerTask, SqliteSourceFactory,
 };
-use bt_store::{BackfillCancellation, BackfillOutcome, ReadOnlyLookupStore, StoreError, TorrentStore};
+use bt_store::{
+    BackfillCancellation, BackfillOutcome, DerivedPrewarmConfig, PrewarmCancellation, PrewarmReport,
+    ReadOnlyLookupStore, StoreError, TorrentStore,
+};
 use tokio::sync::watch;
 
 use crate::api::ApiState;
@@ -37,6 +41,39 @@ use super::services::{
 };
 
 const DHT_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const MAX_DERIVED_PREWARM_DURATION: Duration = Duration::from_secs(60);
+const PREWARM_OS_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DerivedPrewarmPolicy {
+    Skip,
+    Sequential {
+        max_bytes: NonZeroU64,
+        max_duration: Duration,
+    },
+}
+
+pub(super) fn compute_derived_prewarm_policy(
+    host: &HostResources,
+    storage: &StorageConfigResolved,
+) -> DerivedPrewarmPolicy {
+    if host.derived_storage != StorageKind::Hdd {
+        return DerivedPrewarmPolicy::Skip;
+    }
+    let reserved = storage
+        .triage_cache
+        .memory_size
+        .as_bytes()
+        .saturating_add(storage.fjall.cache_size.as_bytes())
+        .saturating_add(PREWARM_OS_HEADROOM_BYTES);
+    let budget = (host.total_ram_bytes / 2).min(host.total_ram_bytes.saturating_sub(reserved));
+    NonZeroU64::new(budget).map_or(DerivedPrewarmPolicy::Skip, |max_bytes| {
+        DerivedPrewarmPolicy::Sequential {
+            max_bytes,
+            max_duration: MAX_DERIVED_PREWARM_DURATION,
+        }
+    })
+}
 
 pub(super) struct ShutdownSignal {
     #[cfg(unix)]
@@ -157,7 +194,7 @@ pub(super) async fn run_serve(
         return run_serve_search_only(cfg, bound, verified_web_ui_dir, signals).await;
     }
 
-    run_serve_daemon(cfg, bound_listeners, verified_web_ui_dir, signals).await
+    run_serve_daemon(cfg, host, bound_listeners, verified_web_ui_dir, signals).await
 }
 
 async fn drive_shutdown_signal<F, Fut>(mut signals: ShutdownSignal, run: F) -> Result<(), AppError>
@@ -426,14 +463,20 @@ async fn persist_dht_nodes_on_shutdown(dht: &DhtService, dht_cfg: &DhtConfigReso
 
 async fn run_serve_daemon(
     cfg: ResolvedConfig,
+    host: &HostResources,
     bound_listeners: Option<BoundApiListeners>,
     web_ui_dir: Option<VerifiedWebUiDir>,
     signals: ShutdownSignal,
 ) -> Result<(), AppError> {
+    let prewarm_policy = compute_derived_prewarm_policy(host, &cfg.storage);
     drive_shutdown_signal(signals, |sig_rx| {
-        run_serve_daemon_with_shutdown(cfg, bound_listeners, web_ui_dir, async move {
-            sig_rx.await.unwrap_or("SIGINT")
-        })
+        run_serve_daemon_with_shutdown(
+            cfg,
+            prewarm_policy,
+            bound_listeners,
+            web_ui_dir,
+            async move { sig_rx.await.unwrap_or("SIGINT") },
+        )
     })
     .await
 }
@@ -497,7 +540,7 @@ struct DaemonApiStartCtx<'a> {
     search_stats: Option<(SearchIndexReader, Arc<SearchIndexMetrics>)>,
     dht_metrics: Arc<DhtMetrics>,
     metainfo_metrics: Arc<MetainfoMetrics>,
-    crawler_metrics: Arc<CrawlerMetrics>,
+    crawler_metrics: Arc<OnceLock<Arc<CrawlerMetrics>>>,
     web_ui_dir: Option<VerifiedWebUiDir>,
 }
 
@@ -586,18 +629,25 @@ fn build_daemon_search_engine(
     )?)))
 }
 
-struct StartedDaemonPipeline {
+pub(super) struct StartedDhtAndFetcher {
     dht: Arc<DhtService>,
     dht_metrics: Arc<DhtMetrics>,
+    fetcher: LiveMetadataFetcher,
     metainfo_metrics: Arc<MetainfoMetrics>,
-    crawler: bt_crawler::CrawlerHandle,
-    crawler_metrics: Arc<CrawlerMetrics>,
+    initial_seeds: Vec<CanonicalAddr>,
+    passive_inputs: PassiveInputs,
 }
 
-async fn start_daemon_dht_and_crawler(
+impl StartedDhtAndFetcher {
+    #[cfg(test)]
+    pub(super) fn into_dht(self) -> Arc<DhtService> {
+        self.dht
+    }
+}
+
+async fn start_daemon_dht_and_fetcher(
     cfg: &ResolvedConfig,
-    store: &Arc<TorrentStore>,
-) -> Result<StartedDaemonPipeline, AppError> {
+) -> Result<StartedDhtAndFetcher, AppError> {
     // Load persisted DHT contacts (fail-open) BEFORE binding DhtService.
     let initial_seeds = load_persisted_dht_seeds(&cfg.dht).await;
 
@@ -615,90 +665,218 @@ async fn start_daemon_dht_and_crawler(
     };
     let metainfo_metrics = fetcher.metrics_handle();
 
-    let crawler_dht = Arc::new(
-        LiveCrawlerDht::new(
-            Arc::clone(&dht),
-            cfg.dht.bootstrap_nodes.clone(),
-            cfg.dht.ip_families,
-        )
-        .with_seed_nodes(initial_seeds),
-    );
-    let crawler = match Crawler::start_with_passive_inputs(
-        cfg,
-        crawler_dht,
-        PassiveInputs {
+    Ok(StartedDhtAndFetcher {
+        dht,
+        dht_metrics,
+        fetcher,
+        metainfo_metrics,
+        initial_seeds,
+        passive_inputs: PassiveInputs {
             announces: passive_rx,
             get_peers: passive_get_peers_rx,
         },
-        Arc::new(LiveCrawlerFetcher(fetcher)),
+    })
+}
+
+fn start_daemon_crawler(
+    cfg: &ResolvedConfig,
+    store: &Arc<TorrentStore>,
+    started: StartedDhtAndFetcher,
+) -> Result<(Arc<DhtService>, CrawlerHandle), (Arc<DhtService>, AppError)> {
+    let crawler_dht = Arc::new(
+        LiveCrawlerDht::new(
+            Arc::clone(&started.dht),
+            cfg.dht.bootstrap_nodes.clone(),
+            cfg.dht.ip_families,
+        )
+        .with_seed_nodes(started.initial_seeds),
+    );
+    match Crawler::start_with_passive_inputs(
+        cfg,
+        crawler_dht,
+        started.passive_inputs,
+        Arc::new(LiveCrawlerFetcher(started.fetcher)),
         Arc::new(LiveCrawlerStore(Arc::clone(store))),
         Arc::new(SystemClock),
     ) {
-        Ok(handle) => handle,
-        Err(err) => {
-            dht.shutdown().await;
-            return Err(AppError::from(err));
-        }
-    };
-    let crawler_metrics = crawler.metrics_handle();
-    Ok(StartedDaemonPipeline {
-        dht,
-        dht_metrics,
-        metainfo_metrics,
-        crawler,
-        crawler_metrics,
-    })
+        Ok(handle) => Ok((started.dht, handle)),
+        Err(err) => Err((started.dht, AppError::from(err))),
+    }
 }
 
 pub(super) async fn run_serve_daemon_with_shutdown<F: Future<Output = &'static str>>(
     cfg: ResolvedConfig,
+    prewarm_policy: DerivedPrewarmPolicy,
     bound_listeners: Option<BoundApiListeners>,
     web_ui_dir: Option<VerifiedWebUiDir>,
     shutdown_signal: F,
 ) -> Result<(), AppError> {
-    let storage_cfg = cfg.storage.clone();
-    let (store, open_report) =
-        tokio::task::spawn_blocking(move || TorrentStore::open(&storage_cfg))
-            .await
-            .map_err(|err| AppError::Io(io::Error::other(err)))??;
-    let store = Arc::new(store);
-    tracing::info!(
-        replayed_rows = open_report.replayed_rows,
-        sqlite_max_id = open_report.sqlite_max_id,
-        derived_last_indexed_id = open_report.derived_last_indexed_id,
-        "opened torrent store"
-    );
-
-    // Open/validate SearchIndexWriter BEFORE binding DhtService or starting Crawler
-    // (even when api.disable_api is true) so corrupt/locked/incompatible index fails fast.
-    let search_handles =
-        open_daemon_search_writer(&cfg.storage, &cfg.search, open_report.sqlite_max_id).await?;
-
-    // Construct fallible search engine before binding DhtService or starting Crawler
-    // so invalid concurrency never leaves orphaned live background tasks.
-    let daemon_search = build_daemon_search_engine(
-        &cfg,
-        bound_listeners.as_ref(),
-        &store,
-        search_handles.as_ref(),
-    )?;
-
-    let pipeline = start_daemon_dht_and_crawler(&cfg, &store).await?;
-
-    let api_search_stats = search_handles
-        .as_ref()
-        .map(|h| (h.reader.clone(), Arc::clone(&h.metrics)));
-    let api_handle = start_daemon_api(DaemonApiStartCtx {
+    run_serve_daemon_with_prewarm_and_shutdown(
+        cfg,
+        prewarm_policy,
         bound_listeners,
-        daemon_search,
-        store: &store,
-        search_stats: api_search_stats,
-        dht_metrics: pipeline.dht_metrics,
-        metainfo_metrics: pipeline.metainfo_metrics,
-        crawler_metrics: pipeline.crawler_metrics,
         web_ui_dir,
+        shutdown_signal,
+        |store, prewarm_cfg, cancel| store.prewarm_derived_page_cache(&prewarm_cfg, &cancel),
+    )
+    .await
+}
+
+pub(super) async fn run_serve_daemon_with_prewarm_and_shutdown<F, P>(
+    cfg: ResolvedConfig,
+    prewarm_policy: DerivedPrewarmPolicy,
+    bound_listeners: Option<BoundApiListeners>,
+    web_ui_dir: Option<VerifiedWebUiDir>,
+    shutdown_signal: F,
+    prewarm: P,
+) -> Result<(), AppError>
+where
+    F: Future<Output = &'static str>,
+    P: FnOnce(Arc<TorrentStore>, DerivedPrewarmConfig, PrewarmCancellation) -> PrewarmReport
+        + Send
+        + 'static,
+{
+    run_serve_daemon_inner(
+        cfg,
+        prewarm_policy,
+        bound_listeners,
+        web_ui_dir,
+        shutdown_signal,
+        prewarm,
+        start_daemon_crawler,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(super) async fn run_serve_daemon_with_hooks_for_test<F, P, C>(
+    cfg: ResolvedConfig,
+    prewarm_policy: DerivedPrewarmPolicy,
+    bound_listeners: Option<BoundApiListeners>,
+    web_ui_dir: Option<VerifiedWebUiDir>,
+    shutdown_signal: F,
+    prewarm: P,
+    start_crawler: C,
+) -> Result<(), AppError>
+where
+    F: Future<Output = &'static str>,
+    P: FnOnce(Arc<TorrentStore>, DerivedPrewarmConfig, PrewarmCancellation) -> PrewarmReport
+        + Send
+        + 'static,
+    C: FnOnce(
+        &ResolvedConfig,
+        &Arc<TorrentStore>,
+        StartedDhtAndFetcher,
+    ) -> Result<(Arc<DhtService>, CrawlerHandle), (Arc<DhtService>, AppError)>,
+{
+    run_serve_daemon_inner(
+        cfg,
+        prewarm_policy,
+        bound_listeners,
+        web_ui_dir,
+        shutdown_signal,
+        prewarm,
+        start_crawler,
+    )
+    .await
+}
+
+enum PrewarmStageOutcome {
+    Continue,
+    ShutdownEarly,
+}
+
+async fn run_prewarm_stage<F, P>(
+    policy: DerivedPrewarmPolicy,
+    store: &Arc<TorrentStore>,
+    mut shutdown_signal: std::pin::Pin<&mut F>,
+    prewarm: P,
+) -> PrewarmStageOutcome
+where
+    F: Future<Output = &'static str>,
+    P: FnOnce(Arc<TorrentStore>, DerivedPrewarmConfig, PrewarmCancellation) -> PrewarmReport
+        + Send
+        + 'static,
+{
+    let DerivedPrewarmPolicy::Sequential {
+        max_bytes,
+        max_duration,
+    } = policy
+    else {
+        return PrewarmStageOutcome::Continue;
+    };
+
+    tracing::info!(
+        budget_bytes = max_bytes.get(),
+        max_duration_secs = max_duration.as_secs(),
+        "starting sequential HDD pre-warm of derived store page cache"
+    );
+    let prewarm_cancel = PrewarmCancellation::new();
+    let prewarm_cfg = DerivedPrewarmConfig {
+        max_bytes: max_bytes.get(),
+        max_duration,
+    };
+    let store_for_prewarm = Arc::clone(store);
+    let cancel_for_prewarm = prewarm_cancel.clone();
+    let mut prewarm_handle = tokio::task::spawn_blocking(move || {
+        prewarm(store_for_prewarm, prewarm_cfg, cancel_for_prewarm)
     });
 
+    tokio::select! {
+        biased;
+        sig = &mut shutdown_signal => {
+            tracing::info!(
+                signal = sig,
+                "shutdown signal received during derived page-cache pre-warm; cancelling startup"
+            );
+            prewarm_cancel.cancel();
+            if let Err(err) = prewarm_handle.await {
+                tracing::warn!(
+                    error = %err,
+                    "derived store page cache pre-warm task panicked during shutdown"
+                );
+            }
+            PrewarmStageOutcome::ShutdownEarly
+        }
+        res = &mut prewarm_handle => {
+            match res {
+                Ok(report) => {
+                    tracing::info!(
+                        outcome = ?report.outcome,
+                        files_read = report.files_read,
+                        bytes_read = report.bytes_read,
+                        elapsed_ms = report.elapsed.as_millis(),
+                        "finished derived store page cache pre-warm"
+                    );
+                }
+                Err(join_err) => {
+                    tracing::warn!(
+                        error = %join_err,
+                        "derived store page cache pre-warm task panicked; continuing startup"
+                    );
+                }
+            }
+            PrewarmStageOutcome::Continue
+        }
+    }
+}
+
+async fn teardown_api_and_dht(api_handle: Option<ApiServerHandle>, dht: Arc<DhtService>) {
+    if let Some(handle) = api_handle {
+        handle.shutdown().await;
+    }
+    dht.shutdown().await;
+}
+
+async fn run_ready_daemon_until_shutdown<F: Future<Output = &'static str>>(
+    cfg: &ResolvedConfig,
+    store: &Arc<TorrentStore>,
+    search_handles: Option<DaemonSearchHandles>,
+    api_handle: Option<ApiServerHandle>,
+    dht: Arc<DhtService>,
+    crawler: CrawlerHandle,
+    shutdown_signal: std::pin::Pin<&mut F>,
+) -> Result<(), AppError> {
     let search_indexer_handle: Option<SearchIndexerHandle> = search_handles.map(|h| {
         SearchIndexerTask::new(
             SqliteSourceFactory::new(&cfg.storage.metadata_db_path),
@@ -710,7 +888,7 @@ pub(super) async fn run_serve_daemon_with_shutdown<F: Future<Output = &'static s
     });
 
     let backfill_cancel = BackfillCancellation::new();
-    let backfill_handle = spawn_torrent_count_backfill(Arc::clone(&store), backfill_cancel.clone());
+    let backfill_handle = spawn_torrent_count_backfill(Arc::clone(store), backfill_cancel.clone());
 
     tracing::info!("btindexer daemon ready");
     let sig = shutdown_signal.await;
@@ -732,13 +910,117 @@ pub(super) async fn run_serve_daemon_with_shutdown<F: Future<Output = &'static s
     }
 
     // 2. Bounded 4-phase crawler shutdown + final durability flush/checkpoint/sync.
-    let report = pipeline.crawler.shutdown().await;
+    let report = crawler.shutdown().await;
 
     // 3. Snapshot live DHT routing tables and persist atomically before stopping DHT actors.
-    persist_dht_nodes_on_shutdown(&pipeline.dht, &cfg.dht).await;
+    persist_dht_nodes_on_shutdown(&dht, &cfg.dht).await;
 
     // 4. Idempotent DHT shutdown (always runs unconditionally).
-    pipeline.dht.shutdown().await;
+    dht.shutdown().await;
 
     evaluate_shutdown_report(&report)
+}
+
+async fn run_serve_daemon_inner<F, P, C>(
+    cfg: ResolvedConfig,
+    prewarm_policy: DerivedPrewarmPolicy,
+    bound_listeners: Option<BoundApiListeners>,
+    web_ui_dir: Option<VerifiedWebUiDir>,
+    shutdown_signal: F,
+    prewarm: P,
+    start_crawler: C,
+) -> Result<(), AppError>
+where
+    F: Future<Output = &'static str>,
+    P: FnOnce(Arc<TorrentStore>, DerivedPrewarmConfig, PrewarmCancellation) -> PrewarmReport
+        + Send
+        + 'static,
+    C: FnOnce(
+        &ResolvedConfig,
+        &Arc<TorrentStore>,
+        StartedDhtAndFetcher,
+    ) -> Result<(Arc<DhtService>, CrawlerHandle), (Arc<DhtService>, AppError)>,
+{
+    let storage_cfg = cfg.storage.clone();
+    let (store, open_report) =
+        tokio::task::spawn_blocking(move || TorrentStore::open(&storage_cfg))
+            .await
+            .map_err(|err| AppError::Io(io::Error::other(err)))??;
+    let store = Arc::new(store);
+    tracing::info!(
+        replayed_rows = open_report.replayed_rows,
+        sqlite_max_id = open_report.sqlite_max_id,
+        derived_last_indexed_id = open_report.derived_last_indexed_id,
+        "opened torrent store"
+    );
+
+    // 1. Open/validate SearchIndexWriter and CompositeSearchEngine BEFORE binding DhtService
+    //    (even when api.disable_api is true) so corrupt/locked/incompatible index fails fast.
+    let search_handles =
+        open_daemon_search_writer(&cfg.storage, &cfg.search, open_report.sqlite_max_id).await?;
+    let daemon_search = build_daemon_search_engine(
+        &cfg,
+        bound_listeners.as_ref(),
+        &store,
+        search_handles.as_ref(),
+    )?;
+
+    // 2. Bind DhtService + LiveMetadataFetcher before starting ApiServer so bind errors fail fast.
+    let started = start_daemon_dht_and_fetcher(&cfg).await?;
+
+    // 3. Start ApiServer early so /healthz, /v1/stats, /metrics, search, and WebUI are live during pre-warm.
+    let crawler_metrics_slot = Arc::new(OnceLock::new());
+    let api_search_stats = search_handles
+        .as_ref()
+        .map(|h| (h.reader.clone(), Arc::clone(&h.metrics)));
+    let api_handle = start_daemon_api(DaemonApiStartCtx {
+        bound_listeners,
+        daemon_search,
+        store: &store,
+        search_stats: api_search_stats,
+        dht_metrics: Arc::clone(&started.dht_metrics),
+        metainfo_metrics: Arc::clone(&started.metainfo_metrics),
+        crawler_metrics: Arc::clone(&crawler_metrics_slot),
+        web_ui_dir,
+    });
+
+    // 4. Bounded, cancellable sequential HDD page-cache pre-warm.
+    tokio::pin!(shutdown_signal);
+    if matches!(
+        run_prewarm_stage(prewarm_policy, &store, shutdown_signal.as_mut(), prewarm).await,
+        PrewarmStageOutcome::ShutdownEarly
+    ) {
+        let dht = Arc::clone(&started.dht);
+        drop(started);
+        teardown_api_and_dht(api_handle, dht).await;
+        // Skip persist_dht_nodes_on_shutdown: DhtNode only inserts contacts on outbound responses,
+        // so routing tables are guaranteed empty before crawler bootstraps, preserving existing
+        // dht_nodes.pb untouched.
+        drop(search_handles);
+        drop(store);
+        return Ok(());
+    }
+
+    // 5. Start Crawler; on failure tear down both ApiServer and DhtService cleanly.
+    let (dht, crawler) = match start_crawler(&cfg, &store, started) {
+        Ok(pair) => pair,
+        Err((dht, err)) => {
+            teardown_api_and_dht(api_handle, dht).await;
+            drop(search_handles);
+            drop(store);
+            return Err(err);
+        }
+    };
+    let _ = crawler_metrics_slot.set(crawler.metrics_handle());
+
+    run_ready_daemon_until_shutdown(
+        &cfg,
+        &store,
+        search_handles,
+        api_handle,
+        dht,
+        crawler,
+        shutdown_signal,
+    )
+    .await
 }

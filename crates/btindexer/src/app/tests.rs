@@ -6,15 +6,21 @@ use std::time::Duration;
 
 use bt_config::{
     ApiConfigResolved, ApiListeners, ConfigSource, DEFAULT_MAX_CONCURRENT_SEARCHES,
-    DEFAULT_SCAN_CHUNK_SIZE, SearchConfigResolved, WebUiDir, current_unix_secs, load_from_str,
+    DEFAULT_SCAN_CHUNK_SIZE, HostResources, MemorySizeMb, SearchConfigResolved, StorageKind,
+    WebUiDir, current_unix_secs, load_from_str,
 };
-use bt_crawler::{CrawlerMetricsSnapshot, CrawlerShutdownReport};
-use bt_dht::save_persisted_nodes;
+use bt_crawler::{CrawlerMetrics, CrawlerMetricsSnapshot, CrawlerShutdownReport};
+use bt_dht::{DhtMetrics, save_persisted_nodes};
+use bt_metainfo::MetainfoMetrics;
 use bt_protocol::infohash::{InfoHash, InfoHashV1};
-use bt_search::{SearchError, SearchIndexReader, SearchIndexWriter, StatsLookup};
+use bt_search::{
+    CompositeSearchEngine, LiveStatsLookup, SearchError, SearchIndexReader, SearchIndexWriter,
+    SqliteSourceFactory, StatsLookup,
+};
 use bt_store::{
-    BackfillCancellation, NewTorrentRecord, ReadOnlyLookupStore, SqliteMetadataReader, StoreError,
-    StoredFilesLayout, TorrentId, TorrentStore, WalCheckpointStats,
+    BackfillCancellation, NewTorrentRecord, PrewarmOutcome, PrewarmReport, ReadOnlyLookupStore,
+    SqliteMetadataReader, StoreError, StoredFilesLayout, TorrentId, TorrentStore,
+    WalCheckpointStats,
 };
 use tempfile::TempDir;
 use tokio::sync::watch;
@@ -28,11 +34,13 @@ use crate::web_ui::VerifiedWebUiDir;
 
 use super::config::{CliEnv, resolve_uds_socket_path, resolve_web_ui_dir};
 use super::daemon::{
+    DerivedPrewarmPolicy, MAX_DERIVED_PREWARM_DURATION, compute_derived_prewarm_policy,
+    run_serve_daemon_with_hooks_for_test, run_serve_daemon_with_prewarm_and_shutdown,
     run_serve_daemon_with_shutdown, run_serve_search_only_with_shutdown,
     spawn_torrent_count_backfill,
 };
 use super::services::{
-    LiveHealthService, LiveLookupService, ReadOnlyDerivedLookupService,
+    LiveHealthService, LiveLookupService, LiveStatsService, ReadOnlyDerivedLookupService,
     ReadOnlyDerivedStatsService, ReadOnlyHealthService, ReadOnlyStatsLookup,
     collect_readonly_stats,
 };
@@ -450,10 +458,16 @@ async fn daemon_warm_start_seeds_from_persisted_nodes_and_saves_on_shutdown() {
         .config;
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    let daemon = tokio::spawn(run_serve_daemon_with_shutdown(cfg, None, None, async move {
-        let _ = shutdown_rx.await;
-        "SIGTERM"
-    }));
+    let daemon = tokio::spawn(run_serve_daemon_with_shutdown(
+        cfg,
+        DerivedPrewarmPolicy::Skip,
+        None,
+        None,
+        async move {
+            let _ = shutdown_rx.await;
+            "SIGTERM"
+        },
+    ));
 
     // Deterministic proof: fake_peer responded to persisted-seed ping, entered RoutingTable,
     // and was subsequently queried by find_node_task / sample_infohashes_task.
@@ -594,10 +608,16 @@ async fn daemon_harvests_inbound_get_peers_and_queries_routing_table() {
     let cfg = load_from_str(&cfg_text).expect("config").config;
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    let daemon = tokio::spawn(run_serve_daemon_with_shutdown(cfg, None, None, async move {
-        let _ = shutdown_rx.await;
-        "SIGTERM"
-    }));
+    let daemon = tokio::spawn(run_serve_daemon_with_shutdown(
+        cfg,
+        DerivedPrewarmPolicy::Skip,
+        None,
+        None,
+        async move {
+            let _ = shutdown_rx.await;
+            "SIGTERM"
+        },
+    ));
 
     // Wait until fake_peer is confirmed inside the daemon's RoutingTable.
     tokio::time::timeout(Duration::from_secs(5), entered_rx)
@@ -666,9 +686,15 @@ async fn daemon_corrupt_persisted_nodes_fails_open_with_warn_and_shuts_down_clea
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
 
-    run_serve_daemon_with_shutdown(cfg, None, None, async { "SIGTERM" })
-        .await
-        .expect("corrupt dht_nodes.pb must fail open");
+    run_serve_daemon_with_shutdown(
+        cfg,
+        DerivedPrewarmPolicy::Skip,
+        None,
+        None,
+        async { "SIGTERM" },
+    )
+    .await
+    .expect("corrupt dht_nodes.pb must fail open");
     drop(silent_boot);
 
     let logs = String::from_utf8_lossy(&capture.0.lock().unwrap()).into_owned();
@@ -716,9 +742,15 @@ async fn daemon_empty_shutdown_preserves_existing_non_empty_persisted_nodes() {
     .expect("config")
     .config;
 
-    run_serve_daemon_with_shutdown(cfg, None, None, async { "SIGTERM" })
-        .await
-        .expect("clean shutdown");
+    run_serve_daemon_with_shutdown(
+        cfg,
+        DerivedPrewarmPolicy::Skip,
+        None,
+        None,
+        async { "SIGTERM" },
+    )
+    .await
+    .expect("clean shutdown");
     drop(silent_boot);
 
     assert_eq!(std::fs::read(&persisted_path).expect("read after"), before);
@@ -741,17 +773,29 @@ async fn daemon_disable_node_persistence_neither_reads_nor_writes() {
     ))
     .expect("config")
     .config;
-    run_serve_daemon_with_shutdown(cfg.clone(), None, None, async { "SIGTERM" })
-        .await
-        .expect("clean shutdown");
+    run_serve_daemon_with_shutdown(
+        cfg.clone(),
+        DerivedPrewarmPolicy::Skip,
+        None,
+        None,
+        async { "SIGTERM" },
+    )
+    .await
+    .expect("clean shutdown");
     assert!(!persisted_path.exists());
 
     // 2. Existing sentinel file is neither loaded nor overwritten
     let sentinel = b"disabled-persistence-sentinel";
     std::fs::write(&persisted_path, sentinel).expect("write sentinel");
-    run_serve_daemon_with_shutdown(cfg, None, None, async { "SIGTERM" })
-        .await
-        .expect("clean shutdown");
+    run_serve_daemon_with_shutdown(
+        cfg,
+        DerivedPrewarmPolicy::Skip,
+        None,
+        None,
+        async { "SIGTERM" },
+    )
+    .await
+    .expect("clean shutdown");
     assert_eq!(std::fs::read(&persisted_path).expect("read"), sentinel);
     drop(silent_boot);
 }
@@ -1004,9 +1048,15 @@ async fn health_services_and_daemon_backfill_lifecycle_and_cancellation() {
     .expect("config")
     .config;
 
-    run_serve_daemon_with_shutdown(daemon_cfg.clone(), None, None, async { "SIGTERM" })
-        .await
-        .expect("clean daemon shutdown");
+    run_serve_daemon_with_shutdown(
+        daemon_cfg.clone(),
+        DerivedPrewarmPolicy::Skip,
+        None,
+        None,
+        async { "SIGTERM" },
+    )
+    .await
+    .expect("clean daemon shutdown");
     drop(silent_boot);
 
     let reader = SqliteMetadataReader::open_readonly(&db_path).expect("final reader");
@@ -1757,9 +1807,15 @@ async fn daemon_with_disabled_api_fails_fast_when_search_index_locked_and_indexe
             .expect("acquire search lock");
     let mut no_api_cfg = cfg.clone();
     no_api_cfg.api = ApiConfigResolved::Disabled;
-    let lock_err = run_serve_daemon_with_shutdown(no_api_cfg, None, None, async { "SIGTERM" })
-        .await
-        .expect_err("daemon must fail fast on locked search index even when API is disabled");
+    let lock_err = run_serve_daemon_with_shutdown(
+        no_api_cfg,
+        DerivedPrewarmPolicy::Skip,
+        None,
+        None,
+        async { "SIGTERM" },
+    )
+    .await
+    .expect_err("daemon must fail fast on locked search index even when API is disabled");
     assert!(matches!(
         lock_err,
         AppError::Search(SearchError::IndexLocked(_))
@@ -1784,6 +1840,7 @@ async fn daemon_with_disabled_api_fails_fast_when_search_index_locked_and_indexe
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let daemon_handle = tokio::spawn(run_serve_daemon_with_shutdown(
         cfg.clone(),
+        DerivedPrewarmPolicy::Skip,
         Some(bound),
         Some(verified_ui),
         async move {
@@ -1988,4 +2045,442 @@ async fn live_and_read_only_lookup_services_support_lookup_by_id_and_cancellatio
         ro_lookup.lookup_by_id(id).await,
         Err(LookupError::Cancelled)
     ));
+}
+
+#[test]
+fn compute_derived_prewarm_policy_matrix() {
+    use std::num::{NonZeroU64, NonZeroUsize};
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    let mut storage = load_from_str("")
+        .expect("default config")
+        .config
+        .storage;
+    storage.triage_cache.memory_size = MemorySizeMb::new(128, "triage_mb").expect("valid");
+    storage.fjall.cache_size = MemorySizeMb::new(256, "fjall_mb").expect("valid");
+    let fixed_reserved = 128 * MIB + 256 * MIB + GIB;
+
+    let host_with = |ram_bytes: u64, derived_storage: StorageKind| HostResources {
+        total_ram_bytes: ram_bytes,
+        cpu_count: NonZeroUsize::new(4).expect("nz"),
+        metadata_storage: StorageKind::Hdd,
+        derived_storage,
+        search_index_storage: StorageKind::Hdd,
+        warnings: Vec::new(),
+    };
+
+    // 1. SSD derived storage always skips regardless of RAM.
+    assert_eq!(
+        compute_derived_prewarm_policy(&host_with(16 * GIB, StorageKind::Ssd), &storage),
+        DerivedPrewarmPolicy::Skip
+    );
+
+    // 2. HDD with 0, 512 MiB, or <= 1 GiB RAM skips (OS headroom leaves 0 budget).
+    for ram in [0, 512 * MIB, GIB] {
+        assert_eq!(
+            compute_derived_prewarm_policy(&host_with(ram, StorageKind::Hdd), &storage),
+            DerivedPrewarmPolicy::Skip,
+            "ram={ram}"
+        );
+    }
+
+    // 3. HDD with 2 GiB: total - reserved (640 MiB) < total / 2 (1024 MiB) -> 640 MiB.
+    assert_eq!(
+        compute_derived_prewarm_policy(&host_with(2 * GIB, StorageKind::Hdd), &storage),
+        DerivedPrewarmPolicy::Sequential {
+            max_bytes: NonZeroU64::new(2 * GIB - fixed_reserved).expect("nz"),
+            max_duration: MAX_DERIVED_PREWARM_DURATION,
+        }
+    );
+
+    // 4. HDD with 4 GiB, 8 GiB, 16 GiB -> bounded by total_ram_bytes / 2.
+    for ram_gib in [4_u64, 8, 16] {
+        let ram = ram_gib * GIB;
+        assert_eq!(
+            compute_derived_prewarm_policy(&host_with(ram, StorageKind::Hdd), &storage),
+            DerivedPrewarmPolicy::Sequential {
+                max_bytes: NonZeroU64::new(ram / 2).expect("nz"),
+                max_duration: MAX_DERIVED_PREWARM_DURATION,
+            },
+            "ram_gib={ram_gib}"
+        );
+    }
+
+    // 5. Oversized triage_cache / fjall.cache saturates cleanly to Skip without overflow/underflow.
+    let mut huge_storage = storage;
+    huge_storage.triage_cache.memory_size =
+        MemorySizeMb::new(1_048_576, "triage_mb").expect("valid");
+    huge_storage.fjall.cache_size = MemorySizeMb::new(1_048_576, "fjall_mb").expect("valid");
+    assert_eq!(
+        compute_derived_prewarm_policy(&host_with(4 * GIB, StorageKind::Hdd), &huge_storage),
+        DerivedPrewarmPolicy::Skip
+    );
+}
+
+#[tokio::test]
+async fn live_stats_service_oncelock_before_and_after_set_on_v1_stats_and_prometheus_metrics() {
+    use std::sync::OnceLock;
+
+    use crate::api::ApiState;
+
+    let dir = TempDir::new().expect("tempdir");
+    let cfg_path = write_test_config(&dir, false);
+    let cfg = bt_config::load_from_file(&cfg_path)
+        .expect("load config")
+        .config;
+    let (store, _) = TorrentStore::open(&cfg.storage).expect("open store");
+    let store = Arc::new(store);
+
+    let search = Arc::new(
+        CompositeSearchEngine::<SqliteSourceFactory, SqliteSourceFactory, LiveStatsLookup>::new(
+            None,
+            Arc::new(SqliteSourceFactory::new(&cfg.storage.metadata_db_path)),
+            Arc::new(LiveStatsLookup::new(Arc::clone(&store))),
+            DEFAULT_SCAN_CHUNK_SIZE,
+            DEFAULT_MAX_CONCURRENT_SEARCHES,
+        )
+        .expect("composite search"),
+    );
+
+    let crawler_metrics_slot: Arc<OnceLock<Arc<CrawlerMetrics>>> = Arc::new(OnceLock::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let state = ApiState {
+        search,
+        lookup: Arc::new(LiveLookupService {
+            store: Arc::clone(&store),
+        }),
+        stats: Arc::new(LiveStatsService {
+            store: Arc::clone(&store),
+            search_index: None,
+            dht_metrics: Arc::new(DhtMetrics::default()),
+            metainfo_metrics: Arc::new(MetainfoMetrics::default()),
+            crawler_metrics: Arc::clone(&crawler_metrics_slot),
+        }),
+        health: Arc::new(LiveHealthService {
+            store: Arc::clone(&store),
+        }),
+        shutdown_rx,
+        web_ui_dir: None,
+    };
+
+    let bound = ApiServer::bind(&ApiListeners::TcpOnly(
+        "127.0.0.1:0".parse().expect("loopback"),
+    ))
+    .await
+    .expect("bind api");
+    let tcp_addr = bound.tcp_addr().expect("tcp addr");
+    let api_handle = ApiServer::serve(bound, state, shutdown_tx);
+
+    // Before OnceLock::set: /v1/stats and /metrics expose crawler counters at 0.
+    let raw_stats_before = tcp_http_get(tcp_addr, "/v1/stats")
+        .await
+        .expect("GET /v1/stats before");
+    assert!(raw_stats_before.starts_with("HTTP/1.1 200 OK"));
+    let (_, body_before) = raw_stats_before.split_once("\r\n\r\n").expect("http split");
+    let dto_before: StatsDto = serde_json::from_str(body_before).expect("decode StatsDto before");
+    assert_eq!(
+        dto_before.crawler,
+        Some(CrawlerMetricsSnapshot::default().into())
+    );
+
+    let raw_metrics_before = tcp_http_get(tcp_addr, "/metrics")
+        .await
+        .expect("GET /metrics before");
+    assert!(raw_metrics_before.starts_with("HTTP/1.1 200 OK"));
+    assert!(
+        raw_metrics_before.contains("btindexer_crawler_bootstrap_runs_total 0\n"),
+        "missing zeroed crawler series in /metrics before set:\n{raw_metrics_before}"
+    );
+
+    // Publish live CrawlerMetrics via OnceLock::set and increment bootstrap_runs.
+    let live_crawler_metrics = Arc::new(CrawlerMetrics::default());
+    live_crawler_metrics.inc_bootstrap_runs();
+    assert!(crawler_metrics_slot.set(live_crawler_metrics).is_ok());
+
+    let raw_stats_after = tcp_http_get(tcp_addr, "/v1/stats")
+        .await
+        .expect("GET /v1/stats after");
+    assert!(raw_stats_after.starts_with("HTTP/1.1 200 OK"));
+    let (_, body_after) = raw_stats_after.split_once("\r\n\r\n").expect("http split");
+    let dto_after: StatsDto = serde_json::from_str(body_after).expect("decode StatsDto after");
+    assert_eq!(dto_after.crawler.expect("crawler dto").bootstrap_runs, 1);
+
+    let raw_metrics_after = tcp_http_get(tcp_addr, "/metrics")
+        .await
+        .expect("GET /metrics after");
+    assert!(raw_metrics_after.starts_with("HTTP/1.1 200 OK"));
+    assert!(
+        raw_metrics_after.contains("btindexer_crawler_bootstrap_runs_total 1\n"),
+        "missing incremented crawler series in /metrics after set:\n{raw_metrics_after}"
+    );
+
+    api_handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn daemon_serves_api_during_paused_prewarm_and_transitions_to_live_crawler() {
+    use std::num::NonZeroU64;
+
+    let dir = TempDir::new().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    let silent_boot = std::net::UdpSocket::bind("127.0.0.1:0").expect("silent boot");
+    let boot_addr = silent_boot.local_addr().expect("boot addr");
+
+    let cfg_text = daemon_cfg_text(&data_dir, alloc_free_v4_port(), boot_addr, true)
+        .replace("disable_api: true", "listen_addr: \"127.0.0.1:0\"");
+    let cfg = load_from_str(&cfg_text).expect("load cfg").config;
+    let ApiConfigResolved::Enabled { ref listeners, .. } = cfg.api else {
+        panic!("expected enabled API");
+    };
+    let bound = ApiServer::bind(listeners).await.expect("bind TCP");
+    let tcp_addr = bound.tcp_addr().expect("tcp addr");
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let policy = DerivedPrewarmPolicy::Sequential {
+        max_bytes: NonZeroU64::new(1024 * 1024).expect("nz"),
+        max_duration: Duration::from_secs(60),
+    };
+    let daemon = tokio::spawn(run_serve_daemon_with_prewarm_and_shutdown(
+        cfg,
+        policy,
+        Some(bound),
+        None,
+        async move {
+            let _ = stop_rx.await;
+            "SIGTERM"
+        },
+        move |_store, _cfg, _cancel| {
+            let _ = entered_tx.send(());
+            let _ = unblock_rx.recv();
+            PrewarmReport {
+                outcome: PrewarmOutcome::Completed,
+                files_read: 2,
+                bytes_read: 2048,
+                elapsed: Duration::from_millis(4),
+            }
+        },
+    ));
+
+    // Wait until daemon is deterministically paused inside Step 4 pre-warm.
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("prewarm should start")
+        .expect("entered_tx");
+
+    // During paused pre-warm: /healthz and /v1/stats return 200 OK with zeroed crawler counters.
+    let health_raw = tcp_http_get(tcp_addr, "/healthz")
+        .await
+        .expect("GET /healthz during prewarm");
+    assert!(
+        health_raw.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK from /healthz during prewarm:\n{health_raw}"
+    );
+    let stats_raw = tcp_http_get(tcp_addr, "/v1/stats")
+        .await
+        .expect("GET /v1/stats during prewarm");
+    assert!(
+        stats_raw.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK from /v1/stats during prewarm:\n{stats_raw}"
+    );
+    let (_, stats_body) = stats_raw.split_once("\r\n\r\n").expect("http split");
+    let dto_during: StatsDto = serde_json::from_str(stats_body).expect("decode StatsDto");
+    assert_eq!(
+        dto_during.crawler,
+        Some(CrawlerMetricsSnapshot::default().into())
+    );
+
+    // Unblock pre-warm -> crawler starts in Step 5 and OnceLock transitions to live metrics.
+    unblock_tx.send(()).expect("unblock prewarm");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(raw) = tcp_http_get(tcp_addr, "/v1/stats").await
+            && let Some((_, body)) = raw.split_once("\r\n\r\n")
+            && let Ok(dto) = serde_json::from_str::<StatsDto>(body)
+            && dto.crawler.is_some_and(|c| c.bootstrap_runs >= 1)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for crawler metrics to go live after prewarm"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let _ = stop_tx.send(());
+    daemon.await.expect("join").expect("clean shutdown");
+    drop(silent_boot);
+}
+
+fn assert_store_and_search_locks_released(cfg: &bt_config::ResolvedConfig) {
+    let (reopened_store, _) =
+        TorrentStore::open(&cfg.storage).expect("derived lock must be released");
+    drop(reopened_store);
+    let SearchConfigResolved::Enabled(ref search_cfg) = cfg.search else {
+        panic!("expected enabled search");
+    };
+    let reopened_search =
+        SearchIndexWriter::open_or_create(&cfg.storage.search_index_dir, search_cfg, 0)
+            .expect("search index lock must be released");
+    drop(reopened_search);
+}
+
+#[tokio::test]
+async fn daemon_mid_prewarm_sigterm_cancels_prewarm_releases_locks_preserves_dht_nodes_and_skips_crawler()
+{
+    use std::num::NonZeroU64;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use bt_protocol::dht_nodes_proto::{
+        PersistedBep51Support, PersistedNodeEntry, PersistedNodeSnapshot,
+    };
+
+    let dir = TempDir::new().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    let persisted_path = data_dir.join("dht_nodes.pb");
+    save_persisted_nodes(
+        &persisted_path,
+        &PersistedNodeSnapshot {
+            saved_at_unix: 1_700_000_000,
+            nodes: vec![PersistedNodeEntry {
+                id: None,
+                addr: "198.51.100.77:6881".parse().expect("addr"),
+                bep42_verified: false,
+                bep51_support: PersistedBep51Support::Unknown,
+                last_responded_unix: 1_700_000_000,
+            }],
+        },
+    )
+    .expect("seed dht_nodes.pb");
+    let before_dht_bytes = std::fs::read(&persisted_path).expect("read seeded dht_nodes.pb");
+
+    let silent_boot = std::net::UdpSocket::bind("127.0.0.1:0").expect("silent boot");
+    let boot_addr = silent_boot.local_addr().expect("boot addr");
+    let cfg_text = daemon_cfg_text(&data_dir, alloc_free_v4_port(), boot_addr, false)
+        .replace("disable_api: true", "listen_addr: \"127.0.0.1:0\"");
+    let cfg = load_from_str(&cfg_text).expect("load cfg").config;
+    let ApiConfigResolved::Enabled { ref listeners, .. } = cfg.api else {
+        panic!("expected enabled API");
+    };
+    let bound = ApiServer::bind(listeners).await.expect("bind TCP");
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let observed_cancel = Arc::new(AtomicBool::new(false));
+    let observed_cancel_clone = Arc::clone(&observed_cancel);
+    let crawler_called = Arc::new(AtomicBool::new(false));
+    let crawler_called_clone = Arc::clone(&crawler_called);
+
+    let policy = DerivedPrewarmPolicy::Sequential {
+        max_bytes: NonZeroU64::new(1024 * 1024).expect("nz"),
+        max_duration: Duration::from_secs(60),
+    };
+    let daemon = tokio::spawn(run_serve_daemon_with_hooks_for_test(
+        cfg.clone(),
+        policy,
+        Some(bound),
+        None,
+        async move {
+            let _ = stop_rx.await;
+            "SIGTERM"
+        },
+        move |_store, _cfg, cancel| {
+            let _ = entered_tx.send(());
+            while !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            observed_cancel_clone.store(true, Ordering::SeqCst);
+            PrewarmReport {
+                outcome: PrewarmOutcome::Cancelled,
+                files_read: 0,
+                bytes_read: 0,
+                elapsed: Duration::from_millis(1),
+            }
+        },
+        move |_cfg, _store, started| {
+            crawler_called_clone.store(true, Ordering::SeqCst);
+            Err((
+                started.into_dht(),
+                AppError::Io(io::Error::other("crawler must not be called")),
+            ))
+        },
+    ));
+
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("prewarm started")
+        .expect("entered_tx");
+
+    let _ = stop_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), daemon)
+        .await
+        .expect("daemon exits promptly after cancel")
+        .expect("join")
+        .expect("early SIGTERM during prewarm exits Ok(())");
+    drop(silent_boot);
+
+    assert!(observed_cancel.load(Ordering::SeqCst));
+    assert!(!crawler_called.load(Ordering::SeqCst));
+    assert_eq!(
+        std::fs::read(&persisted_path).expect("read dht_nodes.pb after"),
+        before_dht_bytes
+    );
+
+    assert_store_and_search_locks_released(&cfg);
+}
+
+#[tokio::test]
+async fn daemon_step5_crawler_start_failure_tears_down_api_and_dht_and_releases_locks() {
+    let dir = TempDir::new().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    let silent_boot = std::net::UdpSocket::bind("127.0.0.1:0").expect("silent boot");
+    let boot_addr = silent_boot.local_addr().expect("boot addr");
+    let dht_port = alloc_free_v4_port();
+
+    let cfg_text = daemon_cfg_text(&data_dir, dht_port, boot_addr, true)
+        .replace("disable_api: true", "listen_addr: \"127.0.0.1:0\"");
+    let cfg = load_from_str(&cfg_text).expect("load cfg").config;
+    let ApiConfigResolved::Enabled { ref listeners, .. } = cfg.api else {
+        panic!("expected enabled API");
+    };
+    let bound = ApiServer::bind(listeners).await.expect("bind TCP");
+    let tcp_addr = bound.tcp_addr().expect("tcp addr");
+
+    let err = run_serve_daemon_with_hooks_for_test(
+        cfg.clone(),
+        DerivedPrewarmPolicy::Skip,
+        Some(bound),
+        None,
+        async { "SIGTERM" },
+        |_store, _cfg, _cancel| unreachable!("prewarm skipped"),
+        |_cfg, _store, started| {
+            Err((
+                started.into_dht(),
+                AppError::Io(io::Error::other("injected step-5 crawler start failure")),
+            ))
+        },
+    )
+    .await
+    .expect_err("step 5 crawler failure must propagate Err");
+    assert!(matches!(err, AppError::Io(_)));
+    drop(silent_boot);
+
+    // ApiServer must be torn down cleanly (TCP port closed).
+    let connect_res = tokio::net::TcpStream::connect(tcp_addr).await;
+    assert!(
+        connect_res.is_err(),
+        "API listener must be closed after Step 5 failure"
+    );
+
+    // DhtService must be torn down cleanly (UDP port rebound immediately).
+    let rebound_udp = std::net::UdpSocket::bind(("127.0.0.1", dht_port))
+        .expect("DHT UDP port must be released after Step 5 failure");
+    drop(rebound_udp);
+
+    assert_store_and_search_locks_released(&cfg);
 }
