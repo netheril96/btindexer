@@ -48,9 +48,44 @@ cargo build --release -p btindexer
 ./target/release/btindexer serve
 ```
 
-Run `./target/release/btindexer config dump` to view or customize settings, or pass `--web-ui-dir ./webui/dist` to serve the WebUI outside a container.
+Run `./target/release/btindexer config dump` to view or customize settings.
 
-## Searching Your Index
+## Setting Up the WebUI
+
+The Search WebUI is **disabled by default** so `btindexer` does not expose an unauthenticated web interface unless you opt in.
+
+### With Podman
+
+The container image already bundles the built WebUI at `/usr/share/btindexer/webui`. In your config file (`~/.config/btindexer/btindexer.textproto`), add `listen_addr` and `web_ui_dir` inside `api { ... }`:
+
+```textproto
+api {
+  listen_addr: "127.0.0.1:8080"
+  web_ui_dir: "/usr/share/btindexer/webui"
+  listen_unix: "/run/btindexer/api.sock"
+  unix_socket_mode: 384
+}
+```
+
+Restart the service (`systemctl --user restart btindexer.service`), then open `http://127.0.0.1:8080/` in your browser. If you prefer not to open a TCP port, keep `listen_addr` omitted and point a local reverse proxy at `$XDG_RUNTIME_DIR/btindexer/api.sock` instead.
+
+### From Source (or Release Binaries)
+
+1. Build the static frontend once (requires Node.js 22+, or extract `btindexer-webui.tar.gz` from a GitHub Release):
+
+   ```sh
+   cd webui && npm ci && npm run build && cd ..
+   ```
+
+2. Pass `--web-ui-dir` when starting `btindexer` (listens on `127.0.0.1:8080` by default):
+
+   ```sh
+   ./target/release/btindexer serve --web-ui-dir ./webui/dist
+   ```
+
+3. Open `http://127.0.0.1:8080/` in your browser.
+
+## Searching from the CLI
 
 Query a running instance from the command line:
 
@@ -60,8 +95,6 @@ btindexer search 'ubuntu 24.04 NOT beta'
 btindexer search --mode ranked 'name:ubuntu files:iso' --limit 20
 btindexer lookup 0123456789abcdef0123456789abcdef01234567
 ```
-
-When enabled, the bundled Search WebUI is served at `/` on the API listener for browsing results, file lists, swarm activity, and magnet links in a browser.
 
 ## Documentation
 
