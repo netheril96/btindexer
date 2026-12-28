@@ -713,14 +713,15 @@ pub(super) fn resolve_metainfo(
         "metainfo.fetch_timeout_ms",
     )?;
 
-    let max_metadata_bytes_raw = raw
-        .and_then(|m| m.max_metadata_size_bytes)
-        .map_or(Ok(super::types::DEFAULT_METADATA_SIZE_BYTES), |v| {
+    let max_metadata_bytes_raw = raw.and_then(|m| m.max_metadata_size_bytes).map_or(
+        Ok(super::types::DEFAULT_METADATA_SIZE_BYTES),
+        |v| {
             usize::try_from(v).map_err(|_| ConfigError::InvalidIntegerField {
                 field: "metainfo.max_metadata_size_bytes",
                 reason: format!("{v} does not fit in usize"),
             })
-        })?;
+        },
+    )?;
     let max_metadata_size = MetadataSizeLimit::new(max_metadata_bytes_raw)?;
 
     let hedged_peers_in_flight = nonzero_usize_from_u32(

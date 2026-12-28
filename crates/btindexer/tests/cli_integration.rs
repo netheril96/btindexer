@@ -2,13 +2,19 @@
 
 use std::fmt::Write as _;
 use std::fs;
+#[cfg(unix)]
 use std::io::{Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::SocketAddr;
+#[cfg(unix)]
+use std::net::{TcpListener, TcpStream};
 use std::num::NonZeroU64;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::{Child, Stdio};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use bt_protocol::infohash::{InfoHash, InfoHashV1, InfoHashV2};
@@ -18,8 +24,10 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_btindexer");
 
+#[cfg(unix)]
 struct ChildGuard(Option<Child>);
 
+#[cfg(unix)]
 impl ChildGuard {
     fn new(child: Child) -> Self {
         Self(Some(child))
@@ -38,6 +46,7 @@ impl ChildGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
@@ -45,6 +54,10 @@ impl Drop for ChildGuard {
             let _ = child.wait();
         }
     }
+}
+
+fn textproto_path(path: &Path) -> String {
+    format!("{:?}", path.to_string_lossy())
 }
 
 fn btindexer_cmd() -> Command {
@@ -76,11 +89,11 @@ fn write_config(
         let _ = writeln!(api_lines, "  listen_addr: \"{addr}\"");
     }
     if let Some(unix) = listen_unix {
-        let _ = writeln!(api_lines, "  listen_unix: \"{}\"", unix.display());
+        let _ = writeln!(api_lines, "  listen_unix: {}", textproto_path(unix));
     }
     let text = format!(
-        "storage {{\n  data_dir: \"{}\"\n}}\napi {{\n{api_lines}}}\n",
-        data_dir.display()
+        "storage {{\n  data_dir: {}\n}}\napi {{\n{api_lines}}}\n",
+        textproto_path(data_dir)
     );
     fs::write(&cfg_path, text).expect("write config");
     cfg_path
@@ -757,9 +770,9 @@ fn bin_online_uds_search_stats_lookup_socket_override_and_zero_flag_discovery() 
     fs::write(
         &cfg_path,
         format!(
-            "storage {{\n  data_dir: \"{}\"\n}}\napi {{\n  listen_unix: \"{}\"\n}}\n",
-            data_dir.display(),
-            uds_path.display()
+            "storage {{\n  data_dir: {}\n}}\napi {{\n  listen_unix: {}\n}}\n",
+            textproto_path(&data_dir),
+            textproto_path(&uds_path)
         ),
     )
     .expect("write xdg cfg");
@@ -1500,7 +1513,10 @@ fn bin_config_dump_discovers_env_xdg_home_and_explicit_overrides() {
     let xdg_data = dir.path().join("xdg data");
     fs::write(
         xdg_app_dir.join("btindexer.textproto"),
-        format!("storage {{\n  data_dir: \"{}\"\n}}\n", xdg_data.display()),
+        format!(
+            "storage {{\n  data_dir: {}\n}}\n",
+            textproto_path(&xdg_data)
+        ),
     )
     .expect("write xdg cfg");
 
@@ -1510,7 +1526,10 @@ fn bin_config_dump_discovers_env_xdg_home_and_explicit_overrides() {
     let home_data = dir.path().join("home data");
     fs::write(
         home_app_dir.join("btindexer.textproto"),
-        format!("storage {{\n  data_dir: \"{}\"\n}}\n", home_data.display()),
+        format!(
+            "storage {{\n  data_dir: {}\n}}\n",
+            textproto_path(&home_data)
+        ),
     )
     .expect("write home cfg");
 
@@ -1575,8 +1594,8 @@ fn bin_config_dump_fails_fast_on_missing_env_malformed_xdg_and_dangling_symlink(
     fs::write(
         xdg_app_dir.join("btindexer.textproto"),
         format!(
-            "storage {{\n  data_dir: \"{}\"\n}}\n",
-            dir.path().join("data").display()
+            "storage {{\n  data_dir: {}\n}}\n",
+            textproto_path(&dir.path().join("data"))
         ),
     )
     .expect("write valid xdg cfg");
@@ -1889,11 +1908,11 @@ fn bin_rebuild_search_resume_multilingual_modes_daemon_and_http_errors() {
     fs::write(
         &cfg_path,
         format!(
-            "storage {{\n  data_dir: \"{}\"\n}}\ndht {{\n  disable_ipv6: true\n  listen_ipv4: \"127.0.0.1:{}\"\n  disable_default_bootstrap_nodes: true\n  bootstrap_nodes: [\"{}\"]\n  disable_node_persistence: true\n}}\nsearch {{\n  commit_interval_secs: 1\n  default_ranked_limit: 10\n  max_ranked_limit: 50\n}}\napi {{\n  listen_unix: \"{}\"\n}}\n",
-            data_dir.display(),
+            "storage {{\n  data_dir: {}\n}}\ndht {{\n  disable_ipv6: true\n  listen_ipv4: \"127.0.0.1:{}\"\n  disable_default_bootstrap_nodes: true\n  bootstrap_nodes: [\"{}\"]\n  disable_node_persistence: true\n}}\nsearch {{\n  commit_interval_secs: 1\n  default_ranked_limit: 10\n  max_ranked_limit: 50\n}}\napi {{\n  listen_unix: {}\n}}\n",
+            textproto_path(&data_dir),
             dht_port,
             boot_addr,
-            uds_path.display(),
+            textproto_path(&uds_path),
         ),
     )
     .expect("write cfg");
@@ -1956,9 +1975,9 @@ fn bin_search_index_disabled_returns_503_and_allows_linear_fallback() {
     fs::write(
         &cfg_path,
         format!(
-            "storage {{\n  data_dir: \"{}\"\n}}\napi {{\n  listen_unix: \"{}\"\n}}\nsearch {{\n  disable_search_index: true\n}}\n",
-            data_dir.display(),
-            uds_path.display(),
+            "storage {{\n  data_dir: {}\n}}\napi {{\n  listen_unix: {}\n}}\nsearch {{\n  disable_search_index: true\n}}\n",
+            textproto_path(&data_dir),
+            textproto_path(&uds_path),
         ),
     )
     .expect("write cfg");
@@ -2071,7 +2090,10 @@ fn bin_serve_web_ui_dir_fail_fast_exit_2_and_exit_1_without_creating_store() {
             let mut args = vec!["--config", enabled_str, "serve"];
             args.extend_from_slice(extra);
             args.extend_from_slice(&["--web-ui-dir", bad_ui_str]);
-            let out = btindexer_cmd().args(&args).output().expect("run serve bad ui");
+            let out = btindexer_cmd()
+                .args(&args)
+                .output()
+                .expect("run serve bad ui");
             assert_eq!(
                 out.status.code(),
                 Some(1),
@@ -2136,10 +2158,16 @@ fn seed_web_ui_search_only_fixture(
     let data_dir = root.join("store data");
     let valid_ui = root.join("web ui assets");
     fs::create_dir_all(valid_ui.join("assets")).expect("mkdir assets");
-    fs::write(valid_ui.join("index.html"), "<!doctype html><title>btindexer UI</title>")
-        .expect("write index.html");
-    fs::write(valid_ui.join("assets/app-123.js"), "console.log('btindexer');")
-        .expect("write app-123.js");
+    fs::write(
+        valid_ui.join("index.html"),
+        "<!doctype html><title>btindexer UI</title>",
+    )
+    .expect("write index.html");
+    fs::write(
+        valid_ui.join("assets/app-123.js"),
+        "console.log('btindexer');",
+    )
+    .expect("write app-123.js");
     fs::write(
         valid_ui.join("favicon.svg"),
         "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
@@ -2153,13 +2181,13 @@ fn seed_web_ui_search_only_fixture(
     let cfg_path = root.join("btindexer webui.textproto");
     let mut api_cfg = format!("  listen_addr: \"{tcp_addr}\"\n");
     if let Some(ui_path) = config_web_ui_dir {
-        let _ = writeln!(api_cfg, "  web_ui_dir: \"{}\"", ui_path.display());
+        let _ = writeln!(api_cfg, "  web_ui_dir: {}", textproto_path(ui_path));
     }
     fs::write(
         &cfg_path,
         format!(
-            "storage {{\n  data_dir: \"{}\"\n}}\napi {{\n{api_cfg}}}\n",
-            data_dir.display()
+            "storage {{\n  data_dir: {}\n}}\napi {{\n{api_cfg}}}\n",
+            textproto_path(&data_dir)
         ),
     )
     .expect("write cfg");
@@ -2190,12 +2218,13 @@ fn assert_live_web_ui_and_api_endpoints(tcp_addr: SocketAddr) {
     assert!(idx_lower.contains("x-content-type-options: nosniff"));
     assert!(idx_lower.contains("referrer-policy: no-referrer"));
 
-    let (js_hdrs, js_body) =
-        tcp_get_response(tcp_addr, "/assets/app-123.js", "HTTP/1.1 200 OK");
+    let (js_hdrs, js_body) = tcp_get_response(tcp_addr, "/assets/app-123.js", "HTTP/1.1 200 OK");
     assert_eq!(js_body, "console.log('btindexer');");
-    assert!(js_hdrs
-        .to_ascii_lowercase()
-        .contains("cache-control: public, max-age=31536000, immutable"));
+    assert!(
+        js_hdrs
+            .to_ascii_lowercase()
+            .contains("cache-control: public, max-age=31536000, immutable")
+    );
 
     let (svg_hdrs, svg_body) = tcp_get_response(tcp_addr, "/favicon.svg", "HTTP/1.1 200 OK");
     let svg_lower = svg_hdrs.to_ascii_lowercase();
@@ -2271,7 +2300,7 @@ fn bin_live_serve_web_ui_from_config_serves_http_with_spaces_path() {
     let cfg_text = fs::read_to_string(&cfg_path).expect("read cfg");
     let updated_cfg = cfg_text.replace(
         "api {\n",
-        &format!("api {{\n  web_ui_dir: \"{}\"\n", valid_ui.display()),
+        &format!("api {{\n  web_ui_dir: {}\n", textproto_path(&valid_ui)),
     );
     fs::write(&cfg_path, updated_cfg).expect("rewrite cfg");
 
@@ -2312,7 +2341,15 @@ fn bin_search_near_linear_fails_fast_exit_2_offline_and_online() {
     let sock_str = missing_sock.to_str().expect("utf8");
 
     let offline_out = btindexer_cmd()
-        .args(["--config", cfg_str, "search", "--offline", "--mode", "linear", "NEAR@2(a b)"])
+        .args([
+            "--config",
+            cfg_str,
+            "search",
+            "--offline",
+            "--mode",
+            "linear",
+            "NEAR@2(a b)",
+        ])
         .output()
         .expect("offline linear NEAR");
     assert_eq!(offline_out.status.code(), Some(2));
@@ -2347,7 +2384,12 @@ fn bin_live_serve_parse_endpoint_and_advanced_search_syntax() {
     let (cfg_path, _valid_ui, tcp_addr) = seed_web_ui_search_only_fixture(dir.path(), None);
 
     let child = btindexer_cmd()
-        .args(["--config", cfg_path.to_str().expect("utf8"), "serve", "--search-only"])
+        .args([
+            "--config",
+            cfg_path.to_str().expect("utf8"),
+            "serve",
+            "--search-only",
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

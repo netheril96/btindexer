@@ -1519,12 +1519,7 @@ mod tests {
         // Exhaust the single permit before calling `search`!
         let _held_permit = sem.clone().try_acquire_owned().expect("acquire permit");
 
-        let engine = LinearScanEngine::with_semaphore(
-            factory,
-            Arc::new(NoStatsLookup),
-            nz(4),
-            sem,
-        );
+        let engine = LinearScanEngine::with_semaphore(factory, Arc::new(NoStatsLookup), nz(4), sem);
 
         let near_err = engine
             .search(linear_req("ubuntu AND NEAR@2(a b)"))

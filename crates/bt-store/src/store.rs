@@ -6,9 +6,9 @@ use std::ffi::OsString;
 use std::fs::{self, OpenOptions, TryLockError};
 use std::io;
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -789,7 +789,10 @@ impl TorrentStore {
         id: TorrentId,
         now_unix: u64,
     ) -> Result<Option<TorrentWithStats>, StoreError> {
-        let Some(torrent) = self.reader_pool.with_reader(|reader| reader.get_by_id(id))? else {
+        let Some(torrent) = self
+            .reader_pool
+            .with_reader(|reader| reader.get_by_id(id))?
+        else {
             return Ok(None);
         };
         let stats = self.stats_buffer.read_merged(id, &self.derived, now_unix)?;
@@ -885,11 +888,7 @@ impl TorrentStore {
         cancel: &PrewarmCancellation,
     ) -> PrewarmReport {
         let keyspace_dirs = self.derived.prewarm_keyspace_dirs();
-        let dirs = [
-            keyspace_dirs[0].1,
-            keyspace_dirs[1].1,
-            keyspace_dirs[2].1,
-        ];
+        let dirs = [keyspace_dirs[0].1, keyspace_dirs[1].1, keyspace_dirs[2].1];
         prewarm_dirs_sequential_with_clock(&dirs, cfg, cancel, Instant::now)
     }
 
@@ -1069,7 +1068,10 @@ impl ReadOnlyLookupStore {
         id: TorrentId,
         now_unix: u64,
     ) -> Result<Option<TorrentWithStats>, StoreError> {
-        let Some(torrent) = self.reader_pool.with_reader(|reader| reader.get_by_id(id))? else {
+        let Some(torrent) = self
+            .reader_pool
+            .with_reader(|reader| reader.get_by_id(id))?
+        else {
             return Ok(None);
         };
         let stats = read_decayed_offline_stats(&self.derived, id, now_unix)?;
@@ -1187,7 +1189,11 @@ pub fn inspect_derived_watermark(cfg: &StorageConfigResolved) -> Result<Option<u
 /// Returns [`StoreError::UnsafeRebuildPath`], [`StoreError::StoreLocked`], [`StoreError::NotFound`],
 /// [`StoreError::UnsupportedSchemaVersion`], or any SQLite/Fjall/I/O error.
 pub fn rebuild_derived(cfg: &StorageConfigResolved) -> Result<RebuildStats, StoreError> {
-    validate_rebuild_paths(&cfg.metadata_db_path, &cfg.derived_dir, &cfg.search_index_dir)?;
+    validate_rebuild_paths(
+        &cfg.metadata_db_path,
+        &cfg.derived_dir,
+        &cfg.search_index_dir,
+    )?;
     let _lock = StoreLock::acquire(&cfg.derived_dir)?;
     let reader = SqliteMetadataReader::open_readonly(&cfg.metadata_db_path)?;
 
@@ -1589,6 +1595,25 @@ fn canonicalize_spool_ancestor(abs_norm: &Path, orig: &Path) -> Result<PathBuf, 
     }
 }
 
+fn check_rebuild_disjoint_set(
+    derived: &Path,
+    derived_lock: &Path,
+    meta: &Path,
+    search: &Path,
+    search_lock: &Path,
+    phase: &str,
+) -> Result<(), StoreError> {
+    let lock_phase = format!("{phase} lock");
+    let protected_meta = build_protected_targets(meta);
+    check_disjoint_against(derived, &protected_meta, phase, "metadata")?;
+    check_disjoint_against(derived_lock, &protected_meta, &lock_phase, "metadata")?;
+
+    let protected_search = [search.to_path_buf(), search_lock.to_path_buf()];
+    check_disjoint_against(derived, &protected_search, phase, "search index")?;
+    check_disjoint_against(derived_lock, &protected_search, &lock_phase, "search index")?;
+    Ok(())
+}
+
 fn validate_rebuild_paths(
     metadata_db_path: &Path,
     derived_dir: &Path,
@@ -1627,15 +1652,16 @@ fn validate_rebuild_paths(
     }
 
     let abs_meta = anchor_and_normalize(metadata_db_path)?;
-    let protected_meta_lex = build_protected_targets(&abs_meta);
     let lex_lock = lock_path_for_derived_dir(&abs_derived)?;
-    check_disjoint_against(&abs_derived, &protected_meta_lex, "lexical", "metadata")?;
-    check_disjoint_against(&lex_lock, &protected_meta_lex, "lexical lock", "metadata")?;
-
     let lex_search_lock = lock_path_for_derived_dir(&abs_search)?;
-    let protected_search_lex = [abs_search.clone(), lex_search_lock.clone()];
-    check_disjoint_against(&abs_derived, &protected_search_lex, "lexical", "search index")?;
-    check_disjoint_against(&lex_lock, &protected_search_lex, "lexical lock", "search index")?;
+    check_rebuild_disjoint_set(
+        &abs_derived,
+        &lex_lock,
+        &abs_meta,
+        &abs_search,
+        &lex_search_lock,
+        "lexical",
+    )?;
 
     let mut is_symlink = false;
     match fs::symlink_metadata(derived_dir) {
@@ -1669,24 +1695,15 @@ fn validate_rebuild_paths(
     }
 
     let canon_meta = canonicalize_with_existing_ancestor(&abs_meta)?;
-    let protected_meta_canon = build_protected_targets(&canon_meta);
     let canon_lock = canonicalize_with_existing_ancestor(&lex_lock)?;
-    check_disjoint_against(&canon_derived, &protected_meta_canon, "canonical", "metadata")?;
-    check_disjoint_against(&canon_lock, &protected_meta_canon, "canonical lock", "metadata")?;
-
     let canon_search_lock = canonicalize_with_existing_ancestor(&lex_search_lock)?;
-    let protected_search_canon = [canon_search, canon_search_lock];
-    check_disjoint_against(
+    check_rebuild_disjoint_set(
         &canon_derived,
-        &protected_search_canon,
-        "canonical",
-        "search index",
-    )?;
-    check_disjoint_against(
         &canon_lock,
-        &protected_search_canon,
-        "canonical lock",
-        "search index",
+        &canon_meta,
+        &canon_search,
+        &canon_search_lock,
+        "canonical",
     )?;
 
     if is_symlink
@@ -3615,7 +3632,10 @@ mod tests {
             .expect("triage");
         assert_eq!(
             triage,
-            vec![(v1_single.to_dht_hash(), TriageDecision::SkipKnown(id_single))]
+            vec![(
+                v1_single.to_dht_hash(),
+                TriageDecision::SkipKnown(id_single)
+            )]
         );
         store.sync().expect("sync");
         drop(store);
@@ -3672,10 +3692,7 @@ mod tests {
         assert_eq!(got_v2.torrent.files.len(), 2);
         assert_eq!(got_v2.torrent.files[0].path, "a.bin");
 
-        let got_hybrid = ro
-            .get_by_id(id_hybrid, t0)
-            .unwrap()
-            .expect("hybrid exists");
+        let got_hybrid = ro.get_by_id(id_hybrid, t0).unwrap().expect("hybrid exists");
         assert_eq!(
             got_hybrid.torrent.info_hash,
             InfoHash::Hybrid {
@@ -4001,12 +4018,17 @@ mod tests {
 
         // Sequential calls reuse a single opened connection.
         for _ in 0..8 {
-            let max_id = pool.with_reader(SqliteMetadataReader::max_id).expect("max_id");
+            let max_id = pool
+                .with_reader(SqliteMetadataReader::max_id)
+                .expect("max_id");
             assert_eq!(max_id, 1);
         }
         assert_eq!(pool.open_count.load(Ordering::Relaxed), 1);
         assert_eq!(
-            pool.idle.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            pool.idle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
             1
         );
 
@@ -4025,7 +4047,10 @@ mod tests {
         });
         assert_eq!(pool.open_count.load(Ordering::Relaxed), 5);
         assert_eq!(
-            pool.idle.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            pool.idle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
             2
         );
 
@@ -4045,9 +4070,13 @@ mod tests {
         let pool = ReadOnlySqlitePool::with_max_idle(cfg.metadata_db_path, 4);
 
         // Ok(_) returns reader cleanly.
-        pool.with_reader(SqliteMetadataReader::health_check).expect("ok");
+        pool.with_reader(SqliteMetadataReader::health_check)
+            .expect("ok");
         assert_eq!(
-            pool.idle.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            pool.idle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
             1
         );
 
@@ -4057,14 +4086,21 @@ mod tests {
             .expect_err("sqlite err");
         assert!(matches!(err, StoreError::Sqlite(_)));
         assert_eq!(
-            pool.idle.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            pool.idle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
             0
         );
 
         // Re-populate idle, then Err(StoreError::Cancelled) evicts reader.
-        pool.with_reader(SqliteMetadataReader::health_check).expect("ok");
+        pool.with_reader(SqliteMetadataReader::health_check)
+            .expect("ok");
         assert_eq!(
-            pool.idle.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            pool.idle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
             1
         );
         let err = pool
@@ -4072,14 +4108,21 @@ mod tests {
             .expect_err("cancelled");
         assert!(matches!(err, StoreError::Cancelled));
         assert_eq!(
-            pool.idle.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            pool.idle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
             0
         );
 
         // Uncommitted transaction (!is_autocommit()) evicts reader even on Ok(()).
-        pool.with_reader(SqliteMetadataReader::health_check).expect("ok");
+        pool.with_reader(SqliteMetadataReader::health_check)
+            .expect("ok");
         assert_eq!(
-            pool.idle.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            pool.idle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
             1
         );
         pool.with_reader(|reader| {
@@ -4089,7 +4132,10 @@ mod tests {
         })
         .expect("ok after BEGIN");
         assert_eq!(
-            pool.idle.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            pool.idle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
             0
         );
     }
@@ -4123,7 +4169,9 @@ mod tests {
         store
             .persist_batch(&[make_record(InfoHash::V1(v1_b), "wal-ckpt-2", 2_000)])
             .expect("persist b");
-        let ckpt = store.wal_checkpoint_passive().expect("wal_checkpoint_passive");
+        let ckpt = store
+            .wal_checkpoint_passive()
+            .expect("wal_checkpoint_passive");
         assert_eq!(
             ckpt.busy, 0,
             "idle pooled readers must not block WAL checkpoint"

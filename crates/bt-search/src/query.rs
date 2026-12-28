@@ -388,13 +388,20 @@ impl<'a> Haystack<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
-    Term { text: String, quoted: bool },
+    Term {
+        text: String,
+        quoted: bool,
+    },
     FieldPrefix {
         field: QueryField,
         adjacent_operand: bool,
     },
-    AnyStart { min_match: usize },
-    NearStart { slop: u32 },
+    AnyStart {
+        min_match: usize,
+    },
+    NearStart {
+        slop: u32,
+    },
     Boost(BoostWeight),
     And,
     Or,
@@ -1633,7 +1640,9 @@ mod tests {
 
         // Identical term text contrasting quoted: false vs quoted: true.
         let unquoted = ParsedQuery::parse("ubuntu").expect("valid query").to_ast();
-        let quoted = ParsedQuery::parse(r#""ubuntu""#).expect("valid query").to_ast();
+        let quoted = ParsedQuery::parse(r#""ubuntu""#)
+            .expect("valid query")
+            .to_ast();
         assert_ne!(unquoted, quoted);
         assert_ne!(
             serde_json::to_string(&unquoted).expect("serialize unquoted"),
@@ -1659,8 +1668,7 @@ mod tests {
         let expected_and = QueryAstNode::And {
             children: vec![ast_term("ubuntu", false), ast_term("24.04", false)],
         };
-        let expected_and_json =
-            r#"{"type":"and","children":[{"type":"term","value":"ubuntu","quoted":false},{"type":"term","value":"24.04","quoted":false}]}"#;
+        let expected_and_json = r#"{"type":"and","children":[{"type":"term","value":"ubuntu","quoted":false},{"type":"term","value":"24.04","quoted":false}]}"#;
         assert_ast_round_trip("ubuntu 24.04", &expected_and, expected_and_json);
         assert_ast_round_trip("ubuntu AND 24.04", &expected_and, expected_and_json);
 
@@ -2163,14 +2171,23 @@ mod tests {
                 offset: 0,
             })
         );
-        assert_eq!(ParsedQuery::parse("ANY@2(a b"), Err(QueryError::UnexpectedEof));
+        assert_eq!(
+            ParsedQuery::parse("ANY@2(a b"),
+            Err(QueryError::UnexpectedEof)
+        );
         assert_eq!(
             ParsedQuery::parse("ANY@2(\0)"),
-            Err(QueryError::InvalidCharacter { ch: '\0', offset: 6 })
+            Err(QueryError::InvalidCharacter {
+                ch: '\0',
+                offset: 6
+            })
         );
         assert_eq!(
             ParsedQuery::parse("ANY@2\0"),
-            Err(QueryError::InvalidCharacter { ch: '\0', offset: 5 })
+            Err(QueryError::InvalidCharacter {
+                ch: '\0',
+                offset: 5
+            })
         );
 
         for (bad_tok, found, offset) in [("ANY@2(a OR b)", "OR", 8), ("ANY@2(a AND b)", "AND", 8)] {
@@ -2382,7 +2399,10 @@ mod tests {
         );
         assert_eq!(
             ParsedQuery::parse("ubuntu^\0"),
-            Err(QueryError::InvalidCharacter { ch: '\0', offset: 7 })
+            Err(QueryError::InvalidCharacter {
+                ch: '\0',
+                offset: 7
+            })
         );
 
         for (negated, offset) in [("NOT ubuntu^2", 10), ("NOT (a^2)", 6), ("NOT (a)^2", 7)] {
@@ -2559,7 +2579,10 @@ mod tests {
         );
         assert_eq!(
             ParsedQuery::parse("NEAR@2(\0)"),
-            Err(QueryError::InvalidCharacter { ch: '\0', offset: 7 })
+            Err(QueryError::InvalidCharacter {
+                ch: '\0',
+                offset: 7
+            })
         );
         for (negated, offset) in [("NOT NEAR@2(a b)", 4), ("NOT (a NEAR@2(b c))", 7)] {
             assert_eq!(

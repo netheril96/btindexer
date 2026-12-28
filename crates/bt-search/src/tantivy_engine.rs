@@ -1610,7 +1610,10 @@ mod tests {
                 let Some(ps) = positions_map.get(text) else {
                     return false;
                 };
-                postings.push((isize::try_from(*q_pos).expect("fits in isize"), ps.as_slice()));
+                postings.push((
+                    isize::try_from(*q_pos).expect("fits in isize"),
+                    ps.as_slice(),
+                ));
             }
             let mut used_doc_positions = Vec::with_capacity(postings.len());
             Self::search_sloppy_match(
@@ -1706,9 +1709,10 @@ mod tests {
                     match active_field {
                         None => {
                             Self::matches_sloppy_phrase(&self.name_positions, &combined, *slop)
-                                || self.component_positions.iter().any(|comp| {
-                                    Self::matches_sloppy_phrase(comp, &combined, *slop)
-                                })
+                                || self
+                                    .component_positions
+                                    .iter()
+                                    .any(|comp| Self::matches_sloppy_phrase(comp, &combined, *slop))
                         }
                         Some(QueryField::Name) => {
                             Self::matches_sloppy_phrase(&self.name_positions, &combined, *slop)
@@ -2056,14 +2060,9 @@ mod tests {
 
         let (storage_cfg, reader) = seed_sqlite_and_rebuild(&tmp, &search_cfg, &docs);
         let factory = Arc::new(SqliteSourceFactory::new(&storage_cfg.metadata_db_path));
-        let engine = TantivySearchEngine::new(
-            reader,
-            factory,
-            Arc::new(NoStatsLookup),
-            &search_cfg,
-            nz(4),
-        )
-        .unwrap();
+        let engine =
+            TantivySearchEngine::new(reader, factory, Arc::new(NoStatsLookup), &search_cfg, nz(4))
+                .unwrap();
 
         let run_both = |raw: &str| {
             let engine = &engine;
@@ -2104,7 +2103,13 @@ mod tests {
                     stream_ids, ranked_sorted,
                     "IndexedStream vs IndexedRanked parity failure for {raw:?}"
                 );
-                (stream_ids, ranked_hits.into_iter().map(|h| h.id.get()).collect::<Vec<_>>())
+                (
+                    stream_ids,
+                    ranked_hits
+                        .into_iter()
+                        .map(|h| h.id.get())
+                        .collect::<Vec<_>>(),
+                )
             }
         };
 

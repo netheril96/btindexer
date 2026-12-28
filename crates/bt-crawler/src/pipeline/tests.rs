@@ -23,7 +23,10 @@ use bt_protocol::id::{DhtHash, NodeId};
 use bt_protocol::infohash::{InfoHash, InfoHashV1, InfoHashV2};
 use bt_protocol::krpc::{CompactNodeV4, CompactNodeV6, KrpcError, KrpcErrorCode, KrpcResponse};
 use bt_protocol::metainfo::{MetainfoError, ParsedTorrent, TorrentFilesLayout};
-use bt_store::{NewTorrentRecord, PersistBatchOutcome, StoreError, TorrentId, TriageDecision, WalCheckpointStats};
+use bt_store::{
+    NewTorrentRecord, PersistBatchOutcome, StoreError, TorrentId, TriageDecision,
+    WalCheckpointStats,
+};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -176,8 +179,7 @@ struct FakeDhtState {
     find_node_candidates: VecDeque<RoutedNode>,
     stale_nodes: VecDeque<RoutedNode>,
     sample_responses: HashMap<(VirtualNodeId, CanonicalAddr), Result<KrpcResponse, RpcError>>,
-    find_node_responses:
-        HashMap<(VirtualNodeId, CanonicalAddr), Result<KrpcResponse, RpcError>>,
+    find_node_responses: HashMap<(VirtualNodeId, CanonicalAddr), Result<KrpcResponse, RpcError>>,
     get_peers_responses:
         HashMap<(VirtualNodeId, CanonicalAddr, DhtHash), Result<KrpcResponse, RpcError>>,
     ping_responses: HashMap<(VirtualNodeId, CanonicalAddr), Result<KrpcResponse, RpcError>>,
@@ -341,15 +343,9 @@ impl CrawlerDht for FakeCrawlerDht {
         std::future::ready(out)
     }
 
-    fn closest_nodes(
-        &self,
-        target: NodeId,
-        limit: usize,
-    ) -> impl Future<Output = Vec<RoutedNode>> {
+    fn closest_nodes(&self, target: NodeId, limit: usize) -> impl Future<Output = Vec<RoutedNode>> {
         let mut nodes = self.state.lock().unwrap().closest_nodes.clone();
-        nodes.sort_unstable_by_key(|rn| {
-            (target.xor_distance(&rn.node.id), rn.node.addr, rn.owner)
-        });
+        nodes.sort_unstable_by_key(|rn| (target.xor_distance(&rn.node.id), rn.node.addr, rn.owner));
         nodes.truncate(limit);
         std::future::ready(nodes)
     }
@@ -368,11 +364,7 @@ impl CrawlerDht for FakeCrawlerDht {
         std::future::ready(())
     }
 
-    fn record_failure_by_id(
-        &self,
-        vnode: VirtualNodeId,
-        id: NodeId,
-    ) -> impl Future<Output = ()> {
+    fn record_failure_by_id(&self, vnode: VirtualNodeId, id: NodeId) -> impl Future<Output = ()> {
         self.state.lock().unwrap().failures_by_id.push((vnode, id));
         std::future::ready(())
     }
@@ -1006,9 +998,8 @@ async fn dual_stack_cross_family_discovery_pings_on_matching_vnode() {
         g.find_node_candidates
             .push_back(make_routed_node(v4, 9, src_v4));
         let mut resp = empty_krpc_response(NodeId::new([9; 20]));
-        resp.nodes6 = vec![
-            CompactNodeV6::new(NodeId::new([0x42; 20]), disc_v6.as_v6().unwrap()).unwrap(),
-        ];
+        resp.nodes6 =
+            vec![CompactNodeV6::new(NodeId::new([0x42; 20]), disc_v6.as_v6().unwrap()).unwrap()];
         g.find_node_responses.insert((v4, src_v4), Ok(resp));
     }
 
@@ -1506,8 +1497,7 @@ async fn bounded_four_phase_shutdown_aborts_stalled_worker_and_drains_buffered_s
 }
 
 #[tokio::test(start_paused = true)]
-async fn persisted_seed_task_pings_once_round_robin_skips_disabled_and_never_starves_bootstrap()
-{
+async fn persisted_seed_task_pings_once_round_robin_skips_disabled_and_never_starves_bootstrap() {
     let mut cfg = test_config();
     cfg.crawler.find_node_concurrency = nz(1);
 
@@ -2241,8 +2231,7 @@ fn discovered_node_filter_channel_full_does_not_suppress_retry() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn pipeline_discovered_prefilter_dedups_routes_to_admitting_vnode_and_skips_drops_metric()
-{
+async fn pipeline_discovered_prefilter_dedups_routes_to_admitting_vnode_and_skips_drops_metric() {
     let cfg = test_config();
     let v0 = v4_vnode(0);
     let v1 = v4_vnode(1);
@@ -2771,8 +2760,7 @@ async fn passive_get_peers_bypasses_initial_query_fans_out_and_dedups_with_60s_p
         .await
         .unwrap();
     pump_until(|| {
-        store.state.lock().unwrap().persisted.len() == 1
-            && store.snapshot_in_flight().is_empty()
+        store.state.lock().unwrap().persisted.len() == 1 && store.snapshot_in_flight().is_empty()
     })
     .await;
 
@@ -3274,7 +3262,7 @@ async fn housekeeping_coalesces_back_to_back_stats_flush_while_in_flight() {
 
 #[tokio::test(start_paused = true)]
 async fn housekeeping_stats_flush_error_backoff_prevents_spin_and_shutdown_interrupts_immediately()
- {
+{
     let store = Arc::new(FakeCrawlerStore::default());
     {
         let mut g = store.state.lock().unwrap();

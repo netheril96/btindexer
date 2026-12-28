@@ -47,10 +47,7 @@ fn write_and_flush(out: &mut impl Write, bytes: &[u8]) -> Result<(), AppError> {
     flush_checked(out)
 }
 
-pub(super) fn run_config_dump<W: Write>(
-    cfg: &ResolvedConfig,
-    out: &mut W,
-) -> Result<(), AppError> {
+pub(super) fn run_config_dump<W: Write>(cfg: &ResolvedConfig, out: &mut W) -> Result<(), AppError> {
     let mut text = cfg
         .to_textproto()
         .map_err(|err| AppError::SerializeTextproto(err.to_string()))?;

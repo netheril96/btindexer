@@ -24,8 +24,8 @@ use bt_search::{
     SearchIndexWriter, SearchIndexerHandle, SearchIndexerTask, SqliteSourceFactory,
 };
 use bt_store::{
-    BackfillCancellation, BackfillOutcome, DerivedPrewarmConfig, PrewarmCancellation, PrewarmReport,
-    ReadOnlyLookupStore, StoreError, TorrentStore,
+    BackfillCancellation, BackfillOutcome, DerivedPrewarmConfig, PrewarmCancellation,
+    PrewarmReport, ReadOnlyLookupStore, StoreError, TorrentStore,
 };
 use tokio::sync::watch;
 
@@ -226,12 +226,9 @@ async fn run_serve_search_only(
     signals: ShutdownSignal,
 ) -> Result<(), AppError> {
     drive_shutdown_signal(signals, |sig_rx| {
-        run_serve_search_only_with_shutdown(
-            cfg,
-            bound,
-            web_ui_dir,
-            async move { sig_rx.await.unwrap_or("SIGINT") },
-        )
+        run_serve_search_only_with_shutdown(cfg, bound, web_ui_dir, async move {
+            sig_rx.await.unwrap_or("SIGINT")
+        })
     })
     .await
 }

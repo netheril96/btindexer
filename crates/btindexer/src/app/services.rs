@@ -311,7 +311,9 @@ impl StatsService for LiveStatsService {
 
             let crawler_snap = crawler_metrics
                 .get()
-                .map_or_else(CrawlerMetricsSnapshot::default, |metrics| metrics.snapshot());
+                .map_or_else(CrawlerMetricsSnapshot::default, |metrics| {
+                    metrics.snapshot()
+                });
 
             Ok(StatsDto {
                 mode: ServerMode::Daemon,

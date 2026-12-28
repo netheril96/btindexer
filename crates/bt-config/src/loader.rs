@@ -672,27 +672,43 @@ mod tests {
     #[test]
     fn default_config_candidates_respects_absolute_xdg_home_and_system_fallback() {
         let sys = PathBuf::from(SYSTEM_CONFIG_PATH);
+        #[cfg(windows)]
+        let (xdg_space, xdg_plain, home_abs, custom_sys_raw) = (
+            r"C:\tmp\xdg config",
+            r"C:\tmp\xdg",
+            r"C:\Users\alice",
+            r"C:\opt\btindexer\btindexer.textproto",
+        );
+        #[cfg(not(windows))]
+        let (xdg_space, xdg_plain, home_abs, custom_sys_raw) = (
+            "/tmp/xdg config",
+            "/tmp/xdg",
+            "/home/alice",
+            "/opt/btindexer/btindexer.textproto",
+        );
+
+        let expected_xdg_space = Path::new(xdg_space)
+            .join("btindexer")
+            .join(DEFAULT_CONFIG_FILENAME);
+        let expected_xdg_plain = Path::new(xdg_plain)
+            .join("btindexer")
+            .join(DEFAULT_CONFIG_FILENAME);
+        let expected_home = Path::new(home_abs)
+            .join(".config")
+            .join("btindexer")
+            .join(DEFAULT_CONFIG_FILENAME);
 
         // 1. Absolute XDG takes precedence over absolute HOME.
         assert_eq!(
-            default_config_candidates(
-                Some(OsStr::new("/tmp/xdg config")),
-                Some(OsStr::new("/home/alice")),
-            ),
-            vec![
-                PathBuf::from("/tmp/xdg config/btindexer/btindexer.textproto"),
-                sys.clone(),
-            ]
+            default_config_candidates(Some(OsStr::new(xdg_space)), Some(OsStr::new(home_abs))),
+            vec![expected_xdg_space, sys.clone()]
         );
 
         // 2. Relative or empty XDG falls back to absolute HOME.
         for bad_xdg in [None, Some(OsStr::new("")), Some(OsStr::new("relative/xdg"))] {
             assert_eq!(
-                default_config_candidates(bad_xdg, Some(OsStr::new("/home/alice"))),
-                vec![
-                    PathBuf::from("/home/alice/.config/btindexer/btindexer.textproto"),
-                    sys.clone(),
-                ]
+                default_config_candidates(bad_xdg, Some(OsStr::new(home_abs))),
+                vec![expected_home.clone(), sys.clone()]
             );
         }
 
@@ -707,25 +723,22 @@ mod tests {
 
         // 4. `default_config_candidates_with_system` supports custom and omitted system paths,
         // and matches `default_config_candidates` when passed `SYSTEM_CONFIG_PATH`.
-        let custom_sys = Path::new("/opt/btindexer/btindexer.textproto");
+        let custom_sys = Path::new(custom_sys_raw);
         assert_eq!(
             default_config_candidates_with_system(
-                Some(OsStr::new("/tmp/xdg")),
-                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new(xdg_plain)),
+                Some(OsStr::new(home_abs)),
                 Some(custom_sys),
             ),
-            vec![
-                PathBuf::from("/tmp/xdg/btindexer/btindexer.textproto"),
-                custom_sys.to_path_buf(),
-            ]
+            vec![expected_xdg_plain.clone(), custom_sys.to_path_buf()]
         );
         assert_eq!(
             default_config_candidates_with_system(
-                Some(OsStr::new("/tmp/xdg")),
-                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new(xdg_plain)),
+                Some(OsStr::new(home_abs)),
                 None,
             ),
-            vec![PathBuf::from("/tmp/xdg/btindexer/btindexer.textproto")]
+            vec![expected_xdg_plain]
         );
         assert_eq!(
             default_config_candidates_with_system(None, None, None),
@@ -734,10 +747,10 @@ mod tests {
         assert_eq!(
             default_config_candidates_with_system(
                 None,
-                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new(home_abs)),
                 Some(Path::new(SYSTEM_CONFIG_PATH)),
             ),
-            default_config_candidates(None, Some(OsStr::new("/home/alice")))
+            default_config_candidates(None, Some(OsStr::new(home_abs)))
         );
     }
 
@@ -753,7 +766,7 @@ mod tests {
             let p = dir.path().join(name);
             fs::write(
                 &p,
-                format!("storage {{ data_dir: \"{}\" }}\n", data_dir.display()),
+                format!("storage {{ data_dir: {:?} }}\n", data_dir.to_string_lossy()),
             )
             .unwrap();
             p

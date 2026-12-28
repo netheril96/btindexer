@@ -104,8 +104,7 @@ impl CompileCtx<'_> {
             }
             QueryExpr::And(children) => self.compile_and(children, effective_boost, active_field),
             QueryExpr::Or(children) => {
-                let bq =
-                    self.compile_should_boolean(children, effective_boost, active_field)?;
+                let bq = self.compile_should_boolean(children, effective_boost, active_field)?;
                 Ok(Box::new(bq))
             }
             QueryExpr::Any {
@@ -688,14 +687,20 @@ mod tests {
             corpus.search_ids("ANY@2(ubuntu debian arch)"),
             vec![1, 3, 4, 5]
         );
-        assert_eq!(corpus.search_ids("ANY@3(ubuntu debian arch)"), vec![1, 3, 4]);
+        assert_eq!(
+            corpus.search_ids("ANY@3(ubuntu debian arch)"),
+            vec![1, 3, 4]
+        );
 
         // Field-scoped ANY@2.
         assert_eq!(
             corpus.search_ids("name:ANY@2(ubuntu debian arch)"),
             vec![1, 3]
         );
-        assert_eq!(corpus.search_ids("files:ANY@2(ubuntu debian arch)"), vec![4]);
+        assert_eq!(
+            corpus.search_ids("files:ANY@2(ubuntu debian arch)"),
+            vec![4]
+        );
         assert_eq!(
             corpus.search_ids("ANY@2(name:ubuntu files:debian files:fedora)"),
             vec![2, 3, 5]
@@ -811,7 +816,10 @@ mod tests {
 
         // Ranked mode matches expected docs for basic NEAR queries.
         let ranked_abc = corpus.search_ranked("NEAR@1(a b c)", 2.0);
-        assert_eq!(ranked_abc.iter().map(|&(_, id)| id).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(
+            ranked_abc.iter().map(|&(_, id)| id).collect::<Vec<_>>(),
+            vec![2]
+        );
         let ranked_swap_1 = corpus.search_ranked("NEAR@1(a b)", 2.0);
         let mut ids_swap_1: Vec<u64> = ranked_swap_1.iter().map(|&(_, id)| id).collect();
         ids_swap_1.sort_unstable();
@@ -820,10 +828,7 @@ mod tests {
         let mut ids_swap_2: Vec<u64> = ranked_swap_2.iter().map(|&(_, id)| id).collect();
         ids_swap_2.sort_unstable();
         assert_eq!(ids_swap_2, vec![1, 2, 3]);
-        assert_eq!(
-            corpus.search_ranked("NEAR@2(進撃 巨人)", 2.0)[0].1,
-            4
-        );
+        assert_eq!(corpus.search_ranked("NEAR@2(進撃 巨人)", 2.0)[0].1, 4);
         assert_eq!(
             corpus
                 .search_ranked("files:NEAR@20(alpha beta)", 2.0)

@@ -231,9 +231,10 @@ async fn open_source(
     }
 }
 
-fn init_and_load_config(config_path: Option<&Path>) -> Result<bt_config::ResolvedConfig, ImportError> {
-    let (load_outcome, config_source) =
-        load_config_with_env(config_path, &CliEnv::from_process())?;
+fn init_and_load_config(
+    config_path: Option<&Path>,
+) -> Result<bt_config::ResolvedConfig, ImportError> {
+    let (load_outcome, config_source) = load_config_with_env(config_path, &CliEnv::from_process())?;
     let cfg = load_outcome.config;
 
     init_logging(cfg.logging);

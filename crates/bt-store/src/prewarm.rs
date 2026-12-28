@@ -187,15 +187,7 @@ fn prewarm_single_dir(
 
         *files_read += 1;
         let outcome = read_file_within_budget(
-            &path,
-            &mut file,
-            file_len,
-            buf,
-            bytes_read,
-            cfg,
-            cancel,
-            start,
-            now,
+            &path, &mut file, file_len, buf, bytes_read, cfg, cancel, start, now,
         );
         match outcome {
             FileReadOutcome::Eof => {}
@@ -886,11 +878,7 @@ mod tests {
         let tmp = TempDir::new().expect("tempdir");
         let missing = tmp.path().join("does_not_exist");
         let unicode_dir = tmp.path().join("keyspace 目录 with spaces");
-        write_bytes(
-            &unicode_dir.join("sub dir/データ file 🦀.sst"),
-            128,
-            0x42,
-        );
+        write_bytes(&unicode_dir.join("sub dir/データ file 🦀.sst"), 128, 0x42);
 
         let cancel = PrewarmCancellation::new();
         let report = prewarm_dirs_sequential_with_clock(
@@ -914,8 +902,7 @@ mod tests {
         write_bytes(&readable, 64, 1);
         write_bytes(&unreadable, 64, 2);
 
-        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000))
-            .expect("chmod 000");
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).expect("chmod 000");
 
         // Non-root guard: root / CAP_DAC_OVERRIDE can still open chmod 000 files.
         if File::open(&unreadable).is_ok() {
@@ -932,12 +919,10 @@ mod tests {
             Instant::now,
         );
 
-        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644))
-            .expect("restore perms");
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644)).expect("restore perms");
 
         assert_eq!(report.outcome, PrewarmOutcome::StoppedOnError);
         assert_eq!(report.files_read, 1);
         assert_eq!(report.bytes_read, 64);
     }
 }
-

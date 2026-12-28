@@ -508,14 +508,32 @@ mod tests {
     #[test]
     fn lexical_normalize_and_is_same_or_descendant_behave_consistently() {
         assert_eq!(lexical_normalize(Path::new("")), PathBuf::from("."));
-        assert_eq!(lexical_normalize(Path::new("./a/b/../c")), PathBuf::from("a/c"));
-        assert_eq!(lexical_normalize(Path::new("/a/b/../../..")), PathBuf::from("/"));
-        assert_eq!(lexical_normalize(Path::new("a/../../b")), PathBuf::from("../b"));
+        assert_eq!(
+            lexical_normalize(Path::new("./a/b/../c")),
+            PathBuf::from("a/c")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("/a/b/../../..")),
+            PathBuf::from("/")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("a/../../b")),
+            PathBuf::from("../b")
+        );
 
         assert!(is_same_or_descendant(Path::new("/a/b"), Path::new("/a/b")));
-        assert!(is_same_or_descendant(Path::new("/a/b/c"), Path::new("/a/b")));
-        assert!(!is_same_or_descendant(Path::new("/a/bc"), Path::new("/a/b")));
-        assert!(!is_same_or_descendant(Path::new("/a/b"), Path::new("/a/bc")));
+        assert!(is_same_or_descendant(
+            Path::new("/a/b/c"),
+            Path::new("/a/b")
+        ));
+        assert!(!is_same_or_descendant(
+            Path::new("/a/bc"),
+            Path::new("/a/b")
+        ));
+        assert!(!is_same_or_descendant(
+            Path::new("/a/b"),
+            Path::new("/a/bc")
+        ));
         assert!(!is_same_or_descendant(Path::new(""), Path::new("/")));
         assert!(!is_same_or_descendant(Path::new("/"), Path::new("")));
         assert!(is_same_or_descendant(
@@ -526,7 +544,10 @@ mod tests {
 
     #[test]
     fn normalize_parent_dir_maps_bare_filenames_to_dot() {
-        assert_eq!(normalize_parent_dir(Path::new("dht_nodes.pb")), Path::new("."));
+        assert_eq!(
+            normalize_parent_dir(Path::new("dht_nodes.pb")),
+            Path::new(".")
+        );
         assert_eq!(
             normalize_parent_dir(Path::new("./dht_nodes.pb")),
             Path::new(".")
@@ -746,13 +767,17 @@ mod tests {
         ));
 
         drop(lock);
-        let reacquired = DirAdvisoryLock::acquire_for_dir(&target_dir).expect("reacquire after drop");
+        let reacquired =
+            DirAdvisoryLock::acquire_for_dir(&target_dir).expect("reacquire after drop");
         drop(reacquired);
 
         let deep_target = tmp.path().join("nested/deep/derived");
         let deep_lock =
             DirAdvisoryLock::acquire_for_dir(&deep_target).expect("acquire creates nested parents");
-        assert_eq!(deep_lock.path(), tmp.path().join("nested/deep/derived.lock"));
+        assert_eq!(
+            deep_lock.path(),
+            tmp.path().join("nested/deep/derived.lock")
+        );
         assert!(deep_lock.path().exists());
         drop(deep_lock);
     }

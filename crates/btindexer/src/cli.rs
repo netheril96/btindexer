@@ -553,11 +553,7 @@ mod tests {
         args
     }
 
-    fn expected_search_cmd(
-        query: &str,
-        limit: Option<usize>,
-        mode: SearchModeArg,
-    ) -> Command {
+    fn expected_search_cmd(query: &str, limit: Option<usize>, mode: SearchModeArg) -> Command {
         Command::Search {
             query: query.to_owned(),
             include_files: false,

@@ -98,7 +98,8 @@ impl UdsApiClient {
         match status {
             StatusCode::OK => deserialize_strict_dto(&body, &path).map(Some),
             StatusCode::NOT_FOUND => {
-                let _: ApiErrorDto = deserialize_strict_dto(&body, &format!("404 error from {path}"))?;
+                let _: ApiErrorDto =
+                    deserialize_strict_dto(&body, &format!("404 error from {path}"))?;
                 Ok(None)
             }
             other => Err(E2eError::Http(format!(
@@ -363,19 +364,14 @@ where
         .map_err(|err| E2eError::Http(format!("invalid {context} JSON: {err}")))?;
     let dto: T = serde_json::from_value(raw.clone())
         .map_err(|err| E2eError::Http(format!("invalid {context} DTO: {err}")))?;
-    let canonical = serde_json::to_value(&dto).map_err(|err| {
-        E2eError::Http(format!("failed to re-serialize {context} DTO: {err}"))
-    })?;
+    let canonical = serde_json::to_value(&dto)
+        .map_err(|err| E2eError::Http(format!("failed to re-serialize {context} DTO: {err}")))?;
     assert_no_unknown_json_fields(&raw, &canonical, "")
         .map_err(|err| E2eError::Http(format!("{context} schema mismatch: {err}")))?;
     Ok(dto)
 }
 
-fn assert_no_unknown_json_fields(
-    raw: &Value,
-    canonical: &Value,
-    path: &str,
-) -> Result<(), String> {
+fn assert_no_unknown_json_fields(raw: &Value, canonical: &Value, path: &str) -> Result<(), String> {
     match (raw, canonical) {
         (Value::Object(raw_map), Value::Object(canonical_map)) => {
             for (key, raw_val) in raw_map {
@@ -423,8 +419,7 @@ fn parse_ndjson_line(line: &[u8]) -> Result<TorrentDto, E2eError> {
     match deserialize_strict_dto::<TorrentDto>(line, "NDJSON torrent line") {
         Ok(dto) => Ok(dto),
         Err(err) => {
-            if let Ok(api_err) =
-                deserialize_strict_dto::<ApiErrorDto>(line, "NDJSON stream error")
+            if let Ok(api_err) = deserialize_strict_dto::<ApiErrorDto>(line, "NDJSON stream error")
             {
                 return Err(E2eError::Http(format!(
                     "NDJSON stream emitted error '{}': {}",
@@ -976,11 +971,9 @@ mod tests {
         assert_eq!(stats.mode, ServerMode::Daemon);
 
         // Top-level unknown field
-        let err = deserialize_strict_dto::<HealthDto>(
-            br#"{"status":"ok","extra_top":true}"#,
-            "/healthz",
-        )
-        .unwrap_err();
+        let err =
+            deserialize_strict_dto::<HealthDto>(br#"{"status":"ok","extra_top":true}"#, "/healthz")
+                .unwrap_err();
         assert!(
             matches!(&err, E2eError::Http(msg) if msg.contains("extra_top")),
             "expected extra_top path in error, got {err:?}"

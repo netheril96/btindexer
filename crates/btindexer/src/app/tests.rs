@@ -26,7 +26,9 @@ use tempfile::TempDir;
 use tokio::sync::watch;
 
 use crate::api::{HealthService, LookupService, StatsService};
-use crate::cli::{Cli, Command, ConfigCommand, LookupHash, OutputFormat, SearchFormat, SearchModeArg};
+use crate::cli::{
+    Cli, Command, ConfigCommand, LookupHash, OutputFormat, SearchFormat, SearchModeArg,
+};
 use crate::dto::{ServerMode, StatsDto, TorrentDto};
 use crate::error::{AppError, LookupError};
 use crate::server::ApiServer;
@@ -58,12 +60,16 @@ impl Write for BrokenPipeWriter {
     }
 }
 
+fn textproto_path(path: &Path) -> String {
+    format!("{:?}", path.to_string_lossy())
+}
+
 fn write_test_config(dir: &TempDir, disable_api: bool) -> PathBuf {
     let data_dir = dir.path().join("data");
     let cfg_path = dir.path().join("btindexer.textproto");
     let content = format!(
-        "storage {{\n  data_dir: \"{}\"\n}}\napi {{\n  disable_api: {}\n}}\n",
-        data_dir.display(),
+        "storage {{\n  data_dir: {}\n}}\napi {{\n  disable_api: {}\n}}\n",
+        textproto_path(&data_dir),
         disable_api
     );
     std::fs::write(&cfg_path, content).expect("write config");
@@ -365,8 +371,8 @@ fn daemon_cfg_text(
     disable_persistence: bool,
 ) -> String {
     format!(
-        "storage {{\n  data_dir: \"{}\"\n}}\ndht {{\n  disable_ipv6: true\n  listen_ipv4: \"127.0.0.1:{}\"\n  disable_default_bootstrap_nodes: true\n  bootstrap_nodes: [\"{}\"]\n  disable_node_persistence: {}\n}}\napi {{\n  disable_api: true\n}}\n",
-        data_dir.display(),
+        "storage {{\n  data_dir: {}\n}}\ndht {{\n  disable_ipv6: true\n  listen_ipv4: \"127.0.0.1:{}\"\n  disable_default_bootstrap_nodes: true\n  bootstrap_nodes: [\"{}\"]\n  disable_node_persistence: {}\n}}\napi {{\n  disable_api: true\n}}\n",
+        textproto_path(data_dir),
         dht_port,
         bootstrap_addr,
         disable_persistence
@@ -376,8 +382,7 @@ fn daemon_cfg_text(
 #[tokio::test]
 async fn daemon_warm_start_seeds_from_persisted_nodes_and_saves_on_shutdown() {
     use bt_protocol::dht_nodes_proto::{
-        PersistedBep51Support, PersistedNodeEntry, PersistedNodeSnapshot,
-        decode_persisted_nodes,
+        PersistedBep51Support, PersistedNodeEntry, PersistedNodeSnapshot, decode_persisted_nodes,
     };
     use bt_protocol::id::NodeId;
     use bt_protocol::krpc::{
@@ -600,8 +605,8 @@ async fn daemon_harvests_inbound_get_peers_and_queries_routing_table() {
 
     let dht_port = alloc_free_v4_port();
     let cfg_text = format!(
-        "storage {{\n  data_dir: \"{}\"\n}}\ndht {{\n  disable_ipv6: true\n  listen_ipv4: \"127.0.0.1:{}\"\n  disable_default_bootstrap_nodes: true\n  bootstrap_nodes: [\"{}\"]\n  disable_node_persistence: false\n  outbound_per_ip_limit {{ rps: 100.0 burst: 100 }}\n}}\ncrawler {{\n  triage_batch_wait_ms: 10\n}}\napi {{\n  disable_api: true\n}}\n",
-        data_dir.display(),
+        "storage {{\n  data_dir: {}\n}}\ndht {{\n  disable_ipv6: true\n  listen_ipv4: \"127.0.0.1:{}\"\n  disable_default_bootstrap_nodes: true\n  bootstrap_nodes: [\"{}\"]\n  disable_node_persistence: false\n  outbound_per_ip_limit {{ rps: 100.0 burst: 100 }}\n}}\ncrawler {{\n  triage_batch_wait_ms: 10\n}}\napi {{\n  disable_api: true\n}}\n",
+        textproto_path(&data_dir),
         dht_port,
         boot_addr,
     );
@@ -686,13 +691,9 @@ async fn daemon_corrupt_persisted_nodes_fails_open_with_warn_and_shuts_down_clea
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
 
-    run_serve_daemon_with_shutdown(
-        cfg,
-        DerivedPrewarmPolicy::Skip,
-        None,
-        None,
-        async { "SIGTERM" },
-    )
+    run_serve_daemon_with_shutdown(cfg, DerivedPrewarmPolicy::Skip, None, None, async {
+        "SIGTERM"
+    })
     .await
     .expect("corrupt dht_nodes.pb must fail open");
     drop(silent_boot);
@@ -742,13 +743,9 @@ async fn daemon_empty_shutdown_preserves_existing_non_empty_persisted_nodes() {
     .expect("config")
     .config;
 
-    run_serve_daemon_with_shutdown(
-        cfg,
-        DerivedPrewarmPolicy::Skip,
-        None,
-        None,
-        async { "SIGTERM" },
-    )
+    run_serve_daemon_with_shutdown(cfg, DerivedPrewarmPolicy::Skip, None, None, async {
+        "SIGTERM"
+    })
     .await
     .expect("clean shutdown");
     drop(silent_boot);
@@ -773,13 +770,9 @@ async fn daemon_disable_node_persistence_neither_reads_nor_writes() {
     ))
     .expect("config")
     .config;
-    run_serve_daemon_with_shutdown(
-        cfg.clone(),
-        DerivedPrewarmPolicy::Skip,
-        None,
-        None,
-        async { "SIGTERM" },
-    )
+    run_serve_daemon_with_shutdown(cfg.clone(), DerivedPrewarmPolicy::Skip, None, None, async {
+        "SIGTERM"
+    })
     .await
     .expect("clean shutdown");
     assert!(!persisted_path.exists());
@@ -787,13 +780,9 @@ async fn daemon_disable_node_persistence_neither_reads_nor_writes() {
     // 2. Existing sentinel file is neither loaded nor overwritten
     let sentinel = b"disabled-persistence-sentinel";
     std::fs::write(&persisted_path, sentinel).expect("write sentinel");
-    run_serve_daemon_with_shutdown(
-        cfg,
-        DerivedPrewarmPolicy::Skip,
-        None,
-        None,
-        async { "SIGTERM" },
-    )
+    run_serve_daemon_with_shutdown(cfg, DerivedPrewarmPolicy::Skip, None, None, async {
+        "SIGTERM"
+    })
     .await
     .expect("clean shutdown");
     assert_eq!(std::fs::read(&persisted_path).expect("read"), sentinel);
@@ -806,8 +795,8 @@ async fn serve_search_only_leaves_persisted_nodes_untouched() {
     let data_dir = dir.path().join("data");
     let cfg_path = dir.path().join("btindexer.textproto");
     let content = format!(
-        "storage {{\n  data_dir: \"{}\"\n}}\napi {{\n  listen_addr: \"127.0.0.1:0\"\n}}\n",
-        data_dir.display(),
+        "storage {{\n  data_dir: {}\n}}\napi {{\n  listen_addr: \"127.0.0.1:0\"\n}}\n",
+        textproto_path(&data_dir),
     );
     std::fs::write(&cfg_path, content).expect("write config");
     let _ = populate_single_torrent(&cfg_path);
@@ -846,8 +835,8 @@ async fn serve_logs_effective_host_resources_while_config_dump_stays_silent_on_i
     let data_dir = dir.path().join("data");
     let cfg_path = dir.path().join("btindexer.textproto");
     let content = format!(
-        "storage {{\n  data_dir: \"{}\"\n}}\napi {{\n  listen_addr: \"127.0.0.1:0\"\n}}\n",
-        data_dir.display(),
+        "storage {{\n  data_dir: {}\n}}\napi {{\n  listen_addr: \"127.0.0.1:0\"\n}}\n",
+        textproto_path(&data_dir),
     );
     std::fs::write(&cfg_path, content).expect("write config");
 
@@ -1090,7 +1079,7 @@ fn write_data_dir_cfg(path: &Path, data_dir: &Path) {
     }
     std::fs::write(
         path,
-        format!("storage {{ data_dir: \"{}\" }}\n", data_dir.display()),
+        format!("storage {{ data_dir: {} }}\n", textproto_path(data_dir)),
     )
     .expect("write config");
 }
@@ -1447,9 +1436,9 @@ async fn online_search_stats_lookup_and_broken_pipe_against_live_api_server() {
     std::fs::write(
         &cfg_path,
         format!(
-            "storage {{\n  data_dir: \"{}\"\n}}\napi {{\n  listen_unix: \"{}\"\n}}\n",
-            dir.path().join("data").display(),
-            sock_path.display()
+            "storage {{\n  data_dir: {}\n}}\napi {{\n  listen_unix: {}\n}}\n",
+            textproto_path(&dir.path().join("data")),
+            textproto_path(&sock_path)
         ),
     )
     .expect("write cfg");
@@ -1486,9 +1475,8 @@ async fn online_search_stats_lookup_and_broken_pipe_against_live_api_server() {
     });
 
     let [search_cmd, stats_cmd, lookup_cmd] = online_query_commands(&v1.to_string(), false);
-    let hit: TorrentDto =
-        serde_json::from_slice(&run_with_empty_env(&cfg_path, search_cmd).await)
-            .expect("search json");
+    let hit: TorrentDto = serde_json::from_slice(&run_with_empty_env(&cfg_path, search_cmd).await)
+        .expect("search json");
     assert_eq!(hit.name, "Ubuntu 24.04");
 
     let stats_dto: StatsDto =
@@ -1583,8 +1571,8 @@ async fn offline_search_and_rebuild_when_search_index_disabled() {
     std::fs::write(
         &disabled_cfg,
         format!(
-            "storage {{\n  data_dir: \"{}\"\n}}\napi {{\n  disable_api: true\n}}\nsearch {{\n  disable_search_index: true\n}}\n",
-            data_dir.display(),
+            "storage {{\n  data_dir: {}\n}}\napi {{\n  disable_api: true\n}}\nsearch {{\n  disable_search_index: true\n}}\n",
+            textproto_path(&data_dir),
         ),
     )
     .expect("write disabled cfg");
@@ -1784,8 +1772,8 @@ async fn daemon_with_disabled_api_fails_fast_when_search_index_locked_and_indexe
     std::fs::write(
         &cfg_path,
         format!(
-            "storage {{\n  data_dir: \"{}\"\n}}\ndht {{\n  disable_ipv6: true\n  listen_ipv4: \"127.0.0.1:{}\"\n  disable_default_bootstrap_nodes: true\n  bootstrap_nodes: [\"{}\"]\n  disable_node_persistence: true\n}}\nsearch {{\n  commit_interval_secs: 1\n}}\napi {{\n  listen_addr: \"127.0.0.1:0\"\n}}\n",
-            data_dir.display(),
+            "storage {{\n  data_dir: {}\n}}\ndht {{\n  disable_ipv6: true\n  listen_ipv4: \"127.0.0.1:{}\"\n  disable_default_bootstrap_nodes: true\n  bootstrap_nodes: [\"{}\"]\n  disable_node_persistence: true\n}}\nsearch {{\n  commit_interval_secs: 1\n}}\napi {{\n  listen_addr: \"127.0.0.1:0\"\n}}\n",
+            textproto_path(&data_dir),
             alloc_free_v4_port(),
             boot_addr,
         ),
@@ -1802,20 +1790,16 @@ async fn daemon_with_disabled_api_fails_fast_when_search_index_locked_and_indexe
 
     // 1. Even with api.disable_api == true, daemon open_or_create fails fast on locked search index
     //    BEFORE binding DHT sockets.
-    let held_lock =
-        SearchIndexWriter::open_or_create(&cfg.storage.search_index_dir, search_cfg, 1)
-            .expect("acquire search lock");
+    let held_lock = SearchIndexWriter::open_or_create(&cfg.storage.search_index_dir, search_cfg, 1)
+        .expect("acquire search lock");
     let mut no_api_cfg = cfg.clone();
     no_api_cfg.api = ApiConfigResolved::Disabled;
-    let lock_err = run_serve_daemon_with_shutdown(
-        no_api_cfg,
-        DerivedPrewarmPolicy::Skip,
-        None,
-        None,
-        async { "SIGTERM" },
-    )
-    .await
-    .expect_err("daemon must fail fast on locked search index even when API is disabled");
+    let lock_err =
+        run_serve_daemon_with_shutdown(no_api_cfg, DerivedPrewarmPolicy::Skip, None, None, async {
+            "SIGTERM"
+        })
+        .await
+        .expect_err("daemon must fail fast on locked search index even when API is disabled");
     assert!(matches!(
         lock_err,
         AppError::Search(SearchError::IndexLocked(_))
@@ -1826,8 +1810,11 @@ async fn daemon_with_disabled_api_fails_fast_when_search_index_locked_and_indexe
     //    and releases search index writer lock cleanly on shutdown.
     let web_ui_dir = dir.path().join("webui");
     std::fs::create_dir_all(&web_ui_dir).expect("mkdir webui");
-    std::fs::write(web_ui_dir.join("index.html"), "<!doctype html><h1>daemon UI</h1>")
-        .expect("write index.html");
+    std::fs::write(
+        web_ui_dir.join("index.html"),
+        "<!doctype html><h1>daemon UI</h1>",
+    )
+    .expect("write index.html");
     let protected = bt_config::collect_protected_runtime_paths(&cfg.storage, &cfg.dht, &cfg.api);
     let verified_ui = VerifiedWebUiDir::open_existing(&web_ui_dir, &protected, dir.path())
         .expect("verify daemon webui");
@@ -1871,7 +1858,10 @@ async fn daemon_with_disabled_api_fails_fast_when_search_index_locked_and_indexe
 
     // Confirm daemon-mode HTTP server also serves the verified static WebUI on GET /.
     let raw = tcp_http_get(tcp_addr, "/").await.expect("GET /");
-    assert!(raw.starts_with("HTTP/1.1 200 OK"), "unexpected GET /:\n{raw}");
+    assert!(
+        raw.starts_with("HTTP/1.1 200 OK"),
+        "unexpected GET /:\n{raw}"
+    );
     assert!(raw.contains("<h1>daemon UI</h1>"), "missing body:\n{raw}");
 
     let _ = stop_tx.send(());
@@ -1931,7 +1921,12 @@ fn resolve_web_ui_dir_enforces_precedence_api_enabled_validation_and_overlap() {
     }
 
     // 5. CLI overlapping storage.data_dir or api.listen_unix -> AppError::Usage (exit 2).
-    for overlap in ["/srv/bt/data", "/srv/bt/data/ui", "/run/bt/api.sock", "/run/bt"] {
+    for overlap in [
+        "/srv/bt/data",
+        "/srv/bt/data/ui",
+        "/run/bt/api.sock",
+        "/run/bt",
+    ] {
         let err = resolve_web_ui_dir(Some(Path::new(overlap)), &base)
             .expect_err("overlapping CLI path must fail");
         assert!(matches!(err, AppError::Usage(_)), "overlap={overlap}");
@@ -1999,7 +1994,10 @@ async fn live_and_read_only_lookup_services_support_lookup_by_id_and_cancellatio
     let decisions = store
         .triage_batch(&[v1.to_dht_hash()], now)
         .expect("triage_batch");
-    assert_eq!(decisions, vec![(v1.to_dht_hash(), TriageDecision::SkipKnown(id))]);
+    assert_eq!(
+        decisions,
+        vec![(v1.to_dht_hash(), TriageDecision::SkipKnown(id))]
+    );
     assert_eq!(store.stats().expect("stats").dirty_stats_entries, 1);
 
     let live_store = Arc::new(store);
@@ -2016,7 +2014,13 @@ async fn live_and_read_only_lookup_services_support_lookup_by_id_and_cancellatio
     let live_stats = live_found.stats.expect("merged live stats");
     assert_eq!(live_stats.passive_hits_total, 1);
     assert!(live_stats.recent_activity_milli > 0);
-    assert!(live_lookup.lookup_by_id(missing_id).await.expect("missing").is_none());
+    assert!(
+        live_lookup
+            .lookup_by_id(missing_id)
+            .await
+            .expect("missing")
+            .is_none()
+    );
 
     live_store.sync().expect("sync store");
     drop(live_lookup);
@@ -2038,7 +2042,13 @@ async fn live_and_read_only_lookup_services_support_lookup_by_id_and_cancellatio
     assert_eq!(ro_found.torrent.id, id);
     assert_eq!(ro_found.torrent.files.len(), 2);
     assert!(ro_found.stats.is_some());
-    assert!(ro_lookup.lookup_by_id(missing_id).await.expect("missing").is_none());
+    assert!(
+        ro_lookup
+            .lookup_by_id(missing_id)
+            .await
+            .expect("missing")
+            .is_none()
+    );
 
     let _ = shutdown_tx.send(true);
     assert!(matches!(
@@ -2054,10 +2064,7 @@ fn compute_derived_prewarm_policy_matrix() {
     const GIB: u64 = 1024 * 1024 * 1024;
     const MIB: u64 = 1024 * 1024;
 
-    let mut storage = load_from_str("")
-        .expect("default config")
-        .config
-        .storage;
+    let mut storage = load_from_str("").expect("default config").config.storage;
     storage.triage_cache.memory_size = MemorySizeMb::new(128, "triage_mb").expect("valid");
     storage.fjall.cache_size = MemorySizeMb::new(256, "fjall_mb").expect("valid");
     let fixed_reserved = 128 * MIB + 256 * MIB + GIB;
@@ -2332,7 +2339,7 @@ fn assert_store_and_search_locks_released(cfg: &bt_config::ResolvedConfig) {
 
 #[tokio::test]
 async fn daemon_mid_prewarm_sigterm_cancels_prewarm_releases_locks_preserves_dht_nodes_and_skips_crawler()
-{
+ {
     use std::num::NonZeroU64;
     use std::sync::atomic::{AtomicBool, Ordering};
 

@@ -688,7 +688,10 @@ fn encode_file_spill<W: Write>(
     Ok(())
 }
 
-fn open_spill_reader(path: &Path, expected_kind: SpillKind) -> Result<BufReader<File>, ImportError> {
+fn open_spill_reader(
+    path: &Path,
+    expected_kind: SpillKind,
+) -> Result<BufReader<File>, ImportError> {
     let file = File::open(path)?;
     let mut reader = BufReader::with_capacity(SPILL_IO_BUFFER_BYTES, file);
     let mut header = [0u8; SPILL_HEADER_LEN];

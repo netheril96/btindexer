@@ -741,7 +741,10 @@ mod tests {
         let data_dir = root.join(data_dir_name);
         std::fs::write(
             &path,
-            format!("storage {{\n  data_dir: {:?}\n}}\n", data_dir.to_string_lossy()),
+            format!(
+                "storage {{\n  data_dir: {:?}\n}}\n",
+                data_dir.to_string_lossy()
+            ),
         )
         .expect("write cfg");
         (path, data_dir)
@@ -753,11 +756,8 @@ mod tests {
         let (explicit_cfg, explicit_data) =
             write_test_cfg(dir.path(), "explicit.textproto", "explicit_data");
         let (env_cfg, env_data) = write_test_cfg(dir.path(), "env.textproto", "env_data");
-        let (xdg_cfg, xdg_data) = write_test_cfg(
-            dir.path(),
-            "xdg/btindexer/btindexer.textproto",
-            "xdg_data",
-        );
+        let (xdg_cfg, xdg_data) =
+            write_test_cfg(dir.path(), "xdg/btindexer/btindexer.textproto", "xdg_data");
         let (home_cfg, home_data) = write_test_cfg(
             dir.path(),
             "home/.config/btindexer/btindexer.textproto",
@@ -783,7 +783,8 @@ mod tests {
         };
 
         // 1. Explicit --config overrides BTINDEXER_CONFIG, XDG, HOME, and system config.
-        let (outcome, src) = load_config_with_env(Some(&explicit_cfg), &full_env).expect("explicit");
+        let (outcome, src) =
+            load_config_with_env(Some(&explicit_cfg), &full_env).expect("explicit");
         assert_eq!(src, ConfigSource::Explicit(explicit_cfg));
         assert_eq!(outcome.config.storage.data_dir, explicit_data);
 
@@ -847,11 +848,8 @@ mod tests {
     #[test]
     fn cli_env_invalid_btindexer_config_fails_fast_and_from_process_sets_system_path() {
         let dir = tempfile::TempDir::new().expect("tempdir");
-        let (xdg_cfg, _) = write_test_cfg(
-            dir.path(),
-            "xdg/btindexer/btindexer.textproto",
-            "xdg_data",
-        );
+        let (xdg_cfg, _) =
+            write_test_cfg(dir.path(), "xdg/btindexer/btindexer.textproto", "xdg_data");
         let bad_cfg = dir.path().join("bad.textproto");
         std::fs::write(&bad_cfg, "unknown_field: 1\n").expect("write bad cfg");
         let xdg_root = xdg_cfg.parent().unwrap().parent().unwrap().to_path_buf();

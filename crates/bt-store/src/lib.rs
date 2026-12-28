@@ -18,9 +18,7 @@ pub use derived::{
     META_KEY_SCHEMA_VERSION,
 };
 pub use error::StoreError;
-pub use prewarm::{
-    DerivedPrewarmConfig, PrewarmCancellation, PrewarmOutcome, PrewarmReport,
-};
+pub use prewarm::{DerivedPrewarmConfig, PrewarmCancellation, PrewarmOutcome, PrewarmReport};
 pub use sqlite::{
     BackfillCancellation, BackfillOutcome, CURRENT_SCHEMA_VERSION, MetadataDbStats, PreparedAppend,
     SqliteMetadataReader, SqliteMetadataStore, WalCheckpointStats,

@@ -92,12 +92,12 @@ impl VerifiedWebUiDir {
                 },
             )
             .map_err(|err| ApiError::WebUiDir {
-                    path: dir.to_path_buf(),
-                    reason: format!(
-                        "failed to canonicalize protected {label} ('{}'): {err}",
-                        protected_path.display()
-                    ),
-                })?;
+                path: dir.to_path_buf(),
+                reason: format!(
+                    "failed to canonicalize protected {label} ('{}'): {err}",
+                    protected_path.display()
+                ),
+            })?;
 
             if bt_config::is_same_or_descendant(&canonical_protected, &canonical_dir)
                 || bt_config::is_same_or_descendant(&canonical_dir, &canonical_protected)
@@ -359,11 +359,7 @@ mod tests {
         symlink(Path::new("cyc_b/x"), &cyc_a).expect("cyc_a");
         symlink(Path::new("cyc_a/y"), &cyc_b).expect("cyc_b");
         assert!(matches!(
-            VerifiedWebUiDir::open_existing(
-                &web_ui,
-                &[("storage.data_dir", cyc_a)],
-                cwd,
-            ),
+            VerifiedWebUiDir::open_existing(&web_ui, &[("storage.data_dir", cyc_a)], cwd,),
             Err(ApiError::WebUiDir { .. })
         ));
 
@@ -373,11 +369,7 @@ mod tests {
         symlink(&loop_b, &loop_a).expect("loop_a");
         symlink(&loop_a, &loop_b).expect("loop_b");
         assert!(matches!(
-            VerifiedWebUiDir::open_existing(
-                &web_ui,
-                &[("storage.data_dir", loop_a)],
-                cwd,
-            ),
+            VerifiedWebUiDir::open_existing(&web_ui, &[("storage.data_dir", loop_a)], cwd,),
             Err(ApiError::WebUiDir { .. })
         ));
 
@@ -439,7 +431,10 @@ mod tests {
             )],
             rel_dot,
         );
-        assert!(ok.is_ok(), "relative ./path under cwd '.' should resolve: {ok:?}");
+        assert!(
+            ok.is_ok(),
+            "relative ./path under cwd '.' should resolve: {ok:?}"
+        );
 
         // Relative `dir` and relative non-existent `protected_path` with `cwd = Path::new(".")`
         let canon_cwd = fs::canonicalize(rel_dot).expect("canon cwd");

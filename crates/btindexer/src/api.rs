@@ -191,9 +191,8 @@ fn classify_request_path(path: &str) -> (bool, bool, bool) {
     }
     let last_segment = path.rsplit('/').next().unwrap_or("");
     let ext = last_segment.rsplit_once('.').map(|(_, ext)| ext);
-    let implies_html = ext.is_some_and(|e| {
-        e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm")
-    });
+    let implies_html =
+        ext.is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
     let implies_svg = ext.is_some_and(|e| e.eq_ignore_ascii_case("svg"));
     (is_assets_path, implies_html, implies_svg)
 }
@@ -1392,14 +1391,18 @@ mod tests {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let web_ui = tmp.path().join("webui");
         std::fs::create_dir_all(web_ui.join("assets")).expect("create assets");
-        std::fs::write(web_ui.join("index.html"), "<!doctype html><title>UI</title>")
-            .expect("index.html");
-        std::fs::write(web_ui.join("favicon.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\"/>")
-            .expect("favicon.svg");
-        std::fs::write(web_ui.join("assets/app-abc123.js"), "console.log('ok');")
-            .expect("app.js");
-        std::fs::write(web_ui.join("assets/sneaky.html"), "<h1>sneaky</h1>")
-            .expect("sneaky.html");
+        std::fs::write(
+            web_ui.join("index.html"),
+            "<!doctype html><title>UI</title>",
+        )
+        .expect("index.html");
+        std::fs::write(
+            web_ui.join("favicon.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+        )
+        .expect("favicon.svg");
+        std::fs::write(web_ui.join("assets/app-abc123.js"), "console.log('ok');").expect("app.js");
+        std::fs::write(web_ui.join("assets/sneaky.html"), "<h1>sneaky</h1>").expect("sneaky.html");
 
         let verified =
             VerifiedWebUiDir::open_existing(&web_ui, &[], tmp.path()).expect("verified webui");
@@ -1530,13 +1533,19 @@ mod tests {
         for uri in ["/../secret.txt", "/%2e%2e/secret.txt"] {
             let resp = send_get(router(), uri).await;
             assert!(
-                matches!(resp.status(), StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND),
+                matches!(
+                    resp.status(),
+                    StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
+                ),
                 "unexpected status for traversal {uri}: {}",
                 resp.status()
             );
             assert_security_headers(&resp);
             let body = response_text(resp).await;
-            assert!(!body.contains("top-secret"), "traversal leaked secret on {uri}");
+            assert!(
+                !body.contains("top-secret"),
+                "traversal leaked secret on {uri}"
+            );
         }
 
         // web_ui_dir: None -> GET / returns JSON 404 ApiErrorDto
@@ -1557,10 +1566,8 @@ mod tests {
         std::fs::create_dir_all(web_ui.join("assets")).expect("create assets");
         std::fs::write(web_ui.join("index.html"), "<!doctype html><h1>root</h1>")
             .expect("index.html");
-        std::fs::write(web_ui.join("assets/app-abc123.js"), "console.log('ok');")
-            .expect("app.js");
-        std::fs::write(web_ui.join("assets/sneaky.html"), "<h1>sneaky</h1>")
-            .expect("sneaky.html");
+        std::fs::write(web_ui.join("assets/app-abc123.js"), "console.log('ok');").expect("app.js");
+        std::fs::write(web_ui.join("assets/sneaky.html"), "<h1>sneaky</h1>").expect("sneaky.html");
         std::fs::write(
             web_ui.join("assets/icon.svg"),
             "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
@@ -1599,7 +1606,10 @@ mod tests {
         let (_, js_304) = send_304("/assets/app-abc123.js").await;
         assert_eq!(js_304.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(
-            js_304.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            js_304
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
             Some("public, max-age=31536000, immutable")
         );
         assert!(js_304.headers().get(CONTENT_SECURITY_POLICY).is_none());
@@ -1609,7 +1619,10 @@ mod tests {
         assert_eq!(html_304.status(), StatusCode::NOT_MODIFIED);
         assert_security_headers(&html_304);
         assert_eq!(
-            html_304.headers().get(CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()),
+            html_304
+                .headers()
+                .get(CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
             Some(WEB_UI_CSP)
         );
 
@@ -1617,11 +1630,15 @@ mod tests {
         let (svg_200, svg_304) = send_304("/assets/icon.svg").await;
         for resp in [&svg_200, &svg_304] {
             assert_eq!(
-                resp.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+                resp.headers()
+                    .get(CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
                 Some("public, max-age=31536000, immutable")
             );
             assert_eq!(
-                resp.headers().get(CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()),
+                resp.headers()
+                    .get(CONTENT_SECURITY_POLICY)
+                    .and_then(|v| v.to_str().ok()),
                 Some(WEB_UI_CSP)
             );
         }
@@ -1673,7 +1690,10 @@ mod tests {
         assert_eq!(sub_no_slash.status(), StatusCode::TEMPORARY_REDIRECT);
         assert_security_headers(&sub_no_slash);
         assert_eq!(
-            sub_no_slash.headers().get(LOCATION).and_then(|v| v.to_str().ok()),
+            sub_no_slash
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok()),
             Some("/sub/")
         );
 
@@ -1847,11 +1867,7 @@ mod tests {
             ),
         ] {
             let lookup_err = Arc::new(FakeLookup::new(Err(err)));
-            let resp = send_get(
-                build_router(state_for(lookup_err)),
-                "/v1/torrents/by-id/1",
-            )
-            .await;
+            let resp = send_get(build_router(state_for(lookup_err)), "/v1/torrents/by-id/1").await;
             assert_eq!(resp.status(), expected_status);
             assert_security_headers(&resp);
             let body = response_text(resp).await;
@@ -1862,8 +1878,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lookup_by_id_rejects_invalid_ids_and_non_matching_subpaths_and_preserves_hash_route()
-    {
+    async fn lookup_by_id_rejects_invalid_ids_and_non_matching_subpaths_and_preserves_hash_route() {
         for raw_bad in [
             "0",
             "01",
@@ -1881,11 +1896,16 @@ mod tests {
                 Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
                 Arc::new(FakeHealth { healthy: true }),
             );
-            let resp = send_get(build_router(state), &format!("/v1/torrents/by-id/{raw_bad}"))
-                .await;
+            let resp = send_get(
+                build_router(state),
+                &format!("/v1/torrents/by-id/{raw_bad}"),
+            )
+            .await;
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "bad={raw_bad}");
             assert_eq!(
-                resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+                resp.headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
                 Some("application/json")
             );
             assert_security_headers(&resp);
@@ -1955,8 +1975,11 @@ mod tests {
             Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
             Arc::new(FakeHealth { healthy: true }),
         );
-        let resp_ok_hash =
-            send_get(build_router(state_ok_hash), &format!("/v1/torrents/{}", sample_v1())).await;
+        let resp_ok_hash = send_get(
+            build_router(state_ok_hash),
+            &format!("/v1/torrents/{}", sample_v1()),
+        )
+        .await;
         assert_eq!(resp_ok_hash.status(), StatusCode::OK);
     }
 
@@ -1972,7 +1995,11 @@ mod tests {
         );
         let q = r#"NOT "alpha beta" OR (name:NEAR@2(ubuntu "24.04")^3 AND ANY@2(mkv mp4 flac))"#;
         let encoded_q = "NOT%20%22alpha%20beta%22%20OR%20(name%3ANEAR%402(ubuntu%20%2224.04%22)%5E3%20AND%20ANY%402(mkv%20mp4%20flac))";
-        let resp = send_get(build_router(state), &format!("/v1/search/parse?q={encoded_q}")).await;
+        let resp = send_get(
+            build_router(state),
+            &format!("/v1/search/parse?q={encoded_q}"),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_security_headers(&resp);
         let dto: ParseQueryDto = serde_json::from_str(&response_text(resp).await).expect("dto");
@@ -2017,8 +2044,11 @@ mod tests {
                 Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
                 Arc::new(FakeHealth { healthy: true }),
             );
-            let parse_err =
-                send_get(build_router(s1), &format!("/v1/search/parse?q={encoded_bad}")).await;
+            let parse_err = send_get(
+                build_router(s1),
+                &format!("/v1/search/parse?q={encoded_bad}"),
+            )
+            .await;
             let search_err =
                 send_get(build_router(s2), &format!("/v1/search?q={encoded_bad}")).await;
             assert_eq!(parse_err.status(), StatusCode::BAD_REQUEST);
@@ -2062,8 +2092,12 @@ mod tests {
         assert_eq!(missing_dto.code, "invalid_query_params");
 
         // POST /v1/search/parse -> 405 Method Not Allowed with security headers.
-        let post_resp =
-            send_method(router(), axum::http::Method::POST, "/v1/search/parse?q=ubuntu").await;
+        let post_resp = send_method(
+            router(),
+            axum::http::Method::POST,
+            "/v1/search/parse?q=ubuntu",
+        )
+        .await;
         assert_eq!(post_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_security_headers(&post_resp);
 
@@ -2084,8 +2118,11 @@ mod tests {
             Arc::new(FakeStats::new(Ok(sample_stats_dto()))),
             Arc::new(FakeHealth { healthy: true }),
         );
-        let lin_resp =
-            send_get(build_router(state_lin), "/v1/search?q=NEAR%402(a+b)&mode=linear").await;
+        let lin_resp = send_get(
+            build_router(state_lin),
+            "/v1/search?q=NEAR%402(a+b)&mode=linear",
+        )
+        .await;
         assert_eq!(lin_resp.status(), StatusCode::BAD_REQUEST);
         assert_security_headers(&lin_resp);
         let lin_dto: ApiErrorDto =

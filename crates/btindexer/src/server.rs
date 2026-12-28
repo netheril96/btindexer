@@ -204,11 +204,13 @@ async fn bind_tcp_listener(addr: SocketAddr) -> Result<(TcpListener, SocketAddr)
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::fs;
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::sync::Arc;
     use std::time::Duration;
 
+    #[cfg(unix)]
     use bt_config::{UnixSocketConfig, UnixSocketMode, UnixSocketPath};
     use bt_protocol::infohash::{InfoHash, InfoHashV1};
     use bt_search::{
@@ -216,7 +218,9 @@ mod tests {
     };
     use bt_store::{StoredTorrent, TorrentFlags, TorrentId, TorrentWithStats};
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-    use tokio::net::{TcpStream, UnixStream};
+    use tokio::net::TcpStream;
+    #[cfg(unix)]
+    use tokio::net::UnixStream;
     use tokio::sync::{Notify, mpsc};
 
     use super::*;

@@ -19,8 +19,8 @@ use commands::{
     run_search, run_stats,
 };
 use config::{CliEnv, load_config, log_config_source};
-use daemon::run_serve;
 pub use daemon::evaluate_shutdown_report;
+use daemon::run_serve;
 
 /// Executes a parsed [`Cli`] command, writing any `stdout` payload to `out`.
 ///

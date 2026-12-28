@@ -709,6 +709,7 @@ mod tests {
         }
 
         #[tokio::test]
+        #[allow(clippy::too_many_lines)]
         async fn uds_client_stats_lookup_and_search_against_live_api_server() {
             let (_dir, sock_path) = short_uds_dir();
             let v1 = sample_v1();
@@ -749,7 +750,9 @@ mod tests {
                 },
             );
 
-            let search = Arc::new(MockSearch { queries: Mutex::new(Vec::new()) });
+            let search = Arc::new(MockSearch {
+                queries: Mutex::new(Vec::new()),
+            });
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let api_state = ApiState {
                 search: search.clone(),
@@ -890,7 +893,9 @@ mod tests {
                 })
             });
             let err = UdsClient::new(sock_path)
-                .search_stream("NEAR@2(a b)", false, None, SearchMode::LinearScan, |_| Ok(()))
+                .search_stream("NEAR@2(a b)", false, None, SearchMode::LinearScan, |_| {
+                    Ok(())
+                })
                 .await
                 .expect_err("400 unsupported_in_linear_mode");
             assert!(

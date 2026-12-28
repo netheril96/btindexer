@@ -241,7 +241,11 @@ fn bin_btindexer_config_env_discovery_and_cli_override() {
     fs::write(&bad_cfg, "unknown_field: 123\n").expect("write bad cfg");
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let port_str = listener.local_addr().expect("local addr").port().to_string();
+    let port_str = listener
+        .local_addr()
+        .expect("local addr")
+        .port()
+        .to_string();
     drop(listener);
 
     // 1. Invalid BTINDEXER_CONFIG without --config exits 2 before connecting to PostgreSQL.
@@ -315,8 +319,11 @@ fn bin_btindexer_config_env_discovery_and_cli_override() {
     let xdg_root = dir.path().join("xdg");
     let xdg_cfg_dir = xdg_root.join("btindexer");
     fs::create_dir_all(&xdg_cfg_dir).expect("mkdir xdg");
-    fs::write(xdg_cfg_dir.join("btindexer.textproto"), "unknown_field: 1\n")
-        .expect("write bad xdg cfg");
+    fs::write(
+        xdg_cfg_dir.join("btindexer.textproto"),
+        "unknown_field: 1\n",
+    )
+    .expect("write bad xdg cfg");
     let out_xdg = isolated_bin_cmd()
         .env("XDG_CONFIG_HOME", &xdg_root)
         .output()

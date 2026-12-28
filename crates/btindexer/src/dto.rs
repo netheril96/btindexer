@@ -807,7 +807,10 @@ fn write_crawler_stats(out: &mut String, crawler: CrawlerStatsDto) {
     let _ = writeln!(out, "Crawler:");
     let _ = writeln!(out, "  bootstrap_runs: {bootstrap_runs}");
     let _ = writeln!(out, "  bootstrap_errors: {bootstrap_errors}");
-    let _ = writeln!(out, "  discovered_nodes_dropped: {discovered_nodes_dropped}");
+    let _ = writeln!(
+        out,
+        "  discovered_nodes_dropped: {discovered_nodes_dropped}"
+    );
     let _ = writeln!(out, "  samples_received: {samples_received}");
     let _ = writeln!(
         out,
@@ -819,7 +822,10 @@ fn write_crawler_stats(out: &mut String, crawler: CrawlerStatsDto) {
     let _ = writeln!(out, "  triage_errors: {triage_errors}");
     let _ = writeln!(out, "  get_peers_ok: {get_peers_ok}");
     let _ = writeln!(out, "  get_peers_empty: {get_peers_empty}");
-    let _ = writeln!(out, "  get_peers_fanout_queries: {get_peers_fanout_queries}");
+    let _ = writeln!(
+        out,
+        "  get_peers_fanout_queries: {get_peers_fanout_queries}"
+    );
     let _ = writeln!(
         out,
         "  get_peers_fanout_peers_found: {get_peers_fanout_peers_found}"
@@ -1105,7 +1111,10 @@ mod tests {
             assert_eq!(SearchMode::from(api_mode), search_mode);
             assert_eq!(ApiSearchMode::from(search_mode), api_mode);
             assert_eq!(ApiSearchMode::from(SearchMode::from(api_mode)), api_mode);
-            assert_eq!(SearchMode::from(ApiSearchMode::from(search_mode)), search_mode);
+            assert_eq!(
+                SearchMode::from(ApiSearchMode::from(search_mode)),
+                search_mode
+            );
             assert_eq!(
                 serde_json::to_value(api_mode).expect("serialize ApiSearchMode"),
                 serde_json::json!(wire)

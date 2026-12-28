@@ -1498,8 +1498,7 @@ fn dht_node_persistence_disable_contradictions_and_cap_bounds_validate() {
                 cfg.dht.node_persistence,
                 NodePersistenceConfig::Enabled {
                     path: PathBuf::from("./data/dht_nodes.pb"),
-                    max_nodes_per_family: NonZeroUsize::new(usize::try_from(cap).unwrap())
-                        .unwrap(),
+                    max_nodes_per_family: NonZeroUsize::new(usize::try_from(cap).unwrap()).unwrap(),
                 }
             );
             assert_eq!(resolve_with_resources(&cfg.to_proto(), &host).unwrap(), cfg);
@@ -2403,6 +2402,7 @@ fn is_same_or_descendant_handles_normalization_roots_parents_and_boundaries() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn collect_protected_runtime_paths_tracks_all_enabled_subsystems_and_omits_disabled() {
     let host = hdd_host();
     let all_enabled = resolve_with_resources(
@@ -2429,23 +2429,44 @@ fn collect_protected_runtime_paths_tracks_all_enabled_subsystems_and_omits_disab
     )
     .unwrap();
 
-    let collected = collect_protected_runtime_paths(
-        &all_enabled.storage,
-        &all_enabled.dht,
-        &all_enabled.api,
-    );
+    let collected =
+        collect_protected_runtime_paths(&all_enabled.storage, &all_enabled.dht, &all_enabled.api);
     let expected = vec![
         ("storage.data_dir", PathBuf::from("/srv/data")),
-        ("storage.metadata_db_path", PathBuf::from("/mnt/hdd/metadata.db")),
-        ("SQLite sidecar path", PathBuf::from("/mnt/hdd/metadata.db-wal")),
-        ("SQLite sidecar path", PathBuf::from("/mnt/hdd/metadata.db-shm")),
-        ("SQLite sidecar path", PathBuf::from("/mnt/hdd/metadata.db-journal")),
+        (
+            "storage.metadata_db_path",
+            PathBuf::from("/mnt/hdd/metadata.db"),
+        ),
+        (
+            "SQLite sidecar path",
+            PathBuf::from("/mnt/hdd/metadata.db-wal"),
+        ),
+        (
+            "SQLite sidecar path",
+            PathBuf::from("/mnt/hdd/metadata.db-shm"),
+        ),
+        (
+            "SQLite sidecar path",
+            PathBuf::from("/mnt/hdd/metadata.db-journal"),
+        ),
         ("storage.derived_dir", PathBuf::from("/mnt/ssd/derived")),
-        ("derived_dir lock path", PathBuf::from("/mnt/ssd/derived.lock")),
-        ("storage.search_index_dir", PathBuf::from("/mnt/ssd/search_index")),
-        ("search_index_dir lock path", PathBuf::from("/mnt/ssd/search_index.lock")),
+        (
+            "derived_dir lock path",
+            PathBuf::from("/mnt/ssd/derived.lock"),
+        ),
+        (
+            "storage.search_index_dir",
+            PathBuf::from("/mnt/ssd/search_index"),
+        ),
+        (
+            "search_index_dir lock path",
+            PathBuf::from("/mnt/ssd/search_index.lock"),
+        ),
         ("api.listen_unix", PathBuf::from("/run/bt/api.sock")),
-        ("dht.persisted_nodes_path", PathBuf::from("/var/lib/bt/nodes.pb")),
+        (
+            "dht.persisted_nodes_path",
+            PathBuf::from("/var/lib/bt/nodes.pb"),
+        ),
     ];
     assert_eq!(collected, expected);
     assert!(
@@ -2463,13 +2484,22 @@ fn collect_protected_runtime_paths_tracks_all_enabled_subsystems_and_omits_disab
         &disabled_opts.dht,
         &disabled_opts.api,
     );
-    assert!(!disabled_paths.iter().any(|(l, _)| *l == "dht.persisted_nodes_path"));
+    assert!(
+        !disabled_paths
+            .iter()
+            .any(|(l, _)| *l == "dht.persisted_nodes_path")
+    );
     assert!(!disabled_paths.iter().any(|(l, _)| *l == "api.listen_unix"));
 
     let tcp_only = resolve_with_resources(&proto::Config::default(), &host).unwrap();
-    let tcp_paths = collect_protected_runtime_paths(&tcp_only.storage, &tcp_only.dht, &tcp_only.api);
+    let tcp_paths =
+        collect_protected_runtime_paths(&tcp_only.storage, &tcp_only.dht, &tcp_only.api);
     assert!(!tcp_paths.iter().any(|(l, _)| *l == "api.listen_unix"));
-    assert!(tcp_paths.iter().any(|(l, _)| *l == "dht.persisted_nodes_path"));
+    assert!(
+        tcp_paths
+            .iter()
+            .any(|(l, _)| *l == "dht.persisted_nodes_path")
+    );
 
     let unix_only = resolve_with_resources(
         &proto::Config {
@@ -2484,9 +2514,7 @@ fn collect_protected_runtime_paths_tracks_all_enabled_subsystems_and_omits_disab
     .unwrap();
     let unix_paths =
         collect_protected_runtime_paths(&unix_only.storage, &unix_only.dht, &unix_only.api);
-    assert!(
-        unix_paths.contains(&("api.listen_unix", PathBuf::from("/run/bt/only.sock")))
-    );
+    assert!(unix_paths.contains(&("api.listen_unix", PathBuf::from("/run/bt/only.sock"))));
 }
 
 struct WebUiOverlapCase<'a> {
@@ -2560,6 +2588,7 @@ fn assert_web_ui_overlap_cases(cases: &[WebUiOverlapCase<'_>], host: &HostResour
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn web_ui_dir_rejects_storage_and_sidecar_overlaps() {
     let host = hdd_host();
     let m = Some("/mnt/hdd/metadata.db");
@@ -2576,24 +2605,104 @@ fn web_ui_dir_rejects_storage_and_sidecar_overlaps() {
             c("./data", None, None, None, None, None, "../.."),
             c("./data", None, None, None, None, None, "./sub/../.."),
             c("./data", None, None, None, None, None, "/"),
-            c("./data", None, None, None, None, None, "./other/../data/webui"),
+            c(
+                "./data",
+                None,
+                None,
+                None,
+                None,
+                None,
+                "./other/../data/webui",
+            ),
             c("./data", m, None, None, None, None, "/mnt/hdd/metadata.db"),
-            c("./data", m, None, None, None, None, "/mnt/hdd/metadata.db/sub"),
+            c(
+                "./data",
+                m,
+                None,
+                None,
+                None,
+                None,
+                "/mnt/hdd/metadata.db/sub",
+            ),
             c("./data", m, None, None, None, None, "/mnt/hdd"),
-            c("./data", m, None, None, None, None, "/mnt/hdd/metadata.db-wal"),
-            c("./data", m, None, None, None, None, "/mnt/hdd/metadata.db-wal/assets"),
-            c("./data", m, None, None, None, None, "/mnt/hdd/metadata.db-shm"),
-            c("./data", m, None, None, None, None, "/mnt/hdd/metadata.db-journal"),
+            c(
+                "./data",
+                m,
+                None,
+                None,
+                None,
+                None,
+                "/mnt/hdd/metadata.db-wal",
+            ),
+            c(
+                "./data",
+                m,
+                None,
+                None,
+                None,
+                None,
+                "/mnt/hdd/metadata.db-wal/assets",
+            ),
+            c(
+                "./data",
+                m,
+                None,
+                None,
+                None,
+                None,
+                "/mnt/hdd/metadata.db-shm",
+            ),
+            c(
+                "./data",
+                m,
+                None,
+                None,
+                None,
+                None,
+                "/mnt/hdd/metadata.db-journal",
+            ),
             c("./data", None, d, None, None, None, "/mnt/ssd/derived"),
             c("./data", None, d, None, None, None, "/mnt/ssd/derived/sub"),
             c("./data", None, d, None, None, None, "/mnt/ssd"),
             c("./data", None, d, None, None, None, "/mnt/ssd/derived.lock"),
-            c("./data", None, d, None, None, None, "/mnt/ssd/derived.lock/sub"),
+            c(
+                "./data",
+                None,
+                d,
+                None,
+                None,
+                None,
+                "/mnt/ssd/derived.lock/sub",
+            ),
             c("./data", None, None, s, None, None, "/mnt/ssd/search_index"),
-            c("./data", None, None, s, None, None, "/mnt/ssd/search_index/sub"),
+            c(
+                "./data",
+                None,
+                None,
+                s,
+                None,
+                None,
+                "/mnt/ssd/search_index/sub",
+            ),
             c("./data", None, None, s, None, None, "/mnt/ssd"),
-            c("./data", None, None, s, None, None, "/mnt/ssd/search_index.lock"),
-            c("./data", None, None, s, None, None, "/mnt/ssd/search_index.lock/sub"),
+            c(
+                "./data",
+                None,
+                None,
+                s,
+                None,
+                None,
+                "/mnt/ssd/search_index.lock",
+            ),
+            c(
+                "./data",
+                None,
+                None,
+                s,
+                None,
+                None,
+                "/mnt/ssd/search_index.lock/sub",
+            ),
         ],
         &host,
     );
@@ -2623,7 +2732,15 @@ fn web_ui_dir_rejects_cross_subsystem_overlaps_and_allows_sibling_db() {
     assert_web_ui_overlap_cases(
         &[
             c("./data", None, None, None, p, None, "/var/lib/bt/nodes.pb"),
-            c("./data", None, None, None, p, None, "/var/lib/bt/nodes.pb/sub"),
+            c(
+                "./data",
+                None,
+                None,
+                None,
+                p,
+                None,
+                "/var/lib/bt/nodes.pb/sub",
+            ),
             c("./data", None, None, None, p, None, "/var/lib/bt"),
             c("./data", None, None, None, None, u, "/run/bt/api.sock"),
             c("./data", None, None, None, None, u, "/run/bt/api.sock/sub"),
@@ -2705,13 +2822,15 @@ fn web_ui_dir_rejects_cross_subsystem_overlaps_and_allows_sibling_db() {
         &host,
     )
     .expect("disabled node persistence allows custom path");
-    assert!(!collect_protected_runtime_paths(
-        &persisted_disabled.storage,
-        &persisted_disabled.dht,
-        &persisted_disabled.api,
-    )
-    .iter()
-    .any(|(label, _)| *label == "dht.persisted_nodes_path"));
+    assert!(
+        !collect_protected_runtime_paths(
+            &persisted_disabled.storage,
+            &persisted_disabled.dht,
+            &persisted_disabled.api,
+        )
+        .iter()
+        .any(|(label, _)| *label == "dht.persisted_nodes_path")
+    );
 }
 
 #[test]
@@ -2823,11 +2942,19 @@ fn pairwise_conflict_matrix_rejects_all_api_unix_socket_cross_subsystem_overlaps
         ("/mnt/ssd/lockwrap/derived", "/mnt/ssd/lockwrap", true),
         // `metadata_db_path` equal, descendant, ancestor
         ("/mnt/ssd/derived", "/mnt/hdd/sub/metadata.db", true),
-        ("/mnt/ssd/derived", "/mnt/hdd/sub/metadata.db/api.sock", true),
+        (
+            "/mnt/ssd/derived",
+            "/mnt/hdd/sub/metadata.db/api.sock",
+            true,
+        ),
         ("/mnt/ssd/derived", "/mnt/hdd/sub", true),
         // SQLite sidecars `-wal`, `-shm`, `-journal` equal, descendant
         ("/mnt/ssd/derived", "/mnt/hdd/sub/metadata.db-wal", true),
-        ("/mnt/ssd/derived", "/mnt/hdd/sub/metadata.db-wal/api.sock", true),
+        (
+            "/mnt/ssd/derived",
+            "/mnt/hdd/sub/metadata.db-wal/api.sock",
+            true,
+        ),
         ("/mnt/ssd/derived", "/mnt/hdd/sub/metadata.db-shm", true),
         ("/mnt/ssd/derived", "/mnt/hdd/sub/metadata.db-journal", true),
         // `search_index_dir` & `.lock` equal, descendant, ancestor
@@ -2835,7 +2962,11 @@ fn pairwise_conflict_matrix_rejects_all_api_unix_socket_cross_subsystem_overlaps
         ("/mnt/ssd/derived", "/mnt/idx/sub/search/api.sock", true),
         ("/mnt/ssd/derived", "/mnt/idx/sub", true),
         ("/mnt/ssd/derived", "/mnt/idx/sub/search.lock", true),
-        ("/mnt/ssd/derived", "/mnt/idx/sub/search.lock/api.sock", true),
+        (
+            "/mnt/ssd/derived",
+            "/mnt/idx/sub/search.lock/api.sock",
+            true,
+        ),
         // `dht.persisted_nodes_path` equal, descendant, ancestor
         ("/mnt/ssd/derived", "/var/lib/bt/nodes.pb", false),
         ("/mnt/ssd/derived", "/var/lib/bt/nodes.pb/api.sock", false),
@@ -2990,8 +3121,7 @@ fn disabled_metainfo_transports_reject_timeout_overrides_and_round_trip() {
             metainfo: Some(metainfo),
             ..Default::default()
         };
-        let resolved =
-            resolve_with_resources(&raw, &host).expect("valid single-transport config");
+        let resolved = resolve_with_resources(&raw, &host).expect("valid single-transport config");
         assert_eq!(
             resolve_with_resources(&resolved.to_proto(), &host).expect("round-trip"),
             resolved

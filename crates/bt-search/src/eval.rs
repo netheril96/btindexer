@@ -193,8 +193,7 @@ fn eval_expr_with_files<'a>(
     match expr {
         QueryExpr::Term(term) => match active_field {
             None => {
-                term.matches(name_haystack)
-                    || term_matches_any_file(term, files, file_haystacks)
+                term.matches(name_haystack) || term_matches_any_file(term, files, file_haystacks)
             }
             Some(QueryField::Name) => term.matches(name_haystack),
             Some(QueryField::Files) => term_matches_any_file(term, files, file_haystacks),
@@ -361,7 +360,8 @@ mod tests {
         assert!(!combo.eval_with_files("Fedora 40", &[tf("ubuntu.iso")]));
 
         // Grouped boolean expressions inside field scopes.
-        let grouped_parsed = ParsedQuery::parse("name:(ubuntu OR debian) files:(mkv 1080p)").unwrap();
+        let grouped_parsed =
+            ParsedQuery::parse("name:(ubuntu OR debian) files:(mkv 1080p)").unwrap();
         let grouped = grouped_parsed.prepare_linear().unwrap();
         assert_eq!(
             grouped.eval_name_only("Arch Linux", FileListPresence::Present),
@@ -454,7 +454,10 @@ mod tests {
             ("name:ubuntu^5", "name:ubuntu"),
             ("files:iso^0.1", "files:iso"),
             ("(ubuntu NOT cam)^2", "ubuntu NOT cam"),
-            ("ANY@2(ubuntu^3 debian^0.5 arch)^4", "ANY@2(ubuntu debian arch)"),
+            (
+                "ANY@2(ubuntu^3 debian^0.5 arch)^4",
+                "ANY@2(ubuntu debian arch)",
+            ),
         ];
 
         for (boosted_raw, plain_raw) in cases {
@@ -645,9 +648,7 @@ mod tests {
             match self {
                 Self::Term(_) => false,
                 Self::Any(_, _) => true,
-                Self::Field(_, inner) | Self::Boost(_, inner) | Self::Not(inner) => {
-                    inner.has_any()
-                }
+                Self::Field(_, inner) | Self::Boost(_, inner) | Self::Not(inner) => inner.has_any(),
                 Self::And(children) | Self::Or(children) => children.iter().any(Self::has_any),
             }
         }
@@ -809,7 +810,9 @@ mod tests {
             stats.boost_expr += usize::from(ref_expr.has_boost());
             let query_str = ref_expr.to_query_string();
             let parsed = ParsedQuery::parse(&query_str).expect("generated query must parse");
-            let linear_q = parsed.prepare_linear().expect("generated query supports linear");
+            let linear_q = parsed
+                .prepare_linear()
+                .expect("generated query supports linear");
 
             let name = gen_text(&mut rng);
             let is_multi = rng.gen_range(3) != 0;

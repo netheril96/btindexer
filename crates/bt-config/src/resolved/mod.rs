@@ -33,15 +33,14 @@ pub use search_api::{
     DEFAULT_SEARCH_MAX_INDEXED_NAME_TOKENS, DEFAULT_SEARCH_MAX_RANKED_LIMIT,
     DEFAULT_SEARCH_MAX_TOKEN_BYTES, DEFAULT_SEARCH_NAME_BOOST, DEFAULT_SEARCH_RANKED_LIMIT,
     DEFAULT_SEARCH_REBUILD_COMMIT_BATCH_SIZE, DEFAULT_UNIX_SOCKET_MODE, LoggingConfigResolved,
-    MAX_SEARCH_COMMIT_BATCH_SIZE, MAX_SEARCH_COMMIT_INTERVAL_SECS,
-    MAX_SEARCH_HYDRATION_BATCH_SIZE, MAX_SEARCH_INDEXED_TOKENS, MAX_SEARCH_MERGE_THREADS,
-    MAX_SEARCH_NAME_BOOST, MAX_SEARCH_RANKED_LIMIT_CAP, MAX_SEARCH_REBUILD_COMMIT_BATCH_SIZE,
-    MAX_SEARCH_TOKEN_BYTES, MAX_SEARCH_WRITER_MEMORY_MB, MAX_UNIX_SOCKET_PATH_BYTES,
-    MIN_SEARCH_COMMIT_BATCH_SIZE, MIN_SEARCH_COMMIT_INTERVAL_SECS,
-    MIN_SEARCH_HYDRATION_BATCH_SIZE, MIN_SEARCH_INDEXED_TOKENS, MIN_SEARCH_MERGE_THREADS,
-    MIN_SEARCH_RANKED_LIMIT, MIN_SEARCH_REBUILD_COMMIT_BATCH_SIZE, MIN_SEARCH_TOKEN_BYTES,
-    MIN_SEARCH_WRITER_MEMORY_MB, SearchConfigResolved, SearchIndexConfigResolved, UnixSocketConfig,
-    UnixSocketMode, UnixSocketPath, WebUiDir,
+    MAX_SEARCH_COMMIT_BATCH_SIZE, MAX_SEARCH_COMMIT_INTERVAL_SECS, MAX_SEARCH_HYDRATION_BATCH_SIZE,
+    MAX_SEARCH_INDEXED_TOKENS, MAX_SEARCH_MERGE_THREADS, MAX_SEARCH_NAME_BOOST,
+    MAX_SEARCH_RANKED_LIMIT_CAP, MAX_SEARCH_REBUILD_COMMIT_BATCH_SIZE, MAX_SEARCH_TOKEN_BYTES,
+    MAX_SEARCH_WRITER_MEMORY_MB, MAX_UNIX_SOCKET_PATH_BYTES, MIN_SEARCH_COMMIT_BATCH_SIZE,
+    MIN_SEARCH_COMMIT_INTERVAL_SECS, MIN_SEARCH_HYDRATION_BATCH_SIZE, MIN_SEARCH_INDEXED_TOKENS,
+    MIN_SEARCH_MERGE_THREADS, MIN_SEARCH_RANKED_LIMIT, MIN_SEARCH_REBUILD_COMMIT_BATCH_SIZE,
+    MIN_SEARCH_TOKEN_BYTES, MIN_SEARCH_WRITER_MEMORY_MB, SearchConfigResolved,
+    SearchIndexConfigResolved, UnixSocketConfig, UnixSocketMode, UnixSocketPath, WebUiDir,
 };
 pub use storage::{
     FjallConfigResolved, SqliteConfigResolved, SqlitePageSize, SqliteSynchronous,
@@ -73,9 +72,7 @@ pub struct ResolvedConfig {
 ///
 /// Returns [`ConfigError::InvalidStoragePath`] or [`ConfigError::StoragePathConflict`] if any
 /// storage path is empty, contains interior NUL, or conflicts after lexical normalization.
-pub fn resolve_storage_paths(
-    raw: &pb::Config,
-) -> Result<(PathBuf, PathBuf, PathBuf), ConfigError> {
+pub fn resolve_storage_paths(raw: &pb::Config) -> Result<(PathBuf, PathBuf, PathBuf), ConfigError> {
     let (_data_dir, metadata_db_path, derived_dir, search_index_dir) =
         paths::validate_and_resolve_storage_paths(raw.storage.as_ref())?;
     Ok((metadata_db_path, derived_dir, search_index_dir))
