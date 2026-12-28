@@ -6,7 +6,7 @@ The BitTorrent DHT is the global peer-to-peer network used to announce and disco
 
 ## What You Get
 
-- **Private, local search:** Search millions of public torrents by title or by individual files inside a torrent, with full multilingual/CJK support and flexible query syntax.
+- **Private, local search:** Search millions of public torrents by title or by individual files inside a torrent, with full Unicode support and flexible query syntax.
 - **Simple setup:** Runs as a single self-contained program or container storing everything in one folder, and automatically adjusts itself to your machine's memory, CPU, and SSD or HDD.
 - **Built-in WebUI, CLI, and API:** Browse results, inspect file lists, and copy magnet links in a browser, or script searches from the terminal.
 - **Metadata only:** Records public torrent information and peer counts—never downloads or seeds actual torrent payloads.
