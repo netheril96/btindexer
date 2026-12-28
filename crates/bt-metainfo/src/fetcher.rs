@@ -1556,30 +1556,35 @@ mod tests {
         let live_tcp = LiveMetadataFetcher::new(MetadataFetcherConfig {
             transports: ConfiguredTransports::both(
                 TcpPeerTransport::new(EnabledFamilies::V4Only),
-                Duration::from_secs(2),
+                // Windows loopback TCP retries SYNs to a closed port for ~2.05s before returning
+                // WSAECONNREFUSED; give TCP headroom so the fallback path exercises real refusal.
+                Duration::from_secs(5),
                 UtpPeerTransport::bind(EnabledFamilies::V4Only).expect("bind utp"),
                 Duration::from_secs(2),
             ),
             enabled_families: EnabledFamilies::V4Only,
             rate_limit: rate_limit(50.0, 10),
             max_metadata_size: nz(1024 * 1024),
-            fetch_timeout: Duration::from_secs(5),
+            fetch_timeout: Duration::from_secs(10),
             hedged_peers_in_flight: nz(1),
             max_peers_per_torrent: nz(6),
             parse_opts: ParseOptions::default(),
             peer_id_gen: Arc::new(random_peer_id),
         });
         let out_tcp = live_tcp.fetch(expected_hash, &[tcp_addr]).await;
-        assert!(matches!(
-            out_tcp,
-            FetchOutcome::Success {
-                transport: TransportKind::Tcp,
-                ..
-            }
-        ));
+        assert!(
+            matches!(
+                out_tcp,
+                FetchOutcome::Success {
+                    transport: TransportKind::Tcp,
+                    ..
+                }
+            ),
+            "expected TCP loopback success, got {out_tcp:?}"
+        );
         tcp_srv.await.expect("tcp srv");
 
-        // Serve over real uTP loopback (with TCP port closed -> immediate ECONNREFUSED fallback to uTP!).
+        // Serve over real uTP loopback (with TCP port closed -> ECONNREFUSED fallback to uTP).
         let srv_token = CancellationToken::new();
         let _srv_guard = srv_token.clone().drop_guard();
         let utp_srv_sock = UtpSocketUdp::new_udp_with_opts(
@@ -1601,13 +1606,16 @@ mod tests {
         });
 
         let out_utp = live_tcp.fetch(expected_hash, &[utp_addr]).await;
-        assert!(matches!(
-            out_utp,
-            FetchOutcome::Success {
-                transport: TransportKind::Utp,
-                ..
-            }
-        ));
+        assert!(
+            matches!(
+                out_utp,
+                FetchOutcome::Success {
+                    transport: TransportKind::Utp,
+                    ..
+                }
+            ),
+            "expected uTP loopback fallback success, got {out_utp:?}"
+        );
         let snap = live_tcp.metrics();
         assert_eq!(snap.tcp_success, 1);
         assert_eq!(snap.utp_success, 1);

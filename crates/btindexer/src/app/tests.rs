@@ -1292,12 +1292,18 @@ fn resolve_uds_socket_path_priority_matrix_and_validation() {
         web_ui_dir: None,
     };
 
+    #[cfg(windows)]
+    let xdg_runtime = r"C:\run\user\1000";
+    #[cfg(not(windows))]
+    let xdg_runtime = "/run/user/1000";
+    let expected_xdg_sock = Path::new(xdg_runtime).join("btindexer").join("api.sock");
+
     // 1. Explicit --socket wins over UnixOnly/Both and XDG_RUNTIME_DIR.
     assert_eq!(
         resolve_uds_socket_path(
             Some(Path::new("/tmp/explicit.sock")),
             &unix_only,
-            Some(OsStr::new("/run/user/1000")),
+            Some(OsStr::new(xdg_runtime)),
         )
         .expect("explicit"),
         PathBuf::from("/tmp/explicit.sock")
@@ -1313,21 +1319,21 @@ fn resolve_uds_socket_path_priority_matrix_and_validation() {
 
     // 3. Config UnixOnly and Both win over XDG_RUNTIME_DIR.
     assert_eq!(
-        resolve_uds_socket_path(None, &unix_only, Some(OsStr::new("/run/user/1000")))
+        resolve_uds_socket_path(None, &unix_only, Some(OsStr::new(xdg_runtime)))
             .expect("unix_only"),
         PathBuf::from("/run/bt/cfg.sock")
     );
     assert_eq!(
-        resolve_uds_socket_path(None, &both, Some(OsStr::new("/run/user/1000"))).expect("both"),
+        resolve_uds_socket_path(None, &both, Some(OsStr::new(xdg_runtime))).expect("both"),
         PathBuf::from("/run/bt/both.sock")
     );
 
     // 4. TcpOnly / Disabled fall back to absolute XDG_RUNTIME_DIR/btindexer/api.sock.
     for no_uds_api in [&tcp_only, &ApiConfigResolved::Disabled] {
         assert_eq!(
-            resolve_uds_socket_path(None, no_uds_api, Some(OsStr::new("/run/user/1000")))
+            resolve_uds_socket_path(None, no_uds_api, Some(OsStr::new(xdg_runtime)))
                 .expect("xdg_runtime_dir"),
-            PathBuf::from("/run/user/1000/btindexer/api.sock")
+            expected_xdg_sock
         );
         for bad_xdg in [None, Some(OsStr::new("")), Some(OsStr::new("relative/run"))] {
             let err = resolve_uds_socket_path(None, no_uds_api, bad_xdg)

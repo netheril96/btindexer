@@ -125,7 +125,10 @@ pub fn validate_persistence_file_path(
             }
             Ok(Some(meta))
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            ensure_existing_ancestor_is_dir(path)?;
+            Ok(None)
+        }
         Err(err) if err.kind() == io::ErrorKind::NotADirectory => {
             Err(NodePersistenceError::UnsafePath {
                 path: path.to_path_buf(),
@@ -137,6 +140,49 @@ pub fn validate_persistence_file_path(
             source,
         }),
     }
+}
+
+/// Rejects paths whose nearest existing ancestor is not a directory.
+///
+/// On Windows, `symlink_metadata("dir\\regular.pb\\child.pb")` reports `ERROR_PATH_NOT_FOUND`
+/// (`ErrorKind::NotFound`) rather than `ErrorKind::NotADirectory`. Checking the first existing
+/// ancestor handles both platforms consistently (including nested paths beneath a regular file).
+fn ensure_existing_ancestor_is_dir(path: &Path) -> Result<(), NodePersistenceError> {
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                let is_dir = if meta.file_type().is_symlink() {
+                    fs::metadata(ancestor).is_ok_and(|target| target.is_dir())
+                } else {
+                    meta.is_dir()
+                };
+                if !is_dir {
+                    return Err(NodePersistenceError::UnsafePath {
+                        path: path.to_path_buf(),
+                        reason: "parent path component is not a directory".to_owned(),
+                    });
+                }
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == io::ErrorKind::NotADirectory => {
+                return Err(NodePersistenceError::UnsafePath {
+                    path: path.to_path_buf(),
+                    reason: "parent path component is not a directory".to_owned(),
+                });
+            }
+            Err(source) => {
+                return Err(NodePersistenceError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Atomically writes `snapshot` as binary protobuf to `path` via a sibling `NamedTempFile`,
