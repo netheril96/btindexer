@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Container]
 ContainerName=btindexer
-Image=localhost/btindexer:latest
+Image=ghcr.io/netheril96/btindexer:latest
 Exec=serve --config /etc/btindexer/btindexer.textproto
 
 # Native dual-stack IPv4/IPv6 DHT + uTP with zero userspace NAT overhead and

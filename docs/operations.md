@@ -59,13 +59,13 @@ The repository ships a dual-target [Containerfile](../Containerfile), minimal bu
 
 ### Building or Pulling the Image
 
-Tagged releases publish prebuilt multi-arch (`linux/amd64` and `linux/arm64`) images to GitHub Container Registry (`ghcr.io/netheril96/btindexer:latest`, or pinned semver tags such as `:v0.1.0`):
+Tagged releases publish prebuilt multi-arch (`linux/amd64` and `linux/arm64`) images to GitHub Container Registry (`ghcr.io/netheril96/btindexer:latest`, or pinned semver tags such as `:v1.0.0`):
 
 ```sh
 podman pull ghcr.io/netheril96/btindexer:latest
 ```
 
-To build locally instead, choose between a reproducible in-container source build (`runtime`, default) and fast host-binary packaging (`host-runtime`):
+To build locally instead (and set `Image=localhost/btindexer:latest` in `btindexer.container`), choose between a reproducible in-container source build (`runtime`, default) and fast host-binary packaging (`host-runtime`):
 
 ```sh
 # 1. Multi-stage source build (Debian Trixie + Rust 1.100, default target;

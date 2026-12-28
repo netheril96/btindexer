@@ -22,10 +22,10 @@ The BitTorrent DHT is the global peer-to-peer network used to announce and disco
 
 ### Option 1: Podman (Recommended — Includes WebUI)
 
-Build the container image (includes the bundled Search WebUI):
+Pull the prebuilt container image (includes the bundled Search WebUI):
 
 ```sh
-podman build --memory=4g --cpu-period=100000 --cpu-quota=300000 -t localhost/btindexer:latest .
+podman pull ghcr.io/netheril96/btindexer:latest
 ```
 
 Then follow the rootless Quadlet systemd service setup in [docs/operations.md](docs/operations.md#running-with-podman--quadlet). Once running, you can check progress and search directly:

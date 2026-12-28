@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/bt-config", "crates/bt-protocol", "crates/bt-dht", "crates/bt-metainfo", "crates/bt-store", "crates/bt-search", "crates/bt-crawler", "crates/btindexer", "crates/btindexer-import-bitmagnet", "crates/btindexer-e2e"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"

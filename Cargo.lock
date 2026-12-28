@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "bt-config"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "bt-crawler"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bt-config",
  "bt-dht",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "bt-dht"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bt-config",
  "bt-protocol",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "bt-metainfo"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bt-config",
  "bt-protocol",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "bt-protocol"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crc32c",
  "prost",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "bt-search"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bt-config",
  "bt-protocol",
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "bt-store"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bt-config",
  "bt-protocol",
@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "btindexer"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "bt-config",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "btindexer-e2e"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bt-config",
  "bt-dht",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "btindexer-import-bitmagnet"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bt-config",
  "bt-protocol",
