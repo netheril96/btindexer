@@ -1,20 +1,22 @@
 # btindexer
 
-`btindexer` is a self-contained BitTorrent DHT crawler and search engine. Run it on your own machine to continuously index public torrent metadata—names, file lists, sizes, and swarm activity—and search it via the CLI, HTTP API, or built-in WebUI.
+Build your own local BitTorrent search engine.
 
-## Why `btindexer`?
+The BitTorrent DHT is the global peer-to-peer network used to announce and discover torrents without relying on any website or tracker. `btindexer` joins that network from your own machine, collects public torrent metadata—names, file lists, sizes, magnet links, and peer activity—and lets you search it privately from a web browser, the command line, or an HTTP API.
 
-- **No external database or search cluster:** Everything runs in a single binary (or single container) and stores its data in one directory.
-- **Zero-config startup:** Automatically tunes itself to your machine's RAM, CPU count, and SSD or HDD storage.
-- **Fast, flexible search:** Instant full-text search across torrent names and file paths (including CJK and multilingual text) with boolean, field (`name:`/`files:`), and proximity queries.
-- **Focused and lightweight:** Indexes torrent metadata, file lists, and passive DHT swarm activity only—no media scraping or tracker bloat.
-- **Modern BitTorrent & migration support:** Crawls IPv4 and IPv6 over TCP and µTP, supports BitTorrent v1/v2/hybrid torrents, and ships a separate importer if you are migrating from `bitmagnet` (see [`btindexer` vs. `bitmagnet`](docs/vs-bitmagnet.md)).
+## What You Get
 
-## Before You Run It
+- **Private, local search:** Search millions of public torrents by title or by individual files inside a torrent, with full multilingual/CJK support and flexible query syntax.
+- **Simple setup:** Runs as a single self-contained program or container storing everything in one folder, and automatically adjusts itself to your machine's memory, CPU, and SSD or HDD.
+- **Built-in WebUI, CLI, and API:** Browse results, inspect file lists, and copy magnet links in a browser, or script searches from the terminal.
+- **Metadata only:** Records public torrent information and peer counts—never downloads or seeds actual torrent payloads.
+- **Modern network support:** Works over both IPv4 and IPv6, and indexes both classic BitTorrent (v1) and newer BitTorrent v2 magnets.
 
-- **Metadata only:** `btindexer` only indexes publicly announced DHT metadata and peer counts. It never downloads or seeds torrent payloads.
-- **Network:** DHT crawling uses UDP port `33337` by default. Outbound UDP works out of the box; making that UDP port reachable (host networking or port forwarding) improves discovery rate.
-- **Disk usage:** Index data lives in a single data directory (`./data` by default) and grows over time as torrents are discovered (plan for tens of GB if indexing tens of millions of torrents).
+## Good to Know Before Starting
+
+- **Your index starts empty:** Once started, `btindexer` joins the public DHT and begins discovering torrents within a few minutes. Leave it running and your local catalog will steadily grow over hours and days.
+- **Network:** Crawling uses UDP port `33337` by default. It works out of the box behind most home routers; forwarding UDP `33337` (or using host networking) helps discover torrents faster.
+- **Disk space:** All data lives in one directory (`./data` by default) and grows over time—expect tens of GB if you leave it running continuously for months.
 
 ## Quickstart
 
@@ -26,7 +28,7 @@ Build the container image (includes the bundled Search WebUI):
 podman build --memory=4g --cpu-period=100000 --cpu-quota=300000 -t localhost/btindexer:latest .
 ```
 
-Then follow the rootless Quadlet systemd service setup in [docs/operations.md](docs/operations.md#running-with-podman--quadlet). Once running, query the container directly with no extra flags:
+Then follow the rootless Quadlet systemd service setup in [docs/operations.md](docs/operations.md#running-with-podman--quadlet). Once running, you can check progress and search directly:
 
 ```sh
 podman exec btindexer btindexer stats
@@ -46,11 +48,11 @@ cargo build --release -p btindexer
 ./target/release/btindexer serve
 ```
 
-Run `./target/release/btindexer config dump` to inspect or customize the auto-tuned defaults, or pass `--web-ui-dir ./webui/dist` to serve the WebUI outside a container.
+Run `./target/release/btindexer config dump` to view or customize settings, or pass `--web-ui-dir ./webui/dist` to serve the WebUI outside a container.
 
 ## Searching Your Index
 
-Query a running instance from the CLI:
+Query a running instance from the command line:
 
 ```sh
 btindexer stats
@@ -59,13 +61,13 @@ btindexer search --mode ranked 'name:ubuntu files:iso' --limit 20
 btindexer lookup 0123456789abcdef0123456789abcdef01234567
 ```
 
-When enabled, the bundled Search WebUI is served at `/` on the API listener for browsing results, file lists, swarm stats, and magnet links in a browser.
+When enabled, the bundled Search WebUI is served at `/` on the API listener for browsing results, file lists, swarm activity, and magnet links in a browser.
 
 ## Documentation
 
-- [`btindexer` vs. `bitmagnet`](docs/vs-bitmagnet.md) — shared principles, feature tradeoffs, protocol support, performance notes, and migration.
 - [Search Query Syntax & Modes](docs/search.md) — query operators, field filters, proximity/boost syntax, search modes, and examples.
-- [Configuration Reference](docs/configuration.md) — config discovery, auto-tuning, and full annotated `.textproto` reference.
+- [Configuration Reference](docs/configuration.md) — configuration file discovery, auto-tuning, and full `.textproto` reference.
 - [HTTP API & CLI Reference](docs/api-and-cli.md) — REST/NDJSON endpoints, CLI flags (`--socket` / `--offline`), and search-only mode.
-- [Operations & Migration Guide](docs/operations.md) — Podman/Quadlet deployment, storage layout, backup/recovery, monitoring, and migrating from `bitmagnet`.
+- [Operations & Migration Guide](docs/operations.md) — Podman/Quadlet deployment, storage layout, backups, monitoring, and importing from `bitmagnet`.
+- [`btindexer` vs. `bitmagnet`](docs/vs-bitmagnet.md) — coming from `bitmagnet`? Compare tradeoffs, protocol support, performance, and migration.
 - [Architecture & Development](docs/architecture.md) — storage internals, workspace crates, and developer test suites.
