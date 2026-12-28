@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  rust-ubuntu:
+    name: Rust (Ubuntu, Podman)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Podman
+        uses: ./.github/actions/setup-podman
+
+      - name: Cache Cargo and target artifacts
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.ci-cache/cargo/registry
+            ~/.ci-cache/cargo/git
+            target
+          key: ci-rust-bookworm-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ci-rust-bookworm-
+
+      - name: Build Rust CI container image
+        run: |
+          TMPCTX="$(mktemp -d)"
+          podman build -t btindexer-ci-rust -f - "${TMPCTX}" <<'EOF'
+          FROM docker.io/library/rust:1-bookworm
+          RUN rustup component add rustfmt clippy
+          EOF
+          rm -rf "${TMPCTX}"
+
+      - name: Format, clippy, and workspace tests
+        run: |
+          mkdir -p "$HOME/.ci-cache/cargo"
+          podman run --rm --userns=keep-id \
+            -v "$PWD:/work:z" \
+            -v "$HOME/.ci-cache/cargo:/cargo:z" \
+            -w /work \
+            -e CARGO_HOME=/cargo \
+            -e HOME=/tmp \
+            -e CARGO_TERM_COLOR=always \
+            btindexer-ci-rust \
+            bash -euo pipefail -c '
+              cargo fmt --all -- --check
+              cargo clippy --locked --workspace --all-targets -- -D warnings
+              cargo test --locked --workspace
+            '
+
+  webui:
+    name: WebUI (Ubuntu, Podman)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Podman
+        uses: ./.github/actions/setup-podman
+
+      - name: Cache npm packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.ci-cache/npm
+          key: ci-webui-npm-${{ hashFiles('webui/package-lock.json') }}
+          restore-keys: |
+            ci-webui-npm-
+
+      - name: Typecheck, test, and build WebUI
+        run: |
+          mkdir -p "$HOME/.ci-cache/npm"
+          podman run --rm --userns=keep-id \
+            -v "$PWD/webui:/webui:z" \
+            -v "$HOME/.ci-cache/npm:/npm-cache:z" \
+            -w /webui \
+            -e npm_config_cache=/npm-cache \
+            -e HOME=/tmp \
+            docker.io/library/node:22-slim \
+            sh -eu -c '
+              npm ci
+              npm run typecheck
+              npm test
+              npm run build
+            '
+
+  rust-windows:
+    name: Rust (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests (excluding Linux Podman e2e harness)
+        run: cargo test --locked --workspace --exclude btindexer-e2e

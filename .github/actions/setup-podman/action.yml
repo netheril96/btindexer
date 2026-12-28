@@ -1,0 +1,23 @@
+name: Setup Rootless Podman
+description: Ensure Podman and rootless subuid/subgid mappings are ready for --userns=keep-id builds and runs.
+
+runs:
+  using: composite
+  steps:
+    - name: Ensure Podman and rootless uidmap are configured
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! command -v podman >/dev/null 2>&1 || ! command -v newuidmap >/dev/null 2>&1; then
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman uidmap
+        fi
+        sudo touch /etc/subuid /etc/subgid
+        if ! grep -q "^${USER}:" /etc/subuid; then
+          sudo usermod --add-subuids 100000-165535 "${USER}"
+        fi
+        if ! grep -q "^${USER}:" /etc/subgid; then
+          sudo usermod --add-subgids 100000-165535 "${USER}"
+        fi
+        podman system migrate
+        podman --version

@@ -1,0 +1,354 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Validate tag and create GitHub Release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      image: ${{ steps.meta.outputs.image }}
+      ghcr_tags: ${{ steps.meta.outputs.ghcr_tags }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Validate tag against Cargo.toml and compute metadata
+        id: meta
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+          import tomllib
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?", tag)
+          if not m:
+              sys.exit(f"Tag {tag!r} does not match vMAJOR.MINOR.PATCH[-PRERELEASE]")
+
+          major, minor, patch, pre = m.groups()
+          version = tag[1:]
+          with open("Cargo.toml", "rb") as f:
+              cargo = tomllib.load(f)
+          cargo_version = cargo["workspace"]["package"]["version"]
+          if version != cargo_version:
+              sys.exit(
+                  f"Tag version {version!r} does not match Cargo.toml [workspace.package].version {cargo_version!r}"
+              )
+
+          is_prerelease = pre is not None
+          image = f"ghcr.io/{os.environ['GITHUB_REPOSITORY'].lower()}"
+          if is_prerelease:
+              ghcr_tags = [tag, version]
+          else:
+              ghcr_tags = [tag, version, f"{major}.{minor}", major, "latest"]
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"version={version}\n")
+              out.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
+              out.write(f"image={image}\n")
+              out.write("ghcr_tags<<EOF\n")
+              for t in ghcr_tags:
+                  out.write(f"{t}\n")
+              out.write("EOF\n")
+          PY
+
+      - name: Create GitHub Release (idempotent)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; reusing it."
+            exit 0
+          fi
+          args=(--title "${TAG}" --generate-notes)
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "${TAG}" "${args[@]}"
+
+  build-binaries-linux:
+    name: Binaries (${{ matrix.target }}, Podman)
+    needs: prepare
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Podman
+        uses: ./.github/actions/setup-podman
+
+      - name: Cache Cargo and target artifacts
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.ci-cache/cargo/registry
+            ~/.ci-cache/cargo/git
+            target
+          key: release-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            release-${{ matrix.target }}-
+
+      - name: Build release binaries in Podman (rust:1-bookworm)
+        run: |
+          mkdir -p "$HOME/.ci-cache/cargo"
+          podman run --rm --userns=keep-id \
+            -v "$PWD:/work:z" \
+            -v "$HOME/.ci-cache/cargo:/cargo:z" \
+            -w /work \
+            -e CARGO_HOME=/cargo \
+            -e HOME=/tmp \
+            docker.io/library/rust:1-bookworm \
+            bash -euo pipefail -c '
+              cargo build --release --locked --bin btindexer --bin btindexer-import-bitmagnet
+              strip target/release/btindexer target/release/btindexer-import-bitmagnet
+            '
+
+      - name: Package archive, compute SHA256, and upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE="$(mktemp -d)"
+          mkdir -p dist
+          cp target/release/btindexer target/release/btindexer-import-bitmagnet LICENSE README.md "${STAGE}/"
+          ARCHIVE="btindexer-${TARGET}.tar.gz"
+          tar -C "${STAGE}" -czf "dist/${ARCHIVE}" btindexer btindexer-import-bitmagnet LICENSE README.md
+          (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          gh release upload "${TAG}" "dist/${ARCHIVE}" "dist/${ARCHIVE}.sha256" --clobber
+          rm -rf "${STAGE}"
+
+  build-binaries-native:
+    name: Binaries (${{ matrix.target }})
+    needs: prepare
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-apple-darwin
+            os: macos-14
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build, archive, checksum, and upload binaries
+        uses: taiki-e/upload-rust-binary-action@v1
+        with:
+          bin: btindexer,btindexer-import-bitmagnet
+          target: ${{ matrix.target }}
+          archive: btindexer-$target
+          checksum: sha256
+          locked: true
+          include: LICENSE, README.md
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-webui:
+    name: WebUI Bundle (Podman)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Podman
+        uses: ./.github/actions/setup-podman
+
+      - name: Cache npm packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.ci-cache/npm
+          key: release-webui-npm-${{ hashFiles('webui/package-lock.json') }}
+          restore-keys: |
+            release-webui-npm-
+
+      - name: Typecheck, test, and build WebUI in Podman
+        run: |
+          mkdir -p "$HOME/.ci-cache/npm"
+          podman run --rm --userns=keep-id \
+            -v "$PWD/webui:/webui:z" \
+            -v "$HOME/.ci-cache/npm:/npm-cache:z" \
+            -w /webui \
+            -e npm_config_cache=/npm-cache \
+            -e HOME=/tmp \
+            docker.io/library/node:22-slim \
+            sh -eu -c '
+              npm ci
+              npm run typecheck
+              npm test
+              npm run build
+            '
+
+      - name: Package WebUI archive, compute SHA256, and upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          STAGE="$(mktemp -d)"
+          mkdir -p dist "${STAGE}/webui"
+          cp -r webui/dist/. "${STAGE}/webui/"
+          ARCHIVE="btindexer-webui.tar.gz"
+          tar -C "${STAGE}" -czf "dist/${ARCHIVE}" webui
+          (cd dist && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          gh release upload "${TAG}" "dist/${ARCHIVE}" "dist/${ARCHIVE}.sha256" --clobber
+          rm -rf "${STAGE}"
+
+  container-build:
+    name: Container (${{ matrix.platform }}, Podman)
+    needs: prepare
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            os: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Podman
+        uses: ./.github/actions/setup-podman
+
+      - name: Log in to GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "${GHCR_TOKEN}" | podman login ghcr.io \
+            --username "${GITHUB_ACTOR}" \
+            --password-stdin
+
+      - name: Build and push architecture image
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ARCH_REF="${IMAGE}:${TAG}-${ARCH}"
+          podman build \
+            --platform "${PLATFORM}" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${VERSION}" \
+            --label "org.opencontainers.image.created=${CREATED}" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            --label "org.opencontainers.image.title=btindexer" \
+            --label "org.opencontainers.image.description=Self-contained BitTorrent DHT crawler and search engine" \
+            -t "${ARCH_REF}" \
+            .
+          podman push --digestfile "/tmp/digest-${ARCH}.txt" "${ARCH_REF}"
+          cat "/tmp/digest-${ARCH}.txt"
+
+      - name: Upload image digest artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digest-${{ matrix.arch }}.txt
+          if-no-files-found: error
+
+  container-manifest:
+    name: Container Manifest (GHCR, Podman)
+    needs: [prepare, container-build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Podman
+        uses: ./.github/actions/setup-podman
+
+      - name: Download per-arch digest artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: /tmp/digests
+
+      - name: Log in to GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "${GHCR_TOKEN}" | podman login ghcr.io \
+            --username "${GITHUB_ACTOR}" \
+            --password-stdin
+
+      - name: Create and push multi-arch manifest list
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          GHCR_TAGS: ${{ needs.prepare.outputs.ghcr_tags }}
+        run: |
+          set -euo pipefail
+          AMD64_DIGEST="$(tr -d '[:space:]' < /tmp/digests/digest-amd64.txt)"
+          ARM64_DIGEST="$(tr -d '[:space:]' < /tmp/digests/digest-arm64.txt)"
+          echo "Combining linux/amd64 (${AMD64_DIGEST}) and linux/arm64 (${ARM64_DIGEST})"
+
+          podman manifest create btindexer-release
+          podman manifest add btindexer-release "docker://${IMAGE}@${AMD64_DIGEST}"
+          podman manifest add btindexer-release "docker://${IMAGE}@${ARM64_DIGEST}"
+
+          while IFS= read -r tag; do
+            [ -n "${tag}" ] || continue
+            echo "Pushing multi-arch manifest to ${IMAGE}:${tag}"
+            podman manifest push --all btindexer-release "docker://${IMAGE}:${tag}"
+          done <<< "${GHCR_TAGS}"

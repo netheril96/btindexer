@@ -57,9 +57,15 @@ When `btindexer serve` starts with `derived_dir` probed as HDD (`StorageKind::Hd
 
 The repository ships a dual-target [Containerfile](../Containerfile), minimal build context [.containerignore](../.containerignore), rootless Quadlet unit [deploy/btindexer.container](../deploy/btindexer.container), and hardened starter config [deploy/btindexer.textproto](../deploy/btindexer.textproto).
 
-### Building the Image
+### Building or Pulling the Image
 
-Choose between a reproducible in-container source build (`runtime`, default) and fast host-binary packaging (`host-runtime`):
+Tagged releases publish prebuilt multi-arch (`linux/amd64` and `linux/arm64`) images to GitHub Container Registry (`ghcr.io/netheril96/btindexer:latest`, or pinned semver tags such as `:v0.1.0`):
+
+```sh
+podman pull ghcr.io/netheril96/btindexer:latest
+```
+
+To build locally instead, choose between a reproducible in-container source build (`runtime`, default) and fast host-binary packaging (`host-runtime`):
 
 ```sh
 # 1. Multi-stage source build (Debian Trixie + Rust 1.100, default target;
