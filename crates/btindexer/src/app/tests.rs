@@ -1269,7 +1269,7 @@ fn resolve_uds_socket_path_priority_matrix_and_validation() {
     };
     let both = ApiConfigResolved::Enabled {
         listeners: ApiListeners::Both {
-            tcp: "127.0.0.1:8080".parse().expect("tcp"),
+            tcp: "127.0.0.1:33336".parse().expect("tcp"),
             unix: UnixSocketConfig {
                 path: UnixSocketPath::parse("/run/bt/both.sock").expect("uds"),
                 mode: UnixSocketMode::DEFAULT,
@@ -1280,7 +1280,7 @@ fn resolve_uds_socket_path_priority_matrix_and_validation() {
         web_ui_dir: None,
     };
     let tcp_only = ApiConfigResolved::Enabled {
-        listeners: ApiListeners::TcpOnly("127.0.0.1:8080".parse().expect("tcp")),
+        listeners: ApiListeners::TcpOnly("127.0.0.1:33336".parse().expect("tcp")),
         scan_chunk_size: DEFAULT_SCAN_CHUNK_SIZE,
         max_concurrent_searches: DEFAULT_MAX_CONCURRENT_SEARCHES,
         web_ui_dir: None,

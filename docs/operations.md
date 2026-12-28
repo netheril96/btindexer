@@ -131,7 +131,7 @@ curl -fsS --unix-socket "$XDG_RUNTIME_DIR/btindexer/api.sock" \
 
 ### Optional Local Search WebUI (`webui/`)
 
-The starter Quadlet config ([deploy/btindexer.textproto](../deploy/btindexer.textproto)) leaves `api.web_ui_dir` unset and binds only the Unix domain socket (`api.listen_unix: "/run/btindexer/api.sock"` with no `api.listen_addr`) to avoid exposing an unauthenticated HTTP server on host/LAN interfaces. To enable the bundled browser UI in your container config (`~/.config/btindexer/btindexer.textproto`), add `web_ui_dir: "/usr/share/btindexer/webui"` inside `api { ... }` **and** either add `listen_addr: "127.0.0.1:8080"` or point a local reverse proxy at `$XDG_RUNTIME_DIR/btindexer/api.sock` (`/run/btindexer/api.sock`).
+The starter Quadlet config ([deploy/btindexer.textproto](../deploy/btindexer.textproto)) leaves `api.web_ui_dir` unset and binds only the Unix domain socket (`api.listen_unix: "/run/btindexer/api.sock"` with no `api.listen_addr`) to avoid exposing an unauthenticated HTTP server on host/LAN interfaces. To enable the bundled browser UI in your container config (`~/.config/btindexer/btindexer.textproto`), add `web_ui_dir: "/usr/share/btindexer/webui"` inside `api { ... }` **and** either add `listen_addr: "127.0.0.1:33336"` or point a local reverse proxy at `$XDG_RUNTIME_DIR/btindexer/api.sock` (`/run/btindexer/api.sock`).
 
 To type-check, test, or build `webui/` locally in an isolated Node 22 container without installing Node on the host:
 

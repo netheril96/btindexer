@@ -802,14 +802,14 @@ async fn verify_api_search_uds_and_tcp(
         .await?;
     assert!(not_hits.iter().any(|t| t.name == alpha.name));
 
-    // In-container TCP API check (127.0.0.1:8080) verifying headers + NDJSON body.
+    // In-container TCP API check (127.0.0.1:33336) verifying headers + NDJSON body.
     let tcp_resp = podman.exec(
         bt_container,
         &[
             "curl",
             "-fsS",
             "-i",
-            "http://127.0.0.1:8080/v1/search?q=charlie&include_files=true",
+            "http://127.0.0.1:33336/v1/search?q=charlie&include_files=true",
         ],
     )?;
     let (head, body) = tcp_resp

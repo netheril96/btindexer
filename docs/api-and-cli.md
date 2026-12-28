@@ -2,7 +2,7 @@
 
 ## HTTP API
 
-`btindexer serve` (and `btindexer serve --search-only`) exposes an `axum` HTTP API on TCP (`api.listen_addr`, default `127.0.0.1:8080`), Unix domain socket (`api.listen_unix`, default mode `0o600`), or both simultaneously.
+`btindexer serve` (and `btindexer serve --search-only`) exposes an `axum` HTTP API on TCP (`api.listen_addr`, default `127.0.0.1:33336`), Unix domain socket (`api.listen_unix`, default mode `0o600`), or both simultaneously.
 
 When `api.web_ui_dir` is configured or `--web-ui-dir <PATH>` is passed to `btindexer serve`, static WebUI assets are served on `/` alongside the API (`/v1`, `/v1/`, and unknown `/v1/{*rest}` paths always return JSON `404` `ApiErrorDto`, and static files never shadow `/v1/*` routes).
 
@@ -126,14 +126,14 @@ Streams matching `TorrentDto` records as `Content-Type: application/x-ndjson` (o
 
 ```sh
 # TCP endpoints
-curl -fsS http://127.0.0.1:8080/healthz
-curl -fsS http://127.0.0.1:8080/v1/stats
-curl -fsS http://127.0.0.1:8080/v1/torrents/0123456789abcdef0123456789abcdef01234567
-curl -fsS http://127.0.0.1:8080/v1/torrents/by-id/1
+curl -fsS http://127.0.0.1:33336/healthz
+curl -fsS http://127.0.0.1:33336/v1/stats
+curl -fsS http://127.0.0.1:33336/v1/torrents/0123456789abcdef0123456789abcdef01234567
+curl -fsS http://127.0.0.1:33336/v1/torrents/by-id/1
 curl -fsS -G --data-urlencode 'q=ubuntu NOT beta' --data-urlencode 'limit=5' \
-  http://127.0.0.1:8080/v1/search
+  http://127.0.0.1:33336/v1/search
 curl -fsS -G --data-urlencode 'q=name:NEAR@2(ubuntu "24.04")^3' \
-  http://127.0.0.1:8080/v1/search/parse
+  http://127.0.0.1:33336/v1/search/parse
 
 # Unix domain socket (default mode 0o600; host can be any dummy hostname like localhost)
 curl -fsS --unix-socket ./data/api.sock http://localhost/v1/stats

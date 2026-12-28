@@ -143,20 +143,20 @@ See [HTTP API & CLI Reference](api-and-cli.md) for listener, header, error code,
 ```sh
 # Stateless AST validation & inspection (`GET /v1/search/parse`)
 curl -fsS -G --data-urlencode 'q=name:NEAR@2(ubuntu "24.04")^3' \
-  http://127.0.0.1:8080/v1/search/parse
+  http://127.0.0.1:33336/v1/search/parse
 
 # Default indexed stream (`mode=stream`)
 curl -fsS -G \
   --data-urlencode 'q="Ubuntu 24.04" (iso OR sha256sums) NOT beta' \
   --data-urlencode 'include_files=true' \
   --data-urlencode 'limit=20' \
-  http://127.0.0.1:8080/v1/search
+  http://127.0.0.1:33336/v1/search
 
 # BM25 ranked search (`mode=ranked`) and literal fallback (`mode=linear`)
 curl -fsS -G --data-urlencode 'q=name:ubuntu^3 24.04' --data-urlencode 'mode=ranked' --data-urlencode 'limit=20' \
-  http://127.0.0.1:8080/v1/search
+  http://127.0.0.1:33336/v1/search
 curl -fsS -G --data-urlencode 'q=---' --data-urlencode 'mode=linear' \
-  http://127.0.0.1:8080/v1/search
+  http://127.0.0.1:33336/v1/search
 ```
 
 ## Related

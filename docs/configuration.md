@@ -122,7 +122,7 @@ crawler {
 api {
   # Set disable_api: true (and omit all other api.* fields) to disable HTTP/UDS listeners
   disable_api: false
-  listen_addr: "127.0.0.1:8080"
+  listen_addr: "127.0.0.1:33336"
   listen_unix: "./data/api.sock"   # <= 107 UTF-8 bytes
   unix_socket_mode: 384            # 0o600 in decimal (allowed: 0o001..=0o777)
   scan_chunk_size: 4096
@@ -172,7 +172,7 @@ search {
   - `dht.listen_ipv4` / `dht.listen_ipv6`: `0.0.0.0:33337` / `[::]:33337`.
   - `dht.bootstrap_nodes` (when omitted): `router.bittorrent.com:6881`, `dht.transmissionbt.com:6881`, `router.utorrent.com:6881`, `dht.libtorrent.org:25401`.
   - `dht.max_persisted_nodes_per_family`: `min(max_nodes_per_family, 2000)` (hard cap `65536`).
-  - `api.listen_addr`: `127.0.0.1:8080` when both `listen_addr` and `listen_unix` are omitted; `api.unix_socket_mode`: `0o600` (`384`); `api.web_ui_dir`: unset by default (static WebUI disabled).
+  - `api.listen_addr`: `127.0.0.1:33336` when both `listen_addr` and `listen_unix` are omitted; `api.unix_socket_mode`: `0o600` (`384`); `api.web_ui_dir`: unset by default (static WebUI disabled).
 
 ## Fail-Fast Validation Rules
 

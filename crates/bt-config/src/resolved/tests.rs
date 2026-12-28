@@ -126,7 +126,7 @@ fn empty_config_resolves_defaults_and_disable_false_convention() {
     assert_eq!(
         resolved.api,
         ApiConfigResolved::Enabled {
-            listeners: ApiListeners::TcpOnly("127.0.0.1:8080".parse().unwrap()),
+            listeners: ApiListeners::TcpOnly("127.0.0.1:33336".parse().unwrap()),
             scan_chunk_size: DEFAULT_SCAN_CHUNK_SIZE,
             max_concurrent_searches: DEFAULT_MAX_CONCURRENT_SEARCHES,
             web_ui_dir: None,
@@ -891,7 +891,7 @@ fn api_listener_truth_table_covers_all_combinations() {
         ApiConfigResolved::Enabled {
             listeners: ApiListeners::TcpOnly(addr),
             ..
-        } if addr == "127.0.0.1:8080".parse::<SocketAddr>().unwrap()
+        } if addr == "127.0.0.1:33336".parse::<SocketAddr>().unwrap()
     ));
 
     let unix_only = resolve_with_resources(
@@ -988,7 +988,7 @@ fn api_disable_contradictions_and_uds_boundaries_fail_fast() {
     for bad_disabled in [
         proto::ApiConfig {
             disable_api: true,
-            listen_addr: Some("127.0.0.1:8080".to_owned()),
+            listen_addr: Some("127.0.0.1:33336".to_owned()),
             ..Default::default()
         },
         proto::ApiConfig {
@@ -1723,7 +1723,7 @@ fn dht_persisted_nodes_path_api_unix_conflicts_fail_fast() {
         (
             "./data",
             None,
-            Some("127.0.0.1:8080"),
+            Some("127.0.0.1:33336"),
             "./data/dht_nodes.pb/api.sock",
         ),
         // Explicit persisted_nodes_path vs api.listen_unix (bidirectional)
@@ -1732,7 +1732,7 @@ fn dht_persisted_nodes_path_api_unix_conflicts_fail_fast() {
         (
             "./data",
             Some("/run/bt/dir"),
-            Some("127.0.0.1:8080"),
+            Some("127.0.0.1:33336"),
             "/run/bt/dir/api.sock",
         ),
     ];
@@ -2419,7 +2419,7 @@ fn collect_protected_runtime_paths_tracks_all_enabled_subsystems_and_omits_disab
                 ..Default::default()
             }),
             api: Some(proto::ApiConfig {
-                listen_addr: Some("127.0.0.1:8080".to_owned()),
+                listen_addr: Some("127.0.0.1:33336".to_owned()),
                 listen_unix: Some("/run/bt/api.sock".to_owned()),
                 ..Default::default()
             }),
@@ -2752,7 +2752,7 @@ fn web_ui_dir_rejects_cross_subsystem_overlaps_and_allows_sibling_db() {
     // ApiListeners::Both overlap rejection
     let both_overlap = proto::Config {
         api: Some(proto::ApiConfig {
-            listen_addr: Some("127.0.0.1:8080".to_owned()),
+            listen_addr: Some("127.0.0.1:33336".to_owned()),
             listen_unix: Some("/run/bt/api.sock".to_owned()),
             web_ui_dir: Some("/run/bt".to_owned()),
             ..Default::default()
@@ -2838,7 +2838,7 @@ fn pairwise_conflict_matrix_accepts_unix_socket_in_data_dir_and_rejects_data_and
     let host = hdd_host();
 
     // 1. Strict descendant `api.listen_unix` inside default `./data` is accepted.
-    for listen_addr in [None, Some("127.0.0.1:8080")] {
+    for listen_addr in [None, Some("127.0.0.1:33336")] {
         let ok_raw = proto::Config {
             api: Some(proto::ApiConfig {
                 listen_addr: listen_addr.map(str::to_owned),

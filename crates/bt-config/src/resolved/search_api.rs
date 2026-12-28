@@ -111,7 +111,7 @@ pub const DEFAULT_SCAN_CHUNK_SIZE: NonZeroUsize = NonZeroUsize::new(4096).unwrap
 /// Default API maximum concurrent searches (`8`).
 pub const DEFAULT_MAX_CONCURRENT_SEARCHES: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 
-const DEFAULT_API_PORT: u16 = 8080;
+const DEFAULT_API_PORT: u16 = 33336;
 
 /// Validated Unix domain socket filesystem path (non-empty, no `\0`, no trailing `/`, `<= 107` bytes).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

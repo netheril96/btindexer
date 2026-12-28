@@ -44,7 +44,7 @@ Requires Rust `1.100` or newer:
 # Build the binary
 cargo build --release -p btindexer
 
-# Start indexing right away (stores data in ./data, listens on 127.0.0.1:8080)
+# Start indexing right away (stores data in ./data, listens on 127.0.0.1:33336)
 ./target/release/btindexer serve
 ```
 
@@ -60,14 +60,14 @@ The container image already bundles the built WebUI at `/usr/share/btindexer/web
 
 ```textproto
 api {
-  listen_addr: "127.0.0.1:8080"
+  listen_addr: "127.0.0.1:33336"
   web_ui_dir: "/usr/share/btindexer/webui"
   listen_unix: "/run/btindexer/api.sock"
   unix_socket_mode: 384
 }
 ```
 
-Restart the service (`systemctl --user restart btindexer.service`), then open `http://127.0.0.1:8080/` in your browser. If you prefer not to open a TCP port, keep `listen_addr` omitted and point a local reverse proxy at `$XDG_RUNTIME_DIR/btindexer/api.sock` instead.
+Restart the service (`systemctl --user restart btindexer.service`), then open `http://127.0.0.1:33336/` in your browser. If you prefer not to open a TCP port, keep `listen_addr` omitted and point a local reverse proxy at `$XDG_RUNTIME_DIR/btindexer/api.sock` instead.
 
 ### From Source (or Release Binaries)
 
@@ -77,13 +77,13 @@ Restart the service (`systemctl --user restart btindexer.service`), then open `h
    cd webui && npm ci && npm run build && cd ..
    ```
 
-2. Pass `--web-ui-dir` when starting `btindexer` (listens on `127.0.0.1:8080` by default):
+2. Pass `--web-ui-dir` when starting `btindexer` (listens on `127.0.0.1:33336` by default):
 
    ```sh
    ./target/release/btindexer serve --web-ui-dir ./webui/dist
    ```
 
-3. Open `http://127.0.0.1:8080/` in your browser.
+3. Open `http://127.0.0.1:33336/` in your browser.
 
 ## Searching from the CLI
 

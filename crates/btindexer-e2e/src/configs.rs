@@ -11,7 +11,7 @@ use crate::topology::{ClusterTopology, DEFAULT_DHT_PORT, PeerRole};
 pub const BTINDEXER_CONTAINER_UNIX_SOCKET: &str = "/run/btindexer/api.sock";
 
 /// Container-internal TCP loopback listen address for `btindexer` HTTP API.
-pub const BTINDEXER_CONTAINER_TCP_ADDR: &str = "127.0.0.1:8080";
+pub const BTINDEXER_CONTAINER_TCP_ADDR: &str = "127.0.0.1:33336";
 
 /// Container-internal storage root for `btindexer`.
 pub const BTINDEXER_CONTAINER_DATA_DIR: &str = "/var/lib/btindexer";
