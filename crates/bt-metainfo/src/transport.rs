@@ -710,15 +710,19 @@ mod tests {
         assert_eq!(&buf4, b"v6ok");
         server_v6.await.expect("server v6");
 
-        // 4) Immediate ECONNREFUSED on closed loopback port
+        // 4) ECONNREFUSED on closed loopback port (Windows retries loopback SYNs for ~2.05s
+        // before returning WSAECONNREFUSED, so allow 5s headroom).
         let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let closed_addr = closed_listener.local_addr().expect("addr");
         drop(closed_listener);
         let err = tcp_dual
-            .connect(closed_addr, Duration::from_secs(2))
+            .connect(closed_addr, Duration::from_secs(5))
             .await
             .unwrap_err();
-        assert!(matches!(err, TransportError::Connect(_)));
+        assert!(
+            matches!(err, TransportError::Connect(_)),
+            "expected TransportError::Connect on closed loopback port, got {err:?}"
+        );
         assert!(FetchError::from(err).allows_utp_fallback());
     }
 
