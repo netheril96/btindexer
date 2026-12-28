@@ -56,7 +56,7 @@ jobs:
             bash -euo pipefail -c '
               cargo fmt --all -- --check
               cargo clippy --locked --workspace --all-targets -- -D warnings
-              cargo test --locked --workspace
+              cargo test --locked --workspace --no-fail-fast
             '
 
   webui:
@@ -108,4 +108,4 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run workspace tests (excluding Linux Podman e2e harness)
-        run: cargo test --locked --workspace --exclude btindexer-e2e
+        run: cargo test --locked --workspace --exclude btindexer-e2e --no-fail-fast

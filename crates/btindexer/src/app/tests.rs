@@ -963,21 +963,24 @@ async fn read_only_search_only_services_and_cancellation() {
     drop(ro_health);
     drop(ro_store);
 
-    // ReadOnlyHealthService fails closed if metadata.db disappears.
-    let missing_ro_dir = TempDir::new().expect("missing ro dir");
-    let missing_ro_cfg_path = write_test_config(&missing_ro_dir, true);
-    let _ = populate_single_torrent(&missing_ro_cfg_path);
-    let missing_ro_cfg = bt_config::load_from_file(&missing_ro_cfg_path)
-        .expect("load missing ro")
-        .config;
-    let broken_ro_store = Arc::new(
-        ReadOnlyLookupStore::open_existing(&missing_ro_cfg.storage).expect("open broken ro"),
-    );
-    let broken_ro_health = ReadOnlyHealthService {
-        store: broken_ro_store,
-    };
-    std::fs::remove_file(&missing_ro_cfg.storage.metadata_db_path).expect("remove ro db");
-    assert!(broken_ro_health.check().await.is_err());
+    // ReadOnlyHealthService fails closed if metadata.db disappears (POSIX unlink-while-open).
+    #[cfg(unix)]
+    {
+        let missing_ro_dir = TempDir::new().expect("missing ro dir");
+        let missing_ro_cfg_path = write_test_config(&missing_ro_dir, true);
+        let _ = populate_single_torrent(&missing_ro_cfg_path);
+        let missing_ro_cfg = bt_config::load_from_file(&missing_ro_cfg_path)
+            .expect("load missing ro")
+            .config;
+        let broken_ro_store = Arc::new(
+            ReadOnlyLookupStore::open_existing(&missing_ro_cfg.storage).expect("open broken ro"),
+        );
+        let broken_ro_health = ReadOnlyHealthService {
+            store: broken_ro_store,
+        };
+        std::fs::remove_file(&missing_ro_cfg.storage.metadata_db_path).expect("remove ro db");
+        assert!(broken_ro_health.check().await.is_err());
+    }
 }
 
 #[tokio::test]
@@ -1009,19 +1012,22 @@ async fn health_services_and_daemon_backfill_lifecycle_and_cancellation() {
         .await
         .expect("populated backfill join");
 
-    // Drop store and verify LiveHealthService fails closed when DB file is removed.
-    let broken_dir = TempDir::new().expect("broken dir");
-    let broken_cfg_path = write_test_config(&broken_dir, true);
-    let broken_cfg = bt_config::load_from_file(&broken_cfg_path)
-        .expect("load broken")
-        .config;
-    let (broken_store, _) = TorrentStore::open(&broken_cfg.storage).expect("open broken");
-    let broken_live = LiveHealthService {
-        store: Arc::new(broken_store),
-    };
-    std::fs::remove_file(&broken_cfg.storage.metadata_db_path).expect("remove db");
-    assert!(broken_live.check().await.is_err());
-    drop(broken_live);
+    // Verify LiveHealthService fails closed when DB file is removed (POSIX unlink-while-open).
+    #[cfg(unix)]
+    {
+        let broken_dir = TempDir::new().expect("broken dir");
+        let broken_cfg_path = write_test_config(&broken_dir, true);
+        let broken_cfg = bt_config::load_from_file(&broken_cfg_path)
+            .expect("load broken")
+            .config;
+        let (broken_store, _) = TorrentStore::open(&broken_cfg.storage).expect("open broken");
+        let broken_live = LiveHealthService {
+            store: Arc::new(broken_store),
+        };
+        std::fs::remove_file(&broken_cfg.storage.metadata_db_path).expect("remove db");
+        assert!(broken_live.check().await.is_err());
+        drop(broken_live);
+    }
     drop(live_health);
     drop(store);
 

@@ -3368,14 +3368,17 @@ mod tests {
         // 5. Missing/unreadable metadata.db fails health_check closed.
         drop(store);
         fs::remove_file(&cfg.metadata_db_path).expect("remove db");
-        let broken_tmp = TempDir::new().expect("broken");
-        let broken_cfg = test_storage_cfg(broken_tmp.path());
-        let (broken_store, _) = TorrentStore::open(&broken_cfg).expect("open broken");
-        fs::remove_file(&broken_cfg.metadata_db_path).expect("remove broken db");
-        assert!(matches!(
-            broken_store.health_check(),
-            Err(StoreError::NotFound(_))
-        ));
+        #[cfg(unix)]
+        {
+            let broken_tmp = TempDir::new().expect("broken");
+            let broken_cfg = test_storage_cfg(broken_tmp.path());
+            let (broken_store, _) = TorrentStore::open(&broken_cfg).expect("open broken");
+            fs::remove_file(&broken_cfg.metadata_db_path).expect("remove broken db");
+            assert!(matches!(
+                broken_store.health_check(),
+                Err(StoreError::NotFound(_))
+            ));
+        }
     }
 
     #[test]
@@ -3757,11 +3760,14 @@ mod tests {
         assert_eq!(after_rebuild.stats, None);
 
         // Fail-closed failure path: deleted metadata.db returns Err(StoreError::NotFound(_)).
-        fs::remove_file(&cfg.metadata_db_path).expect("remove metadata.db");
-        assert!(matches!(
-            ro_rebuilt.get_by_id(id_indexed, t0),
-            Err(StoreError::NotFound(_))
-        ));
+        #[cfg(unix)]
+        {
+            fs::remove_file(&cfg.metadata_db_path).expect("remove metadata.db");
+            assert!(matches!(
+                ro_rebuilt.get_by_id(id_indexed, t0),
+                Err(StoreError::NotFound(_))
+            ));
+        }
     }
 
     #[cfg(unix)]

@@ -202,10 +202,22 @@ pub fn load_from_file_with_probe(
     path: &Path,
     probe: &impl HostProbe,
 ) -> Result<LoadOutcome, ConfigError> {
-    let file = File::open(path).map_err(|source| ConfigError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(source) => {
+            // On Windows, `File::open` on a directory fails with `PermissionDenied`
+            // (`ERROR_ACCESS_DENIED`) instead of returning a directory handle.
+            if std::fs::metadata(path).is_ok_and(|meta| meta.is_dir()) {
+                return Err(ConfigError::IsDirectory {
+                    path: path.to_path_buf(),
+                });
+            }
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
     let meta = file.metadata().map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
         source,

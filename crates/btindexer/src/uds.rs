@@ -378,13 +378,15 @@ mod tests {
         let (listener_a, guard_a) =
             bind_unix_listener(&sock_path, UnixSocketMode::DEFAULT).expect("bind A");
         let old_ino = guard_a.ino();
-        drop(listener_a);
 
-        // Externally replace the socket path with a different inode.
-        fs::remove_file(&sock_path).expect("remove A");
-        let listener_b = StdUnixListener::bind(&sock_path).expect("bind B");
+        // Bind B at a distinct path while A is still live so the filesystem cannot recycle A's
+        // inode (e.g. under Podman overlayfs), then atomically replace `sock_path` with B.
+        let sock_b_path = dir.path().join("replace_b.sock");
+        let listener_b = StdUnixListener::bind(&sock_b_path).expect("bind B");
+        fs::rename(&sock_b_path, &sock_path).expect("replace A with B");
         let meta_b = fs::symlink_metadata(&sock_path).expect("meta B");
         assert_ne!(meta_b.ino(), old_ino);
+        drop(listener_a);
 
         // Dropping guard_a must NOT unlink socket B.
         drop(guard_a);
