@@ -1107,6 +1107,7 @@ fn static_docs_are_bom_free_lf_valid_textproto_and_resolved_links() {
 
     let doc_rel_paths = [
         "README.md",
+        "docs/architecture.md",
         "docs/search.md",
         "docs/configuration.md",
         "docs/api-and-cli.md",
