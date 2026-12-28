@@ -85,16 +85,45 @@ Restart the service (`systemctl --user restart btindexer.service`), then open `h
 
 3. Open `http://127.0.0.1:33336/` in your browser.
 
-## Searching from the CLI
+## Searching
 
-Query a running instance from the command line:
+The same query syntax works in both the WebUI search box and the CLI (`btindexer search`).
+
+### Common Search Syntax
+
+| Feature | Example | Matches |
+| --- | --- | --- |
+| **Boolean & phrases** | `"linux mint" (iso OR img) NOT beta` | Exact phrase plus `iso` or `img`, excluding `beta` (operators `AND`/`OR`/`NOT` are uppercase) |
+| **Field filters** | `name:ubuntu files:sha256` | `ubuntu` in the torrent title and `sha256` in a file path inside the torrent |
+| **Proximity** | `NEAR@2(ubuntu "24.04")` | `ubuntu` and `24.04` within 2 words of each other |
+| **At least N of M** | `ANY@2(flac alac wav mp3)` | Torrents matching at least 2 of the listed terms |
+| **Ranked boost** | `name:ubuntu^3 files:iso` | Boosts title matches 3× when using `--mode ranked` (or Ranked in the WebUI) |
+
+### Unicode Examples
+
+Unicode text is indexed natively across scripts—no romanization required:
+
+```sh
+# Accents and case fold automatically (`pokemon` matches `Pokémon`, `cafe` matches `Café`)
+btindexer search 'pokemon'
+btindexer search 'café'
+
+# Non-Latin scripts work directly (Cyrillic, Japanese, Chinese, Korean, Thai, etc.)
+btindexer search 'война и мир'
+btindexer search '進撃の巨人'
+btindexer search '論壇'    # Traditional and Simplified Chinese match each other (`論壇` ↔ `论坛`)
+```
+
+### CLI Quick Reference
 
 ```sh
 btindexer stats
 btindexer search 'ubuntu 24.04 NOT beta'
-btindexer search --mode ranked 'name:ubuntu files:iso' --limit 20
+btindexer search --mode ranked 'name:ubuntu^3 files:iso' --limit 20
 btindexer lookup 0123456789abcdef0123456789abcdef01234567
 ```
+
+See [Search Query Syntax & Modes](docs/search.md) for full syntax rules, escaping, and linear substring fallback (`--mode linear`).
 
 ## Documentation
 
