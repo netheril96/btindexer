@@ -8,7 +8,7 @@
 - **Zero-config startup:** Automatically tunes itself to your machine's RAM, CPU count, and SSD or HDD storage.
 - **Fast, flexible search:** Instant full-text search across torrent names and file paths (including CJK and multilingual text) with boolean, field (`name:`/`files:`), and proximity queries.
 - **Focused and lightweight:** Indexes torrent metadata, file lists, and passive DHT swarm activity only—no media scraping or tracker bloat.
-- **Modern BitTorrent & migration support:** Crawls IPv4 and IPv6, supports BitTorrent v1/v2/hybrid torrents, and ships a separate importer if you are migrating from `bitmagnet`.
+- **Modern BitTorrent & migration support:** Crawls IPv4 and IPv6 over TCP and µTP, supports BitTorrent v1/v2/hybrid torrents, and ships a separate importer if you are migrating from `bitmagnet` (see [`btindexer` vs. `bitmagnet`](docs/vs-bitmagnet.md)).
 
 ## Before You Run It
 
@@ -63,6 +63,7 @@ When enabled, the bundled Search WebUI is served at `/` on the API listener for 
 
 ## Documentation
 
+- [`btindexer` vs. `bitmagnet`](docs/vs-bitmagnet.md) — shared principles, feature tradeoffs, protocol support, performance notes, and migration.
 - [Search Query Syntax & Modes](docs/search.md) — query operators, field filters, proximity/boost syntax, search modes, and examples.
 - [Configuration Reference](docs/configuration.md) — config discovery, auto-tuning, and full annotated `.textproto` reference.
 - [HTTP API & CLI Reference](docs/api-and-cli.md) — REST/NDJSON endpoints, CLI flags (`--socket` / `--offline`), and search-only mode.
